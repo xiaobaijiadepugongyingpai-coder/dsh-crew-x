@@ -34,6 +34,35 @@ import {
   summarizePersistentSession,
   validateSessionTurnBinding,
 } from './persistent-sessions.mjs';
+import {
+  DEFAULT_DISPOSE_TIMEOUT_MS,
+  DEFAULT_STALL_TIMEOUT_SEC,
+  DISPOSE_TIMEOUT_WARNING,
+  WRITE_TOOLS,
+  disposeHandleBounded,
+  extractToolResultInfo,
+  pendingWritePath,
+  recordModifiedPaths,
+  resolveOnApproval,
+  resolveOptionalCount,
+  resolveStallTimeoutSec,
+  settleJob,
+} from './job-guards.mjs';
+
+// The lifecycle guards are pure and single-purpose, so they live beside the hub
+// and are re-exported here: callers (and tests) keep one entry point.
+export {
+  DEFAULT_DISPOSE_TIMEOUT_MS,
+  DEFAULT_STALL_TIMEOUT_SEC,
+  DISPOSE_TIMEOUT_WARNING,
+  WRITE_TOOLS,
+  disposeHandleBounded,
+  pendingWritePath,
+  resolveOnApproval,
+  resolveOptionalCount,
+  resolveStallTimeoutSec,
+  settleJob,
+};
 
 // Persistent-session pool limits. The tombstone table is bounded so a
 // long-lived hub cannot grow without limit, while still remembering every
@@ -108,6 +137,49 @@ function nonBlank(value) {
   return typeof value === 'string' && value.trim() !== '' ? value.trim() : null;
 }
 
+// ---------- reasoning effort: ONE resolver for every entry point ----------
+
+/** The reasoning efforts DSH accepts. Anything else is a request error. */
+const VALID_EFFORTS = new Set(['off', 'high', 'max']);
+
+/** A valid effort string, or `null` when the value names none. */
+function validEffort(value) {
+  const trimmed = typeof value === 'string' ? value.trim() : null;
+  return trimmed !== null && VALID_EFFORTS.has(trimmed) ? trimmed : null;
+}
+
+/**
+ * Resolve the reasoning effort for one dispatch, in ONE place.
+ *
+ * Four entry points used to answer this question separately (one-shot spawn,
+ * new persistent session, follow-up turn, post-restart recovery) and they had
+ * drifted: two read `cfg.default_effort` and two hard-coded 'max'. This
+ * function is the single authority, and it is EXPORTED so the MCP layer and the
+ * tests can reason about the same rule instead of re-deriving it.
+ *
+ * Rules, in order:
+ *   1. An EXPLICIT `specEffort` (present, non-null, non-blank) must be a valid
+ *      effort — an unknown one is a 400 INVALID_EFFORT, never a silent default.
+ *      Fail loud: a typo'd effort that quietly ran at 'max' burned the caller's
+ *      budget under a setting it never chose.
+ *   2. Otherwise the first VALID value wins: `specEffort` -> `fallbackEffort`
+ *      (e.g. a persistent session's currently selected effort) ->
+ *      `cfg.default_effort` -> 'max'. Only valid values participate, so a blank
+ *      or bogus config cannot break the chain.
+ *
+ * `HubRequestError` is the error type because it carries a stable `code` and
+ * extends Error, so it works on both the one-shot and the persistent paths.
+ */
+export function resolveDefaultEffort(specEffort, cfg, fallbackEffort = null) {
+  const explicit = specEffort !== undefined
+    && specEffort !== null
+    && !(typeof specEffort === 'string' && specEffort.trim() === '');
+  if (explicit && validEffort(specEffort) === null) {
+    throw new HubRequestError(`unknown effort ${JSON.stringify(specEffort)}`, { status: 400, code: 'INVALID_EFFORT' });
+  }
+  return validEffort(specEffort) ?? validEffort(fallbackEffort) ?? validEffort(cfg?.default_effort) ?? 'max';
+}
+
 /** The number of settled turns a persisted session log recorded. */
 function countSettledTurns(session) {
   const events = Array.isArray(session?.events) ? session.events : [];
@@ -129,6 +201,9 @@ function countSettledTurns(session) {
  * failure degraded a perfectly healthy turn into a throwaway worktree. So the
  * event's own error payload is what gets inspected, never the whole event —
  * which would also match the successful result's output text.
+ *
+ * Bookkeeping only: this never ends a job, never touches a timer and never
+ * publishes. Callers decide what an event MEANS for the job's lifecycle.
  */
 function applyJobEvent(job, event, markAcl) {
   switch (event?.type) {
@@ -136,10 +211,36 @@ function applyJobEvent(job, event, markAcl) {
       job.turn = event.data?.turn ?? job.turn;
       job.step = event.data?.step ?? job.step;
       break;
-    case 'tool/call': job.currentTool = event.data?.name ?? null; job.toolCalls += 1; break;
+    case 'tool/call': {
+      const name = event.data?.name ?? null;
+      job.currentTool = name;
+      job.lastTool = name;
+      job.toolCalls += 1;
+      // Remember WHICH path a write tool is touching, keyed by the call so the
+      // matching result can accept or discard it. A call whose arguments do not
+      // parse is simply not tracked.
+      if (name !== null && WRITE_TOOLS.has(name) && job._pendingWriteCalls instanceof Map) {
+        const path = pendingWritePath(event.data);
+        if (path !== null) job._pendingWriteCalls.set(event.data?.callId ?? null, path);
+      }
+      break;
+    }
     case 'tool/result': {
-      const error = event.data?.error;
+      const { callId, failed, error, metaPaths } = extractToolResultInfo(event.data);
       if (error !== undefined && error !== null && detectWindowsAclFailure(error)) markAcl();
+      let pendingPath = null;
+      if (job._pendingWriteCalls instanceof Map && callId !== null) {
+        pendingPath = job._pendingWriteCalls.get(callId) ?? null;
+        job._pendingWriteCalls.delete(callId);
+      } else if (job._pendingWriteCalls instanceof Map && callId === null) {
+        pendingPath = job._pendingWriteCalls.get(null) ?? null;
+        job._pendingWriteCalls.delete(null);
+      }
+      // A FAILED write changed nothing, so neither pendingPath nor metaPaths is recorded.
+      if (!failed && job._modifiedFilesSet instanceof Set) {
+        recordModifiedPaths(job._modifiedFilesSet, { pendingPath, metaPaths, cwd: job.cwd ?? null });
+        job.modifiedFiles = [...job._modifiedFilesSet];
+      }
       job.currentTool = null;
       break;
     }
@@ -148,7 +249,7 @@ function applyJobEvent(job, event, markAcl) {
       if (u) {
         job.tokens.input += u.inputTokens ?? 0;
         job.tokens.output += u.outputTokens ?? 0;
-        job.tokens.reasoning += u.reasoningTokens ?? 0;
+        job.tokens.reasoning += u.reasoningTokens ?? u.reasoning_tokens ?? 0;
       }
       const text = (event.data?.message?.content ?? [])
         .filter((c) => c?.type === 'text').map((c) => c.text).join('');
@@ -162,6 +263,27 @@ function applyJobEvent(job, event, markAcl) {
       break;
   }
 }
+
+/**
+ * Read one `approval/asked` payload into the job's observable `blockedAction`.
+ *
+ * This is a SESSION event (it arrives through `session/event`), not a Cordis
+ * top-level event. The payload's own field names vary by host version, so each
+ * spelling is accepted and the whole record is clipped: a caller must be able
+ * to see WHAT is blocked without a runaway payload landing in the status shard.
+ */
+function describeBlockedAction(job, event) {
+  const d = event?.data ?? {};
+  const toolName = d.toolName ?? d.tool ?? job?.currentTool ?? job?.lastTool ?? null;
+  const reason = typeof d.reason === 'string' ? d.reason.slice(0, 500) : null;
+  return {
+    id: d.id ?? null,
+    toolName: typeof toolName === 'string' && toolName !== '' ? toolName : null,
+    callId: d.callId ?? null,
+    reason,
+  };
+}
+
 
 // No @deepseek-ai imports here on purpose: this plugin is loaded into the
 // profile realm, and importing our own package copies would create duplicate
@@ -251,6 +373,14 @@ export class WorkerRegistry {
     this.jobs = new Map();
     this.nextId = 1;
     this.shard = shard;
+    // Budget for ONE `handle.dispose()`. A hung dispose must never block a
+    // cancel, a hub shutdown, or a caller waiting on a job, so every teardown
+    // races the dispose against this. Injectable so a test can use a few
+    // milliseconds instead of waiting out the production budget.
+    const configuredDisposeMs = options.disposeTimeoutMs ?? this.disposeTimeoutMs;
+    this.disposeTimeoutMs = Number.isFinite(Number(configuredDisposeMs)) && Number(configuredDisposeMs) >= 0
+      ? Number(configuredDisposeMs)
+      : DEFAULT_DISPOSE_TIMEOUT_MS;
     // Persistent session pool (opt-in). `closedSessions` is a tombstone table:
     // a closed id must stay closed, so a later turn cannot silently revive it
     // through the Hub-restart resume path.
@@ -279,6 +409,12 @@ export class WorkerRegistry {
   }
 
   view(job, withResult = false) {
+    // Duration is derived from the job's OWN timestamps rather than a timer, so
+    // it survives a serialized round-trip through the status shard: a finished
+    // job reports its final span, a live one keeps growing.
+    const startedMs = Date.parse(job.startedAt);
+    const endedMs = job.endedAt ? Date.parse(job.endedAt) : Date.now();
+    const durationMs = Number.isFinite(startedMs) && Number.isFinite(endedMs) ? endedMs - startedMs : 0;
     const v = {
       id: job.id, sessionId: job.sessionId, tier: job.tier, model: job.model, provider: job.provider,
       effort: job.effort, status: job.status, source: job.source, task: clipTask(job.task),
@@ -295,6 +431,17 @@ export class WorkerRegistry {
       ...(job.questions === undefined ? {} : { questions: job.questions }),
       persistent: Boolean(job.persistent),
       turnIndex: job.turnIndex ?? null,
+      // Observability: the last thing the worker did, when it last said
+      // anything, and what it touched — the three questions an operator asks
+      // about a job that is quiet but not finished.
+      lastTool: job.lastTool ?? null,
+      lastEventAt: job.lastEventAt ?? null,
+      dispose_timed_out: Boolean(job.dispose_timed_out),
+      durationMs,
+      modifiedFiles: Array.isArray(job.modifiedFiles) ? [...job.modifiedFiles] : [],
+      reasoning_tokens: job.tokens?.reasoning ?? 0,
+      ...(job.blockedAction ? { blockedAction: job.blockedAction } : {}),
+      ...(job.dispose_warning ? { dispose_warning: job.dispose_warning } : {}),
     };
     if (withResult) {
       v.result = job.result; v.error = job.error; v.stopReason = job.stopReason;
@@ -324,7 +471,7 @@ export class WorkerRegistry {
   async spawnOneShot({
     task,
     tier = 'flash',
-    effort = 'max',
+    effort,
     cwd,
     source = 'api',
     provider,
@@ -336,6 +483,14 @@ export class WorkerRegistry {
     maxPermission,
     max_permission,
     createWorktree,
+    stall_timeout_sec,
+    stallTimeoutSec,
+    on_approval,
+    onApproval,
+    max_steps,
+    maxSteps,
+    max_output_tokens,
+    maxOutputTokens,
   }) {
     if (!TIERS.includes(tier)) throw new Error(`unknown tier "${tier}"`);
     // An explicit {provider, model} from the caller wins (the MCP process owns
@@ -345,7 +500,9 @@ export class WorkerRegistry {
     const bound = resolveTierBinding(tier, cfg);
     const resolvedProvider = typeof provider === 'string' && provider.trim() !== '' ? provider.trim() : bound.provider;
     const resolvedModel = typeof model === 'string' && model.trim() !== '' ? model.trim() : bound.model;
-    if (!['off', 'high', 'max'].includes(effort)) throw new Error(`unknown effort "${effort}"`);
+    // Effort: one shared resolver. An explicit but invalid effort is a 400,
+    // otherwise spec -> cfg.default_effort -> 'max' (see resolveDefaultEffort).
+    const resolvedEffort = resolveDefaultEffort(effort, cfg);
     // Validate permission & ceiling before touching cwd, loader, or sessions.
     const perm = resolveWorkerPermission({
       permission,
@@ -361,7 +518,7 @@ export class WorkerRegistry {
 
     const id = `hub-${this.nextId++}-${Date.now().toString(36)}`;
     const sessionId = `session-${randomUUID()}`;
-    const selection = { provider: resolvedProvider, model: resolvedModel, reasoningEffort: effort };
+    const selection = { provider: resolvedProvider, model: resolvedModel, reasoningEffort: resolvedEffort };
     const presets = this.ctx.get('agentPresets');
     const wanted = resolveEffectivePreset({ preset, tier, config: cfg });
     const presetId = presets === undefined
@@ -369,8 +526,35 @@ export class WorkerRegistry {
       : (await presets.resolve(!wanted || wanted === 'default' ? undefined : wanted)).id;
     const effectivePreset = presetId ?? wanted;
 
+    // Lifecycle knobs. Every one of them has a safe default, so a caller that
+    // names none still gets a bounded, fail-closed job: no silent stall, and an
+    // unattended escalation aborts instead of waiting for a human forever.
+    // Each falls back to the hub's own config (the settings panel / global
+    // config), then to the module default, so a panel edit takes effect on the
+    // next dispatch without a restart.
+    const resolvedStallTimeoutSec = resolveStallTimeoutSec([
+      { value: stall_timeout_sec },
+      { value: stallTimeoutSec },
+      { value: cfg.stall_timeout_sec },
+      { value: this.stallTimeoutSec },
+    ]);
+    const resolvedOnApproval = resolveOnApproval([
+      { value: on_approval },
+      { value: onApproval },
+      { value: cfg.on_approval },
+    ]);
+    // Hard budgets: an EXPLICIT value (including `null` = "unlimited") wins
+    // outright, so a dispatch can switch off a config cap. Only a caller that
+    // names neither falls back to the config.
+    const resolvedMaxSteps = (max_steps !== undefined || maxSteps !== undefined)
+      ? resolveOptionalCount([{ value: max_steps }, { value: maxSteps }])
+      : resolveOptionalCount([{ value: cfg.max_steps }]);
+    const resolvedMaxOutputTokens = (max_output_tokens !== undefined || maxOutputTokens !== undefined)
+      ? resolveOptionalCount([{ value: max_output_tokens }, { value: maxOutputTokens }])
+      : resolveOptionalCount([{ value: cfg.max_output_tokens }]);
+
     const job = {
-      id, sessionId, tier, model: resolvedModel, provider: resolvedProvider, effort, task, source, cwd: cwdPath,
+      id, sessionId, tier, model: resolvedModel, provider: resolvedProvider, effort: resolvedEffort, task, source, cwd: cwdPath,
       permission: perm.permission,
       effective_sandbox_mode: perm.effective_sandbox_mode,
       preset: effectivePreset,
@@ -381,8 +565,31 @@ export class WorkerRegistry {
       startedAt: new Date().toISOString(), endedAt: null,
       result: null, error: null, stopReason: null, handle: null, waiters: [],
       texts: [],
+      // Terminal-state gate + teardown bookkeeping (see settleJob): `settled` is
+      // the ONE authority on whether this job may still change, `_aborting`
+      // marks a takeover in progress so no second path starts a teardown.
+      settled: false,
+      _aborting: false,
+      dispose_timed_out: false,
+      dispose_warning: null,
+      lastEventAt: null,
+      lastEventMs: Date.now(),
+      lastTool: null,
+      blockedAction: null,
+      modifiedFiles: [],
+      _modifiedFilesSet: new Set(),
+      _pendingWriteCalls: new Map(),
+      stallTimer: null,
+      stallTimeoutSec: resolvedStallTimeoutSec,
+      onApproval: resolvedOnApproval,
+      maxSteps: resolvedMaxSteps,
+      maxOutputTokens: resolvedMaxOutputTokens,
+      _disposers: [],
     };
     this.jobs.set(id, job);
+    // Armed BEFORE `agents.create()`: a create that never returns is exactly the
+    // stall this watchdog exists for, so it must not wait for a handle.
+    this.armStallWatchdog(job);
 
     const runAttempt = async (attemptCwd, attemptSessionId, allowAutoDegrade) => {
       let attemptActive = true;
@@ -391,7 +598,32 @@ export class WorkerRegistry {
 
       const onEvent = (session, event) => {
         if (!attemptActive) return;
+        // A settled or aborting job ignores late events: the transcript is
+        // already reported and a takeover is deciding the terminal state.
+        if (job.settled || job._aborting) return;
         applyJobEvent(job, event, () => { aclDetected = true; });
+        this.touchStallWatchdog(job);
+        // HARD BUDGETS are checked on the counters this event just moved.
+        // Only a live, non-aborting job can trip them, and exactly one takeover
+        // wins because `abortForBudget` re-checks the same gate.
+        if (!job.settled && !job._aborting) {
+          if (job.maxSteps !== null && job.step > job.maxSteps) {
+            this.abortForBudget(job, null, `max_steps exceeded (${job.step} > ${job.maxSteps})`).catch((err) => {
+              this.ctx?.logger?.warn?.(`dsh-crew: budget abort failed for ${job.id}: ${err?.message ?? err}`);
+            });
+          } else if (job.maxOutputTokens !== null && job.tokens.output >= job.maxOutputTokens) {
+            this.abortForBudget(job, null, `max_output_tokens exceeded (${job.tokens.output} >= ${job.maxOutputTokens})`).catch((err) => {
+              this.ctx?.logger?.warn?.(`dsh-crew: budget abort failed for ${job.id}: ${err?.message ?? err}`);
+            });
+          } else if (event?.type === 'approval/asked') {
+            // Fire-and-forget ON PURPOSE: a session-event listener must return
+            // synchronously. Rejections are contained here so a failing takeover
+            // never becomes an unhandled rejection inside an event emitter.
+            this.handleApprovalAsked(job, event, null).catch((err) => {
+              this.ctx?.logger?.warn?.(`dsh-crew: approval abort failed for ${job.id}: ${err?.message ?? err}`);
+            });
+          }
+        }
         this.publish();
       };
 
@@ -413,6 +645,9 @@ export class WorkerRegistry {
             agentCtx.on('session/event', onEvent);
             agentCtx.on('agent/error', (payload) => {
               if (!attemptActive) return;
+              // Fix #1 (one-shot): an error arriving after the job settled must
+              // not rewrite a terminal state that a cancel/stall/abort wrote.
+              if (job.settled || job._aborting) return;
               const err = payload?.error;
               if (detectWindowsAclFailure(err)) aclDetected = true;
               if (job.status !== 'needs_input') job.error = err?.message ?? String(err);
@@ -420,8 +655,17 @@ export class WorkerRegistry {
           },
         });
         job.handle = handle;
-        if (job.status === 'needs_input' || job.status === 'cancelled') {
-          await handle.dispose();
+        // A cancel that landed while `agents.create()` was still in flight has
+        // already settled the job: this handle is then an orphan nobody will
+        // release for us, so it is torn down here under the same bounded
+        // teardown every other path uses (a hung dispose must not wedge the
+        // attempt forever).
+        // `_aborting` is included for the same reason: a takeover (stall /
+        // approval abort / cancel) that happened while the create was in flight
+        // has already claimed the handle for its own teardown.
+        if (job.settled || job._aborting || job.status === 'needs_input' || job.status === 'cancelled') {
+          job.handle = null;
+          await this.disposeJobHandle(job, handle);
           return { aclFailed: false };
         }
         try {
@@ -443,6 +687,11 @@ export class WorkerRegistry {
         await handle.agent.session.append('sandbox/mode', { mode: perm.effective_sandbox_mode });
         handle.agent.followup(userMessage(task));
         await handle.agent.whenIdle();
+        // A settled or ABORTING job (cancelled, stalled, approval abort) already
+        // reported its terminal state; writing another one here would overwrite
+        // it. `_aborting` covers the window between the takeover's decision and
+        // its `settleJob`, in which `whenIdle()` above may already have woken.
+        if (job.settled || job._aborting) return { aclFailed: false };
         if (job.status !== 'needs_input' && job.status !== 'cancelled') {
           job.result = job.texts.at(-1) ?? '';
           job.status = job.stopReason === 'completed' ? 'done' : 'failed';
@@ -453,9 +702,14 @@ export class WorkerRegistry {
         attemptActive = false;
         if (detectWindowsAclFailure(err)) aclDetected = true;
         const isAcl = aclDetected || detectWindowsAclFailure([job.error, job.reasonDetail]);
-        try { await handle?.dispose(); } catch {}
-        job.handle = null;
-        if (job.status === 'cancelled') return { aclFailed: false };
+        // A settled OR aborting job's handle was already claimed by whichever
+        // path took it down (cancel / stall / approval abort): disposing it here
+        // would be a second teardown of the same runtime.
+        if (!job.settled && !job._aborting) {
+          job.handle = null;
+          await this.disposeJobHandle(job, handle);
+        }
+        if (job.settled || job._aborting || job.status === 'cancelled') return { aclFailed: false };
         if (allowAutoDegrade && perm.permission === 'auto' && isAcl) {
           return { aclFailed: true };
         }
@@ -467,9 +721,11 @@ export class WorkerRegistry {
       // Same rule as the persistent runner: only a FAILED turn may be retried on
       // a worktree. A completed turn already delivered its result in the
       // caller's workspace, and relocating it would discard that.
-      if (job.status === 'failed' && allowAutoDegrade && perm.permission === 'auto' && isAcl) {
-        try { await handle?.dispose(); } catch {}
+      // An aborting job is on its way to a terminal state owned by a takeover:
+      // relocating it would revive a job nobody owns any more.
+      if (!job.settled && !job._aborting && job.status === 'failed' && allowAutoDegrade && perm.permission === 'auto' && isAcl) {
         job.handle = null;
+        await this.disposeJobHandle(job, handle);
         return { aclFailed: true };
       }
       return { aclFailed: false };
@@ -477,7 +733,9 @@ export class WorkerRegistry {
 
     const run = async () => {
       const first = await runAttempt(cwdPath, sessionId, true);
-      if (first.aclFailed && job.status !== 'cancelled') {
+      // A job that already reached its terminal state (cancel during create, a
+      // stall, an approval abort) must not be retried on a worktree.
+      if (first.aclFailed && !job.settled && !job._aborting && job.status !== 'cancelled') {
         const firstAclError = job.error;
         const worktreeFn = createWorktree ?? this.createWorktree ?? createTempWorktree;
         let wt;
@@ -488,7 +746,7 @@ export class WorkerRegistry {
           job.error = firstAclError ? `${firstAclError}; ${wtErr?.message ?? wtErr}` : (wtErr?.message ?? String(wtErr));
           return;
         }
-        if (job.status === 'cancelled') return;
+        if (job.settled || job._aborting || job.status === 'cancelled') return;
         const attemptCwd = wt?.cwd ?? wt?.worktreePath;
         if (!attemptCwd) {
           job.status = 'failed';
@@ -510,7 +768,16 @@ export class WorkerRegistry {
         job.stopReason = null;
         job.reasonDetail = undefined;
         job.currentTool = null;
+        job.lastTool = null;
+        job.blockedAction = null;
+        // The retry is a FRESH attempt: its write bookkeeping starts empty and
+        // recorded files stay (they were really written before the retry).
+        job._pendingWriteCalls.clear();
         job.texts = [];
+        // A retry runs in a new session, which may take a while to speak: the
+        // stall budget is re-armed here instead of counting against the attempt
+        // that just failed.
+        this.armStallWatchdog(job);
         this.publish();
         await runAttempt(attemptCwd, retrySessionId, false);
       }
@@ -518,20 +785,39 @@ export class WorkerRegistry {
 
     job.promise = run()
       .catch((err) => {
+        // A settled/aborting job already has a terminal state written (or being
+        // written) by a takeover; a late throw must not rewrite it.
+        if (job.settled || job._aborting) return;
         if (job.status === 'running') job.status = 'failed';
         job.error = job.error ?? (err?.message ?? String(err));
       })
       .finally(async () => {
-        job.endedAt = new Date().toISOString();
-        job.currentTool = null;
-        this.publish();
-        for (const w of job.waiters.splice(0)) w();
+        // Strict teardown: no stall timer may outlive the attempt, and a job
+        // that reached `finally` without a terminal transition still gets the
+        // terminal bookkeeping (result, timestamps, waiters) exactly once.
+        this.clearStallWatchdog(job);
+        // A takeover (stall / approval abort / cancel) sets `_aborting` BEFORE
+        // its asynchronous handle teardown, and `agent.cancel()` can wake the
+        // `whenIdle()` this attempt is parked on, so this `finally` may run
+        // while that teardown is still in flight. The takeover owns BOTH the
+        // terminal state and the handle then: settling here would overwrite its
+        // 'stalled'/'approval_required' state, and disposing here would tear down
+        // the same runtime a second time.
+        if (job._aborting) return;
+        // Idempotent: a job that already settled (cancel, stall, approval abort)
+        // is left exactly as that path wrote it.
+        settleJob(this, job, {
+          status: job.status === 'running' ? 'failed' : job.status,
+          error: job.error ?? undefined,
+          result: job.status === 'needs_input' ? job.result : (job.texts.at(-1) ?? ''),
+        });
         // One-shot jobs own their runtime for exactly one turn: the session has
         // been flushed above, so the handle must not outlive the job (it used to
         // leak one live agent per dispatch). Persistent turns keep theirs.
         if (job.persistent !== true) {
-          try { await job.handle?.dispose(); } catch {}
+          const handle = job.handle;
           job.handle = null;
+          await this.disposeJobHandle(job, handle);
         }
       });
 
@@ -543,11 +829,244 @@ export class WorkerRegistry {
     const job = this.jobs.get(id);
     if (!job) return undefined;
     if (job.status !== 'running') return job;
-    await Promise.race([
-      new Promise((res) => job.waiters.push(res)),
-      timeoutMs > 0 ? new Promise((res) => setTimeout(res, timeoutMs)) : Promise.resolve(),
-    ]);
+    // The waiter is REMOVED again when it times out: a long-lived hub
+    // accumulates one entry per abandoned `?wait=` poll otherwise, and every
+    // later publish would wake dead waiters. The timer is unref'd so a pending
+    // wait never holds the process (or `node --test`) open.
+    let timer = null;
+    let waiter = null;
+    const timeoutPromise = timeoutMs > 0
+      ? new Promise((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+        timer.unref?.();
+      })
+      : Promise.resolve();
+    try {
+      await Promise.race([
+        new Promise((res) => {
+          waiter = () => { if (timer !== null) clearTimeout(timer); res(); };
+          job.waiters.push(waiter);
+        }),
+        timeoutPromise,
+      ]);
+    } finally {
+      const index = job.waiters.indexOf(waiter);
+      if (index !== -1) job.waiters.splice(index, 1);
+      if (timer !== null) clearTimeout(timer);
+    }
     return job;
+  }
+
+  // ---------- bounded teardown ----------
+
+  /**
+   * Dispose one handle under the registry's time budget and RECORD an overrun.
+   *
+   * Every teardown in this file funnels through here so the outcome is
+   * observable: a dispose that overran does not mean the child process is gone,
+   * and a caller that saw a clean `cancelled` would have no way to know. The
+   * flag is written onto the job (when there is one) and published, then
+   * returned so the caller can react without re-reading the job.
+   */
+  async disposeJobHandle(job, handle, { publish = true } = {}) {
+    const { timedOut } = await disposeHandleBounded(handle, this.disposeTimeoutMs);
+    if (timedOut && job !== null && job !== undefined) {
+      job.dispose_timed_out = true;
+      job.dispose_warning = DISPOSE_TIMEOUT_WARNING;
+      if (publish) this.publish();
+    }
+    return timedOut;
+  }
+
+  // ---------- no-event stall watchdog ----------
+  //
+  // ORTHOGONAL to armTurnWatchdog on purpose. The turn watchdog bounds a whole
+  // persistent turn by WALL CLOCK and fires exactly once at its budget; this one
+  // asks a different question — "has the worker gone silent?" — and fires after
+  // `stallTimeoutSec` with NO session activity, no matter how long the turn has
+  // been running. A healthy three-hour turn that keeps emitting events never
+  // trips it, and a worker that goes quiet for two minutes trips it even though
+  // its wall-clock budget is hours away. Neither timer cancels nor replaces the
+  // other: they answer different failures and both may be armed.
+
+  /**
+   * (Re)arm the no-event watchdog. A disabled budget, or a job that is already
+   * settled, arms nothing — an armed timer on a dead job would fire a second
+   * terminal transition.
+   */
+  armStallWatchdog(job, rec = null) {
+    if (!job) return;
+    if (!Number.isFinite(job.stallTimeoutSec) || job.stallTimeoutSec <= 0 || job.settled) return;
+    if (job.stallTimer != null) {
+      try { clearTimeout(job.stallTimer); } catch {}
+      job.stallTimer = null;
+    }
+    job.stallTimer = setTimeout(() => {
+      // A rejected `fireStallWatchdog` must never surface as an unhandled
+      // rejection from a timer callback.
+      this.fireStallWatchdog(job, rec).catch((err) => {
+        this.ctx?.logger?.warn?.(`dsh-crew: stall watchdog failed for ${job.id}: ${err?.message ?? err}`);
+      });
+    }, job.stallTimeoutSec * 1000);
+    // Never hold the process (or `node --test`) open for a watchdog.
+    job.stallTimer.unref?.();
+  }
+
+  /** Record session activity and restart the no-event budget from now. */
+  touchStallWatchdog(job, rec = null) {
+    if (!job) return;
+    const now = Date.now();
+    job.lastEventMs = now;
+    job.lastEventAt = new Date(now).toISOString();
+    if (!job.settled && !job._aborting && job.stallTimeoutSec > 0) this.armStallWatchdog(job, rec);
+  }
+
+  /** Cancel the no-event watchdog. Idempotent and safe on an already-fired timer. */
+  clearStallWatchdog(job) {
+    if (job?.stallTimer != null) {
+      try { clearTimeout(job.stallTimer); } catch {}
+      job.stallTimer = null;
+    }
+  }
+
+  /**
+   * The worker went silent: reclaim the job instead of waiting forever.
+   *
+   * Order matters. `_aborting` is set and both timers are cleared FIRST, so the
+   * attempt's own `finally` and any late event see a job that is already being
+   * taken down and stand aside. Only then is the handle cancelled (best effort:
+   * a wedged runtime may not answer) and disposed under the time budget, and
+   * only then does the job settle — a caller released by `settleJob` must never
+   * observe a half-torn-down job.
+   */
+  async fireStallWatchdog(job, rec = null) {
+    if (!job || job.settled || job._aborting) return;
+    job._aborting = true;
+    this.clearStallWatchdog(job);
+    try { job.handle?.agent?.cancel?.({ kind: 'hook', reason: 'stalled' }); } catch {}
+    const handle = job.handle;
+    job.handle = null;
+    // A persistent turn's runtime lives on the RECORD, not only on the job: if
+    // this timeout is the one that owns the handle, the record must forget it
+    // too, or every later turn would reuse a disposed runtime.
+    if (rec !== null && rec !== undefined && rec.handle === handle) rec.handle = null;
+    // The terminal state must be written no matter how the teardown goes: a
+    // throwing dispose would otherwise leave the job forever `running` (and its
+    // callers blocked in `?wait=`). `_aborting` keeps the attempt's own
+    // `finally` out of the way, so this is the only writer.
+    let timedOut = false;
+    try {
+      timedOut = await this.disposeJobHandle(job, handle, { publish: false });
+    } finally {
+      settleJob(this, job, {
+        status: 'failed',
+        stopReason: 'stalled',
+        error: `worker stalled: no session events for ${job.stallTimeoutSec}s (lastTool=${job.lastTool ?? 'none'})`,
+        result: job.texts.at(-1) ?? '',
+        rec,
+      });
+      // The handle teardown happened BEFORE the terminal state existed; publish
+      // once more so the shard carries `dispose_timed_out` WITH the settled job.
+      if (timedOut) this.publish();
+    }
+  }
+
+  // ---------- hard execution budgets (max_steps / max_output_tokens) ----------
+
+  /**
+   * Stop a job that blew a HARD budget.
+   *
+   * This is a hard counter, not a heuristic: the caller named a number, the
+   * event stream already moved the counter past it, and the job is taken down
+   * at once with `stopReason: 'budget_exceeded'`. Nothing here guesses about
+   * whether the worker "seemed" unfinished — that is exactly why the two
+   * budgets are separate from the stall and wall-clock watchdogs, which answer
+   * different questions (silence, and elapsed time).
+   *
+   * Order matters and mirrors `fireStallWatchdog`: `_aborting` and both timers
+   * are cleared FIRST, so the attempt's own `finally`, a late event, and a
+   * concurrently firing watchdog all stand aside; the handle is then cancelled
+   * best-effort and disposed under the time budget; and only then is the
+   * terminal state written. `settleJob` keeps `modifiedFiles`, `tokens`, `step`
+   * and `texts` exactly as they stood, because the partial work is the most
+   * useful thing a caller can get back from a budget stop.
+   */
+  async abortForBudget(job, rec = null, reason = 'budget exceeded') {
+    if (!job || job.settled || job._aborting) return;
+    job._aborting = true;
+    this.clearStallWatchdog(job);
+    try { job.handle?.agent?.cancel?.({ kind: 'hook', reason: 'budget_exceeded' }); } catch {}
+    const handle = job.handle;
+    job.handle = null;
+    // Same rule as the stall/approval paths: a persistent record that this
+    // takeover disposes must not keep pointing at the dead runtime.
+    if (rec !== null && rec !== undefined && rec.handle === handle) rec.handle = null;
+    // `settleJob` runs in `finally`: a teardown that throws must not leave the
+    // job `running` (and its `?wait=` callers blocked) forever.
+    let timedOut = false;
+    try {
+      timedOut = await this.disposeJobHandle(job, handle, { publish: false });
+    } finally {
+      settleJob(this, job, {
+        status: 'failed',
+        stopReason: 'budget_exceeded',
+        error: reason,
+        result: job.texts.at(-1) ?? '',
+        rec,
+      });
+      // The teardown happened BEFORE the terminal state existed; publish once
+      // more so the shard carries `dispose_timed_out` WITH the settled job.
+      if (timedOut) this.publish();
+    }
+  }
+
+  // ---------- approval/asked (fail-closed fast path) ----------
+
+  /**
+   * Decide what an `approval/asked` SESSION event means for the turn.
+   *
+   * Nobody attends a worker session, so an escalation that waits for a human
+   * waits forever — and the wall-clock watchdog would only rescue it much
+   * later. Under the default `onApproval: 'abort'` the turn is taken down as
+   * soon as the escalation is SEEN; `onApproval: 'wait'` records it and keeps
+   * waiting for a caller/human that may still answer.
+   *
+   * `job.modifiedFiles` and `job.texts` are deliberately preserved: the work
+   * done before the escalation is the most useful thing the caller can get back,
+   * and it is the whole reason `result` falls back to the last transcript entry.
+   */
+  async handleApprovalAsked(job, event, rec = null) {
+    if (!job) return;
+    job.blockedAction = describeBlockedAction(job, event);
+    if (job.onApproval === 'wait') {
+      this.publish();
+      return;
+    }
+    if (job.settled || job._aborting) return;
+    job._aborting = true;
+    this.clearStallWatchdog(job);
+    try { job.handle?.agent?.cancel?.({ kind: 'hook', reason: 'approval_required' }); } catch {}
+    const handle = job.handle;
+    job.handle = null;
+    // Same rule as the stall path: a persistent record whose runtime this
+    // takeover disposes must not keep pointing at it.
+    if (rec !== null && rec !== undefined && rec.handle === handle) rec.handle = null;
+    const blocked = job.blockedAction;
+    // `settleJob` runs in `finally`: a teardown that throws must not leave the
+    // job `running` with an escalation nobody can answer (fail-closed).
+    let timedOut = false;
+    try {
+      timedOut = await this.disposeJobHandle(job, handle, { publish: false });
+    } finally {
+      settleJob(this, job, {
+        status: 'failed',
+        stopReason: 'approval_required',
+        error: `approval required for ${blocked.toolName ?? 'action'}: ${blocked.reason ?? 'escalation requested'}`,
+        result: job.texts.at(-1) ?? '',
+        rec,
+      });
+      if (timedOut) this.publish();
+    }
   }
 
   // ---------- persistent sessions (opt-in) ----------
@@ -580,12 +1099,35 @@ export class WorkerRegistry {
     agentCtx.on('session/event', (_session, event) => {
       const job = rec.activeJob;
       if (job === null || job === undefined || job.status !== 'running') return;
+      // A settled or aborting job takes no further events: the terminal state is
+      // already written and a takeover is in progress.
+      if (job.settled || job._aborting) return;
       applyJobEvent(job, event, () => { job.aclDetected = true; });
+      this.touchStallWatchdog(job, rec);
+      // Hard budgets, on the counters the event just moved. `rec` travels so a
+      // budget stop also releases the persistent record's handle.
+      if (!job.settled && !job._aborting) {
+        if (job.maxSteps !== null && job.step > job.maxSteps) {
+          this.abortForBudget(job, rec, `max_steps exceeded (${job.step} > ${job.maxSteps})`).catch((err) => {
+            this.ctx?.logger?.warn?.(`dsh-crew: budget abort failed for ${job.id}: ${err?.message ?? err}`);
+          });
+        } else if (job.maxOutputTokens !== null && job.tokens.output >= job.maxOutputTokens) {
+          this.abortForBudget(job, rec, `max_output_tokens exceeded (${job.tokens.output} >= ${job.maxOutputTokens})`).catch((err) => {
+            this.ctx?.logger?.warn?.(`dsh-crew: budget abort failed for ${job.id}: ${err?.message ?? err}`);
+          });
+        } else if (event?.type === 'approval/asked') {
+          this.handleApprovalAsked(job, event, rec).catch((err) => {
+            this.ctx?.logger?.warn?.(`dsh-crew: approval abort failed for ${job.id}: ${err?.message ?? err}`);
+          });
+        }
+      }
       this.publish();
     });
     agentCtx.on('agent/error', (payload) => {
       const job = rec.activeJob;
       if (job === null || job === undefined || job.status !== 'running') return;
+      // A settled/aborting turn keeps the terminal state it already wrote.
+      if (job.settled || job._aborting) return;
       const err = payload?.error;
       if (detectWindowsAclFailure(err)) job.aclDetected = true;
       if (job.status !== 'needs_input') job.error = err?.message ?? String(err);
@@ -633,7 +1175,9 @@ export class WorkerRegistry {
       } else {
         job.handle = handle;
       }
-      if (job.status === 'needs_input' || job.status === 'cancelled') return { aclFailed: false };
+      // `_aborting` also stands aside: a takeover opened its teardown while the
+      // handle was being created, and that path owns the runtime now.
+      if (job.settled || job._aborting || job.status === 'needs_input' || job.status === 'cancelled') return { aclFailed: false };
       try {
         // Group the worker session under the workspace of its cwd, exactly as
         // the one-shot path does, so a persistent worker stays visible there.
@@ -676,6 +1220,12 @@ export class WorkerRegistry {
       job.effective_sandbox_mode = perm.effective_sandbox_mode;
       handle.agent.followup(userMessage(task));
       await handle.agent.whenIdle();
+      // Fix #1 shared by both runners: a turn that was cancelled, stalled or
+      // aborted while `whenIdle()` was pending must NOT write a terminal state
+      // of its own. Without this guard the late write-back clobbered the
+      // `cancelled` status, and on a persistent session it could do so after a
+      // SUCCESSOR turn had already claimed the record.
+      if (!this.stillOwnsTurn(rec, job) || job.settled || job._aborting) return { aclFailed: false };
       if (job.status !== 'needs_input' && job.status !== 'cancelled') {
         job.result = job.texts.at(-1) ?? '';
         job.status = job.stopReason === 'completed' ? 'done' : 'failed';
@@ -685,18 +1235,18 @@ export class WorkerRegistry {
     } catch (err) {
       if (detectWindowsAclFailure(err)) job.aclDetected = true;
       const isAcl = job.aclDetected === true || detectWindowsAclFailure([job.error, job.reasonDetail, err]);
-      if (job.status === 'cancelled') return { aclFailed: false };
+      if (job.settled || job._aborting || job.status === 'cancelled') return { aclFailed: false };
       if (allowDegrade && perm.permission === 'auto' && isAcl) {
         // The caller rebuilds this turn on a worktree, so this runtime is done.
-        try { await handle?.dispose(); } catch {}
         if (rec.handle === handle) rec.handle = null;
         job.handle = null;
+        await this.disposeJobHandle(job, handle);
         return { aclFailed: true };
       }
       if (!reuseHandle) {
-        try { await handle?.dispose(); } catch {}
         if (rec.handle === handle) rec.handle = null;
         job.handle = null;
+        await this.disposeJobHandle(job, handle);
       }
       throw err;
     }
@@ -707,10 +1257,10 @@ export class WorkerRegistry {
     // produced in the caller's workspace. Only a FAILED turn may be retried
     // elsewhere. (Before this guard, an `auto` turn that merely read a file
     // containing ACL source text and then completed was relocated.)
-    if (job.status === 'failed' && allowDegrade && perm.permission === 'auto' && isAcl) {
-      try { await handle?.dispose(); } catch {}
+    if (!job.settled && !job._aborting && job.status === 'failed' && allowDegrade && perm.permission === 'auto' && isAcl) {
       if (rec.handle === handle) rec.handle = null;
       job.handle = null;
+      await this.disposeJobHandle(job, handle);
       return { aclFailed: true };
     }
     return { aclFailed: false };
@@ -732,10 +1282,7 @@ export class WorkerRegistry {
     const bound = resolveTierBinding(tier, cfg);
     const provider = nonBlank(spec.provider) ?? bound.provider;
     const model = nonBlank(spec.model) ?? bound.model;
-    const effort = nonBlank(spec.effort) ?? rec.selectionRef?.current?.reasoningEffort ?? 'max';
-    if (!['off', 'high', 'max'].includes(effort)) {
-      throw new HubRequestError(`unknown effort ${JSON.stringify(effort)}`, { status: 400, code: 'INVALID_EFFORT' });
-    }
+    const effort = resolveDefaultEffort(spec.effort, cfg, rec.selectionRef?.current?.reasoningEffort);
     const perm = resolveWorkerPermission({
       permission: nonBlank(spec.permission) ?? rec.permission,
       allowConcurrentCwd: Boolean(spec.allowConcurrentCwd ?? spec.allow_concurrent_cwd),
@@ -764,6 +1311,26 @@ export class WorkerRegistry {
     rec.turnEpoch += 1;
     const turnEpoch = rec.turnEpoch;
 
+    const resolvedStallTimeoutSec = resolveStallTimeoutSec([
+      { value: spec.stall_timeout_sec },
+      { value: spec.stallTimeoutSec },
+      { value: rec.stallTimeoutSec },
+      { value: cfg.stall_timeout_sec },
+      { value: this.stallTimeoutSec },
+    ]);
+    const resolvedOnApproval = resolveOnApproval([
+      { value: spec.on_approval },
+      { value: spec.onApproval },
+      { value: cfg.on_approval },
+    ]);
+    // Explicit (including `null` = unlimited) wins over the config cap.
+    const resolvedMaxSteps = (spec.max_steps !== undefined || spec.maxSteps !== undefined)
+      ? resolveOptionalCount([{ value: spec.max_steps }, { value: spec.maxSteps }])
+      : resolveOptionalCount([{ value: cfg.max_steps }]);
+    const resolvedMaxOutputTokens = (spec.max_output_tokens !== undefined || spec.maxOutputTokens !== undefined)
+      ? resolveOptionalCount([{ value: spec.max_output_tokens }, { value: spec.maxOutputTokens }])
+      : resolveOptionalCount([{ value: cfg.max_output_tokens }]);
+
     const job = {
       id: `hub-${this.nextId++}-${Date.now().toString(36)}`,
       sessionId: rec.sessionId, persistent: true, turnIndex: rec.turns,
@@ -781,10 +1348,31 @@ export class WorkerRegistry {
       startedAt: new Date().toISOString(), endedAt: null,
       result: null, error: null, stopReason: null, handle: rec.handle, waiters: [], texts: [],
       watchdogTimer: null,
+      // Terminal-state gate + teardown bookkeeping (see settleJob).
+      settled: false,
+      _aborting: false,
+      dispose_timed_out: false,
+      dispose_warning: null,
+      lastEventAt: null,
+      lastEventMs: Date.now(),
+      lastTool: null,
+      blockedAction: null,
+      modifiedFiles: [],
+      _modifiedFilesSet: new Set(),
+      _pendingWriteCalls: new Map(),
+      stallTimer: null,
+      stallTimeoutSec: resolvedStallTimeoutSec,
+      onApproval: resolvedOnApproval,
+      maxSteps: resolvedMaxSteps,
+      maxOutputTokens: resolvedMaxOutputTokens,
+      _disposers: [],
     };
     this.jobs.set(job.id, job);
     rec.activeJob = job;
     this.armTurnWatchdog(rec, job, spec);
+    // ORTHOGONAL to the wall-clock watchdog above: this one bounds SILENCE, not
+    // elapsed time, and both stay armed for the whole turn.
+    this.armStallWatchdog(job, rec);
 
     const worktreeFn = spec.createWorktree ?? this.createWorktree ?? createTempWorktree;
 
@@ -798,7 +1386,7 @@ export class WorkerRegistry {
         reuseHandle: rec.handle !== null,
         task,
       });
-      if (!first.aclFailed || job.status === 'cancelled' || rec.isolation === 'git-worktree') return;
+      if (!first.aclFailed || job.settled || job._aborting || job.status === 'cancelled' || rec.isolation === 'git-worktree') return;
 
       // Windows ACL failure under `permission: "auto"`: keep serving the same
       // visible session_id from a temporary git worktree. rec.sessionId and
@@ -845,10 +1433,14 @@ export class WorkerRegistry {
         },
       });
       if (rec.handle !== null) {
-        try { await rec.handle.dispose(); } catch {}
+        const staleHandle = rec.handle;
         rec.handle = null;
+        await this.disposeJobHandle(job, staleHandle);
       }
-      if (job.status === 'cancelled') return;
+      // A settled or cancelled turn — or one whose takeover already started
+      // (`_aborting`) — must not be revived into `running` for a retry: the
+      // terminal state written by cancel/stall/abort stands.
+      if (job.settled || job._aborting || job.status === 'cancelled') return;
       job.worktree_path = rec.worktreePath;
       job.isolation = rec.isolation;
       job.degraded_from = rec.degradedFrom;
@@ -862,7 +1454,12 @@ export class WorkerRegistry {
       job.stopReason = null;
       job.reasonDetail = undefined;
       job.currentTool = null;
+      job.lastTool = null;
+      job.blockedAction = null;
+      job._pendingWriteCalls.clear();
       job.texts = [];
+      // The retry is a fresh runtime: its no-event budget restarts here.
+      this.armStallWatchdog(job, rec);
       this.publish();
       await this.runPersistentAttempt(rec, job, {
         attemptCwd: rec.effectiveCwd,
@@ -877,6 +1474,11 @@ export class WorkerRegistry {
 
     job.promise = run()
       .catch((err) => {
+        // A settled job already wrote its terminal state; a late throw must not
+        // rewrite it (the job's own `finally` still runs and finishes cleanly).
+        // An aborting job is being taken down by a takeover that owns that
+        // state — this catch must not touch it either.
+        if (job.settled || job._aborting) return;
         if (this.stillOwnsTurn(rec, job) && job.status === 'running') job.status = 'failed';
         job.error = job.error ?? (err?.message ?? String(err));
       })
@@ -884,15 +1486,24 @@ export class WorkerRegistry {
         // A0/A1: a zombie turn (one that timed out and settled later) must not
         // touch the record at all — a successor may own it by now. The job's own
         // bookkeeping still finishes, so a caller waiting on it is released.
+        // `settleJob` re-checks ownership itself, so a stale turn cannot reclaim
+        // a record that was handed on.
+        // Both timers are disarmed unconditionally: no watchdog may outlive the
+        // turn, even one whose terminal state a takeover already wrote.
         this.clearTurnWatchdog(job);
-        job.endedAt = new Date().toISOString();
-        job.currentTool = null;
-        if (this.stillOwnsTurn(rec, job)) {
-          rec.lastActiveAt = Date.now();
-          if (rec.status === 'running') rec.status = 'idle';
-        }
-        this.publish();
-        for (const w of job.waiters.splice(0)) w();
+        this.clearStallWatchdog(job);
+        // The takeover (stall / approval abort / cancel) sets `_aborting` before
+        // its asynchronous teardown and `agent.cancel()` may resolve the pending
+        // `whenIdle()`, so this `finally` can run while that teardown is still in
+        // flight. The takeover owns the terminal state then; settling here would
+        // overwrite its 'stalled'/'approval_required' stopReason and error.
+        if (job._aborting) return;
+        settleJob(this, job, {
+          status: job.status === 'running' ? 'failed' : job.status,
+          error: job.error ?? undefined,
+          result: job.status === 'needs_input' ? job.result : (job.texts.at(-1) ?? ''),
+          rec,
+        });
       });
     return job;
   }
@@ -970,37 +1581,36 @@ export class WorkerRegistry {
   fireTurnWatchdog(rec, job, ms) {
     // A newer turn may already own the record (the hung turn was superseded).
     // Then this timer is a stale no-op — it must not touch anything.
-    if (!this.stillOwnsTurn(rec, job)) {
+    // A job whose takeover is already in progress (`_aborting`) is likewise
+    // skipped: whoever set that flag owns the terminal state and the handle.
+    if (!this.stillOwnsTurn(rec, job) || job.settled || job._aborting) {
       this.clearTurnWatchdog(job);
       return;
     }
     this.clearTurnWatchdog(job);
     const minutes = Math.round((ms / 60_000) * 10) / 10;
     try { job.handle?.agent?.cancel?.({ kind: 'timeout', reason: 'persistent-turn-timeout' }); } catch {}
-    job.status = 'failed';
-    job.stopReason = 'timeout';
-    job.error = `persistent turn timed out after ${ms} ms (${minutes} min): the worker never settled, so the hub reclaimed the session. The session itself is intact and returned to idle — the next turn on this session_id is accepted; retry the task, or close the session with dsh_session_close if it should be abandoned.`;
-    job.currentTool = null;
-    job.endedAt = new Date().toISOString();
-    // Reclaim the record so later turns are admitted again. Guarded by BOTH
-    // ownership checks inside stillOwnsTurn, re-verified here because the guards
-    // are what make the state transition safe.
-    if (this.stillOwnsTurn(rec, job)) {
-      rec.lastActiveAt = Date.now();
-      if (rec.status === 'running') rec.status = 'idle';
-    }
-    this.publish();
-    // A caller blocked in hub.get(id, wait) must not stay blocked on a turn that
-    // is now failed.
-    for (const w of job.waiters.splice(0)) w();
+    // The terminal state goes through the same idempotent gate as every other
+    // path: this also disarms the no-event watchdog, so a turn reclaimed here
+    // can never be taken down a SECOND time by the stall guard (which would
+    // dispose the handle this path deliberately keeps). Semantics are unchanged:
+    // the same status/stopReason/error are written, the record is released, and
+    // the waiters are woken.
+    settleJob(this, job, {
+      status: 'failed',
+      stopReason: 'timeout',
+      error: `persistent turn timed out after ${ms} ms (${minutes} min): the worker never settled, so the hub reclaimed the session. The session itself is intact and returned to idle — the next turn on this session_id is accepted; retry the task, or close the session with dsh_session_close if it should be abandoned.`,
+      rec,
+    });
   }
 
   /** Open a NEW persistent session and run its first turn. */
   async spawnPersistentSession(spec = {}) {
     const tier = nonBlank(spec.tier) ?? 'flash';
     if (!TIERS.includes(tier)) throw new Error(`unknown tier "${tier}"`);
-    const effort = nonBlank(spec.effort) ?? 'max';
-    if (!['off', 'high', 'max'].includes(effort)) throw new Error(`unknown effort "${effort}"`);
+    const cfg = this.getConfig?.() ?? {};
+    // Same single resolver every other entry point uses: spec -> cfg -> 'max'.
+    const effort = resolveDefaultEffort(spec.effort, cfg);
     // Validate the permission, ceiling and cwd before touching any runtime.
     const perm = resolveWorkerPermission({
       permission: spec.permission,
@@ -1009,7 +1619,6 @@ export class WorkerRegistry {
     });
     if (!isAbsoluteCwd(spec.cwd)) throw new Error('cwd must be an absolute path');
     const cwdPath = canonicalCwd(spec.cwd);
-    const cfg = this.getConfig?.() ?? {};
     const bound = resolveTierBinding(tier, cfg);
     const provider = nonBlank(spec.provider) ?? bound.provider;
     const model = nonBlank(spec.model) ?? bound.model;
@@ -1150,7 +1759,7 @@ export class WorkerRegistry {
     const cwdPath = canonicalCwd(spec.cwd);
     const cfg = this.getConfig?.() ?? {};
     const tier = nonBlank(spec.tier) ?? nonBlank(cfg.default_tier) ?? 'flash';
-    const effort = nonBlank(spec.effort) ?? nonBlank(cfg.default_effort) ?? 'max';
+    const effort = resolveDefaultEffort(spec.effort, cfg);
     const bound = resolveTierBinding(tier, cfg);
     const provider = nonBlank(spec.provider) ?? bound.provider;
     const model = nonBlank(spec.model) ?? bound.model;
@@ -1261,7 +1870,7 @@ export class WorkerRegistry {
     // to prevent. Re-check after the await: dispose the runtime we just built and
     // refuse, instead of leaking a hidden live agent for a closed session.
     if (this.closedSessions.has(sessionId)) {
-      try { await handle?.dispose(); } catch {}
+      await this.disposeJobHandle(null, handle);
       this.publish();
       throw new HubRequestError('session is closed', { status: 409, code: 'SESSION_CLOSED' });
     }
@@ -1304,18 +1913,28 @@ export class WorkerRegistry {
       const active = rec.activeJob;
       rec.activeJob = null;
       if (active !== null && active !== undefined) {
-        // Nothing may fire for a closed session.
+        // Nothing may fire for a closed session — neither watchdog may outlive
+        // it. `settleJob` also releases every caller blocked on `?wait=`: a
+        // closed session's turn would otherwise leave them waiting forever.
         this.clearTurnWatchdog(active);
-        if (active.status === 'running') {
-          try { active.handle?.agent?.cancel?.({ kind: 'user' }); } catch {}
-          active.status = 'cancelled';
-          active.error = 'session closed';
+        this.clearStallWatchdog(active);
+        // Only a genuinely unfinished turn is rewritten: a turn that already
+        // settled (or already failed on its own terms) keeps its own record.
+        if (!active.settled && (active.status === 'running' || active.status === 'needs_input')) {
+          if (!active._aborting) {
+            try { active.handle?.agent?.cancel?.({ kind: 'user' }); } catch {}
+          }
+          settleJob(this, active, { status: 'cancelled', stopReason: 'cancelled', error: 'session closed', rec });
+        } else if (!active.settled) {
+          // Still released, but without inventing a cancellation: the job's own
+          // terminal state stands. `settleJob` is what wakes `?wait=` callers.
+          settleJob(this, active, { status: active.status, rec });
         }
       }
       this.persistentSessions.delete(sessionId);
     }
     this.rememberClosedSession(sessionId, reason);
-    if (handle !== null) { try { await handle.dispose(); } catch {} }
+    if (handle !== null) await this.disposeJobHandle(null, handle);
     this.publish();
     return { session_id: sessionId, closed: true };
   }
@@ -1346,24 +1965,38 @@ export class WorkerRegistry {
     return closed;
   }
 
+  /**
+   * Cancel one job by request.
+   *
+   * `needs_input` is cancellable exactly like `running`: a job parked on a
+   * question nobody will answer would otherwise be un-cancellable, i.e. it
+   * would hold its handle until the hub died.
+   *
+   * The terminal state is written through `settleJob`, which is what makes a
+   * cancel win the race against a turn that settles a moment later (and what
+   * releases a caller blocked in `?wait=`). Only then is the runtime torn down,
+   * under the registry's dispose budget: a dispose that hangs must not keep the
+   * cancel response hostage.
+   */
   async cancel(id) {
     const job = this.jobs.get(id);
     if (!job) return undefined;
-    if (job.status === 'running') {
-      // The turn is over either way, so its watchdog must not outlive it.
-      this.clearTurnWatchdog(job);
-      job.status = 'cancelled';
-      job.error = 'cancelled by request';
-      const rec = job.persistent === true ? this.persistentSessions.get(job.sessionId) : undefined;
-      if (rec !== undefined) {
-        // A persistent session keeps its handle: cancel only the in-flight turn.
-        try { job.handle?.agent?.cancel?.({ kind: 'user' }); } catch {}
-        if (this.stillOwnsTurn(rec, job)) { rec.status = 'idle'; rec.lastActiveAt = Date.now(); }
-      } else {
-        try { await job.handle?.dispose(); } catch {}
-      }
-      this.publish();
+    if (job.settled) return job;
+    if (job.status !== 'running' && job.status !== 'needs_input') return job;
+    const rec = job.persistent === true ? this.persistentSessions.get(job.sessionId) : undefined;
+    if (!job._aborting) {
+      // Signal cancellation to both persistent and one-shot runtimes so an
+      // active tool/command aborts immediately rather than waiting out dispose().
+      try { job.handle?.agent?.cancel?.({ kind: 'user' }); } catch {}
     }
+    job._aborting = true;
+    settleJob(this, job, { status: 'cancelled', stopReason: 'cancelled', error: 'cancelled by request', rec });
+    if (rec === undefined) {
+      const handle = job.handle;
+      job.handle = null;
+      await this.disposeJobHandle(job, handle);
+    }
+    this.publish();
     return job;
   }
 
@@ -1376,8 +2009,23 @@ export class WorkerRegistry {
       try { await this.closePersistentSession(rec.sessionId, { reason: 'hub-dispose' }); } catch {}
     }
     for (const job of this.jobs.values()) {
-      if (job.status === 'running') { try { await job.handle?.dispose(); } catch {} }
+      // EVERY unfinished job is settled here, not just the `running` ones: a
+      // job parked in `needs_input` never settles on its own, and leaving it
+      // live means `GET /jobs/:id?wait=` blocks until the caller gives up. The
+      // handles are torn down under the same bounded budget so one hung runtime
+      // cannot hang the whole shutdown.
+      if (job.settled) continue;
+      // Only a job that is still LIVE needs settling here. A job that already
+      // reached a terminal status (a timed-out turn, a failed attempt whose
+      // `finally` has not run yet) keeps the state it honestly reported.
+      if (job.status !== 'running' && job.status !== 'needs_input') continue;
+      job._aborting = true;
+      settleJob(this, job, { status: 'cancelled', stopReason: 'hub_disposed', error: 'hub disposed' });
+      const handle = job.handle;
+      job.handle = null;
+      await this.disposeJobHandle(job, handle);
     }
+    this.publish();
   }
 }
 
@@ -1678,7 +2326,18 @@ export async function apply(ctx) {
             return sendJson(res, 200, { ok: true, job: hub.view(job) });
           }
           if (req.method === 'POST' && parts.length === 2 && parts[1] === 'cancel') {
-            if (requireJsonContentType(res, req)) return undefined;
+            // A cancel carries no parameters, so a BODY-LESS POST is the normal
+            // shape and must not be refused with 415. A declared JSON body is
+            // still read (and ignored), so clients that send `{}` keep working;
+            // a non-empty body must declare application/json, which is what
+            // keeps a cross-origin "simple request" (text/plain, form-encoded)
+            // from driving this hub.
+            const declaredLength = Number(req.headers?.['content-length'] ?? 0);
+            const hasBody = declaredLength > 0 || req.headers?.['transfer-encoding'] !== undefined;
+            if (hasBody) {
+              if (requireJsonContentType(res, req)) return undefined;
+              try { await readBody(req); } catch { /* the body is advisory here */ }
+            }
             const job = await hub.cancel(parts[0]);
             if (!job) return sendJson(res, 404, { ok: false, error: 'no such job' });
             return sendJson(res, 200, { ok: true, job: hub.view(job, true) });

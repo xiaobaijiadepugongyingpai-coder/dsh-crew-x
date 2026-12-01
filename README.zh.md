@@ -117,14 +117,14 @@
   "tier": "pro",
   "persistent": true
 }
-// -> 返回 session_id: "sess-9b1c-4f8a", turnIndex: 1
+// -> 返回 session_id: "session-9b1c4f8a-4e36-40e0-9f78-71d8c08716e1", turnIndex: 1
 ```
 
 ```json
 // 第 2 轮：复用同一会话实施修复（完整继承第 1 轮探索记录与上下文）
 // 工具：dsh_run_worker
 {
-  "session_id": "sess-9b1c-4f8a",
+  "session_id": "session-9b1c4f8a-4e36-40e0-9f78-71d8c08716e1",
   "task": "按第 1 轮确认的方案补充 turnEpoch 守卫并运行单测"
 }
 ```
@@ -133,7 +133,7 @@
 // 第 3 轮：任务收尾，显式销毁会话（写入墓碑，后续再复用将返回 SESSION_CLOSED）
 // 工具：dsh_session_close
 {
-  "session_id": "sess-9b1c-4f8a"
+  "session_id": "session-9b1c4f8a-4e36-40e0-9f78-71d8c08716e1"
 }
 ```
 
@@ -183,7 +183,7 @@ node src/install/cli.mjs all
 
 # 或按需接入单个宿主：
 node src/install/cli.mjs agy --agy-permissions=safe  # Antigravity（默认仅放行 4 项安全只读工具）
-node src/install/cli.mjs claude --statusline        # Claude Code（含 claude-hud 状态栏）
+node src/install/cli.mjs claude --statusline        # Claude Code（安装 statusline.sh；claude-hud 段需执行 cli.mjs hud）
 node src/install/cli.mjs codex                      # OpenAI Codex CLI
 node src/install/cli.mjs grok                       # Grok Build CLI
 ```
@@ -192,7 +192,7 @@ node src/install/cli.mjs grok                       # Grok Build CLI
 > **迁移与破坏性变更提示**：
 > 1. **禁止与原版混用**：请勿在同一宿主内同时启用上游 `@zseven-w/dsh-crew` 与 `dsh-crew-x`，避免 MCP 工具名冲突。
 > 2. **异步派发禁止持久参数**：`dsh_spawn_worker` 严格保持一次性模式，传入 `persistent` 或 `session_id`（即使为 `false` 或空串）将被显式拒绝并返回 `PERSISTENT_ASYNC_UNSUPPORTED`。
-> 3. **Worktree 降级信号**：当 `auto` 任务触发 Windows ACL 降级时，返回结果会显式包含 `worktree_path` 与 `isolation: true`。
+> 3. **Worktree 降级信号**：当 `auto` 任务触发 Windows ACL 降级时，返回结果会显式包含 `worktree_path`、`isolation: "git-worktree"` 与 `degraded_from`。
 
 ---
 
@@ -206,8 +206,8 @@ node src/install/cli.mjs grok                       # Grok Build CLI
 
 | 工具名称 | 功能定位 | 核心入参 |
 |---|---|---|
-| `dsh_run_worker` | 阻塞执行任务（支持持久会话） | `task`, `tier`, `effort`, `cwd`, `timeout_seconds`, `permission`, `preset`, `allow_concurrent_cwd`, `persistent`, `session_id`, `inline_limit`, `full_reply` |
-| `dsh_spawn_worker` | 异步后台派发（仅一次性模式） | `task`, `tier`, `effort`, `cwd`, `permission`, `preset`, `allow_concurrent_cwd` |
+| `dsh_run_worker` | 阻塞执行任务（支持持久会话） | `task`, `tier`, `effort`, `worker`, `cwd`, `timeout_seconds`, `permission`, `preset`, `allow_concurrent_cwd`, `persistent`, `session_id`, `inline_limit`, `full_reply` |
+| `dsh_spawn_worker` | 异步后台派发（仅一次性模式） | `task`, `tier`, `effort`, `worker`, `cwd`, `permission`, `preset`, `allow_concurrent_cwd` |
 | `dsh_worker_status` | 查看全部实时任务进度与 CWD 锁 | *（无参数）* |
 | `dsh_worker_result` | 拉取结算结果并提取结构化摘要 | `job_id`, `wait_seconds`, `inline_limit`, `full_reply` |
 | `dsh_worker_cancel` | 终止运行中的任务并释放 CWD 锁 | `job_id` |
@@ -223,7 +223,7 @@ node src/install/cli.mjs grok                       # Grok Build CLI
 {
   "mode": "auto",                                    // auto | hub | standalone
   "default_tier": "flash",                           // flash | pro
-  "default_effort": "high",                          // off | high | max
+  "default_effort": "max",                           // off | high | max
   "persistent_sessions": false,                      // 持久会话全局开关
   "persistent_session_idle_timeout_enabled": true,   // 空闲自动回收开关
   "persistent_session_idle_timeout_minutes": 30,     // 空闲超时阈值（1–1440 分钟）

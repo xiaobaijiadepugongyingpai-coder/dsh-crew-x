@@ -9,7 +9,7 @@
 //      @deepseek-ai/* package into node_modules (@deepseek-ai/* is host
 //      runtime only - the DSH host provides it, plain npm never must);
 //   4. both src/server.mjs and lib/server.mjs must answer initialize +
-//      tools/list with the full 6-tool roster and matching versions.
+//      tools/list with the full 8-tool roster and matching versions.
 //
 // Why this exists: rc.1/rc.2 declared the whole @deepseek-ai/* stack as
 // REQUIRED peerDependencies. npm 7+ auto-installs peers, and the pinned

@@ -8,9 +8,24 @@ import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
-const MARKETPLACE_NAME = 'dsh-crew';
-const PLUGIN_KEY = `dsh-crew@${MARKETPLACE_NAME}`;
-const MCP_TOOLS = ['dsh_run_worker', 'dsh_spawn_worker', 'dsh_worker_status', 'dsh_worker_result', 'dsh_worker_cancel', 'dsh_session_close'];
+const PLUGIN_NAME = 'dsh-crew-x';
+const MARKETPLACE_NAME = 'dsh-crew-x';
+const PLUGIN_KEY = `${PLUGIN_NAME}@${MARKETPLACE_NAME}`;
+const MCP_SERVER_NAME = 'dsh-crew'; // matches .mcp.json mcpServers key
+const CLAUDE_PERM_PREFIX = `mcp__plugin_${PLUGIN_NAME}_`;
+const LEGACY_CLAUDE_PERM_PREFIXES = ['mcp__plugin_dsh-workers_', 'mcp__plugin_dsh-crew_'];
+const LEGACY_MARKETPLACE_NAME = 'dsh-crew';
+const LEGACY_PLUGIN_KEY = 'dsh-crew@dsh-crew';
+const MCP_TOOLS = [
+  'dsh_run_worker',
+  'dsh_spawn_worker',
+  'dsh_worker_status',
+  'dsh_worker_result',
+  'dsh_worker_cancel',
+  'dsh_worker_config',
+  'dsh_worker_probe',
+  'dsh_session_close',
+];
 
 function backup(file) {
   if (existsSync(file)) {
@@ -27,6 +42,17 @@ function readJson(file, fallback) {
 
 function readText(file) {
   try { return readFileSync(file, 'utf8'); } catch { return ''; }
+}
+
+/**
+ * True only when a marketplace entry points at this repository's ROOT.
+ * Used to migrate legacy `dsh-crew` entries safely: a same-named marketplace
+ * that points somewhere else is a third-party entry and must be left alone.
+ */
+function marketplaceEntryPointsToRoot(entry) {
+  if (!entry || typeof entry !== 'object') return false;
+  const p = entry.path ?? entry.source?.path;
+  return typeof p === 'string' && resolve(p) === ROOT;
 }
 
 /**
@@ -118,6 +144,18 @@ export const GLOBAL_CONFIG_DEFAULTS = {
   // Hub reaper for idle persistent sessions, tunable from the settings panel.
   persistent_session_idle_timeout_enabled: true,
   persistent_session_idle_timeout_minutes: 30,
+  // Seconds without a session/event before a stalled worker is aborted
+  // (0 disables the stall watchdog).
+  stall_timeout_sec: 120,
+  // What to do when DSH emits approval/asked: 'abort' fails fast with
+  // stopReason="approval_required", 'wait' keeps waiting.
+  on_approval: 'abort',        // 'abort' | 'wait'
+  // Hard execution budgets: null = unlimited.
+  max_steps: null,             // positive int | null (unlimited)
+  max_output_tokens: null,     // positive int | null (unlimited)
+  // Inline result size threshold: >0 = char threshold, 0 = always offload
+  // with a heading index, -1 = never offload.
+  inline_max_chars: 20000,     // >0 threshold | 0 force offload | -1 force inline
 };
 
 export function readGlobalConfig() {
@@ -214,6 +252,15 @@ export async function installClaudeCode({ home = homedir(), statusline = false }
     delete markets['dsh-workers'];
     actions.push('removed pre-rename dsh-workers marketplace entry');
   }
+  // Legacy `dsh-crew` marketplace: migrate only when it points at this repo.
+  // A same-named marketplace registered from another path is someone else's
+  // and must survive untouched.
+  let migratedLegacyDshCrew = false;
+  if (markets[LEGACY_MARKETPLACE_NAME] && marketplaceEntryPointsToRoot(markets[LEGACY_MARKETPLACE_NAME])) {
+    delete markets[LEGACY_MARKETPLACE_NAME];
+    migratedLegacyDshCrew = true;
+    actions.push(`migrated legacy ${LEGACY_MARKETPLACE_NAME} marketplace entry to ${MARKETPLACE_NAME}`);
+  }
   settings.extraKnownMarketplaces = markets;
 
   const enabled = (settings.enabledPlugins && !Array.isArray(settings.enabledPlugins)
@@ -227,17 +274,32 @@ export async function installClaudeCode({ home = homedir(), statusline = false }
     delete enabled['dsh-workers@dsh-workers'];
     actions.push('removed pre-rename dsh-workers plugin entry');
   }
+  if (migratedLegacyDshCrew && enabled[LEGACY_PLUGIN_KEY]) {
+    delete enabled[LEGACY_PLUGIN_KEY];
+    actions.push(`removed legacy ${LEGACY_PLUGIN_KEY} plugin entry`);
+  }
   settings.enabledPlugins = enabled;
 
   settings.permissions = settings.permissions ?? {};
   let allow = Array.isArray(settings.permissions.allow) ? settings.permissions.allow : [];
-  const preRename = allow.filter((r) => typeof r === 'string' && r.startsWith('mcp__plugin_dsh-workers_'));
+  const [PRE_RENAME_PERM_PREFIX, LEGACY_DSH_CREW_PERM_PREFIX] = LEGACY_CLAUDE_PERM_PREFIXES;
+  const preRename = allow.filter((r) => typeof r === 'string' && r.startsWith(PRE_RENAME_PERM_PREFIX));
   if (preRename.length) {
     allow = allow.filter((r) => !preRename.includes(r));
     actions.push(`removed ${preRename.length} pre-rename permission rules`);
   }
+  // Legacy `dsh-crew` rules: drop them once the legacy plugin is gone (either
+  // just migrated away from, or already absent). Rules belonging to a
+  // third-party `dsh-crew` marketplace that is still enabled are kept.
+  if (migratedLegacyDshCrew || !enabled[LEGACY_PLUGIN_KEY]) {
+    const legacyDshCrew = allow.filter((r) => typeof r === 'string' && r.startsWith(LEGACY_DSH_CREW_PERM_PREFIX));
+    if (legacyDshCrew.length) {
+      allow = allow.filter((r) => !(typeof r === 'string' && r.startsWith(LEGACY_DSH_CREW_PERM_PREFIX)));
+      actions.push(`removed ${legacyDshCrew.length} legacy dsh-crew permission rules`);
+    }
+  }
   for (const tool of MCP_TOOLS) {
-    const rule = `mcp__plugin_dsh-crew_dsh-crew__${tool}`;
+    const rule = `mcp__plugin_${PLUGIN_NAME}_${MCP_SERVER_NAME}__${tool}`;
     if (!allow.includes(rule)) allow.push(rule);
   }
   settings.permissions.allow = allow;
@@ -294,8 +356,12 @@ export function installCodex({ home = homedir(), scope } = {}) {
     const dest = join(agentsDir, f);
     const bak = backup(dest);
     if (bak) actions.push(`backup: ${bak}`);
-    const rendered = readFileSync(join(srcDir, f), 'utf8')
-      .replace(/args = \[.*server\.mjs"\]/, () => `args = [${tomlString(join(ROOT, 'src', 'server.mjs'))}]`);
+    const template = readFileSync(join(srcDir, f), 'utf8');
+    const argsPattern = /args\s*=\s*\[[^\n]*server\.mjs"\]/;
+    if (!argsPattern.test(template)) {
+      throw new Error(`Codex agent template ${f} is missing a replaceable server.mjs args entry`);
+    }
+    const rendered = template.replace(argsPattern, () => `args = [${tomlString(join(ROOT, 'src', 'server.mjs'))}]`);
     writeFileSync(dest, rendered);
     actions.push(`role: ${dest}`);
   }
@@ -700,19 +766,32 @@ export function installHudSegment({ home = homedir() } = {}) {
 
 /**
  * Array-form extraKnownMarketplaces entries are keyed objects shaped like
- * { "dsh-crew": { source: { source: 'directory', path } } } — never arrays
- * of paths. Match any element that names this marketplace, or whose
- * directory (source.path, or a top-level path for safety) resolves to the
- * repo ROOT this installer registers.
+ * { "dsh-crew-x": { source: { source: 'directory', path } } } — never arrays
+ * of paths. Match any element that names this or a pre-rename marketplace, or
+ * whose directory (source.path, or a top-level path for safety) resolves to
+ * the repo ROOT this installer registers — that last check covers legacy
+ * entries such as { "dsh-crew": { source: { path: ROOT } } }.
  */
 function isDshMarketplaceEntry(entry) {
   if (!entry || typeof entry !== 'object') return false;
   if (Object.prototype.hasOwnProperty.call(entry, MARKETPLACE_NAME)) return true;
+  // Pre-rename name: ours by definition, safe to match by key alone.
+  if (Object.prototype.hasOwnProperty.call(entry, 'dsh-workers')) return true;
+  // Legacy `dsh-crew` by key ONLY when it points at this repo — a same-named
+  // third-party marketplace must not be filtered out here.
+  if (marketplaceEntryPointsToRoot(entry)) return true;
   const candidates = [entry, ...Object.values(entry).filter((v) => v && typeof v === 'object')];
   return candidates.some((v) => {
     const p = v.path ?? v.source?.path;
     return typeof p === 'string' && resolve(p) === ROOT;
   });
+}
+
+/** An array-form element that names the legacy marketplace from another path. */
+function isForeignLegacyMarketplaceEntry(entry) {
+  if (!entry || typeof entry !== 'object') return false;
+  if (!Object.prototype.hasOwnProperty.call(entry, LEGACY_MARKETPLACE_NAME)) return false;
+  return !marketplaceEntryPointsToRoot(entry[LEGACY_MARKETPLACE_NAME]);
 }
 
 export async function uninstallClaudeCode({ home = homedir() } = {}) {
@@ -721,18 +800,43 @@ export async function uninstallClaudeCode({ home = homedir() } = {}) {
   const settings = readJson(settingsFile, null);
   if (!settings) return { ok: true, actions: ['settings.json not found'] };
   backup(settingsFile);
+  // A legacy `dsh-crew` marketplace pointing somewhere other than this repo
+  // belongs to a third party: keep it, and keep its plugin entry and rules.
+  let keptForeignLegacyMarketplace = false;
   if (Array.isArray(settings.extraKnownMarketplaces)) {
+    keptForeignLegacyMarketplace = settings.extraKnownMarketplaces.some(isForeignLegacyMarketplaceEntry);
     settings.extraKnownMarketplaces = settings.extraKnownMarketplaces.filter((m) => !isDshMarketplaceEntry(m));
   } else if (settings.extraKnownMarketplaces) {
     delete settings.extraKnownMarketplaces[MARKETPLACE_NAME];
+    delete settings.extraKnownMarketplaces['dsh-workers'];
+    if (Object.prototype.hasOwnProperty.call(settings.extraKnownMarketplaces, LEGACY_MARKETPLACE_NAME)) {
+      if (marketplaceEntryPointsToRoot(settings.extraKnownMarketplaces[LEGACY_MARKETPLACE_NAME])) {
+        delete settings.extraKnownMarketplaces[LEGACY_MARKETPLACE_NAME];
+        actions.push(`removed legacy ${LEGACY_MARKETPLACE_NAME} marketplace entry`);
+      } else {
+        keptForeignLegacyMarketplace = true;
+        actions.push(`kept foreign ${LEGACY_MARKETPLACE_NAME} marketplace entry (points outside this repo)`);
+      }
+    }
   }
+  const dropLegacyPlugin = !keptForeignLegacyMarketplace;
   if (Array.isArray(settings.enabledPlugins)) {
-    settings.enabledPlugins = settings.enabledPlugins.filter((p) => p !== PLUGIN_KEY);
+    settings.enabledPlugins = settings.enabledPlugins.filter((p) => p !== PLUGIN_KEY
+      && p !== 'dsh-workers@dsh-workers'
+      && !(dropLegacyPlugin && p === LEGACY_PLUGIN_KEY));
   } else if (settings.enabledPlugins) {
     delete settings.enabledPlugins[PLUGIN_KEY];
+    delete settings.enabledPlugins['dsh-workers@dsh-workers'];
+    if (dropLegacyPlugin) delete settings.enabledPlugins[LEGACY_PLUGIN_KEY];
   }
   if (settings.permissions?.allow) {
-    settings.permissions.allow = settings.permissions.allow.filter((r) => !r.startsWith('mcp__plugin_dsh-crew_'));
+    settings.permissions.allow = settings.permissions.allow.filter((r) => {
+      if (typeof r !== 'string') return true;
+      if (r.startsWith(CLAUDE_PERM_PREFIX)) return false;
+      if (r.startsWith('mcp__plugin_dsh-workers_')) return false;
+      if (dropLegacyPlugin && r.startsWith('mcp__plugin_dsh-crew_')) return false;
+      return true;
+    });
   }
   writeFileSync(settingsFile, JSON.stringify(settings, null, 2) + '\n');
   actions.push('settings: unregistered from settings.json (backup kept)');

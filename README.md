@@ -117,14 +117,14 @@ Available in **DSH Hub + Antigravity** (opt-in via DSH Settings or `dsh_worker_c
   "tier": "pro",
   "persistent": true
 }
-// -> Returns session_id: "sess-9b1c-4f8a", turnIndex: 1
+// -> Returns session_id: "session-9b1c4f8a-4e36-40e0-9f78-71d8c08716e1", turnIndex: 1
 ```
 
 ```json
 // Turn 2 — Continue on the same session (full history & tool outputs preserved)
 // Tool: dsh_run_worker
 {
-  "session_id": "sess-9b1c-4f8a",
+  "session_id": "session-9b1c4f8a-4e36-40e0-9f78-71d8c08716e1",
   "task": "Apply the turnEpoch guard we identified and run the test suite"
 }
 ```
@@ -133,7 +133,7 @@ Available in **DSH Hub + Antigravity** (opt-in via DSH Settings or `dsh_worker_c
 // Turn 3 — Explicit teardown (registers tombstone; future reuse returns SESSION_CLOSED)
 // Tool: dsh_session_close
 {
-  "session_id": "sess-9b1c-4f8a"
+  "session_id": "session-9b1c4f8a-4e36-40e0-9f78-71d8c08716e1"
 }
 ```
 
@@ -183,7 +183,7 @@ node src/install/cli.mjs all
 
 # Or install individual hosts:
 node src/install/cli.mjs agy --agy-permissions=safe  # Antigravity (auto-allows 4 safe query tools)
-node src/install/cli.mjs claude --statusline        # Claude Code (with claude-hud status segment)
+node src/install/cli.mjs claude --statusline        # Claude Code (installs statusline.sh; use `hud` for claude-hud)
 node src/install/cli.mjs codex                      # OpenAI Codex CLI
 node src/install/cli.mjs grok                       # Grok Build CLI
 ```
@@ -192,7 +192,7 @@ node src/install/cli.mjs grok                       # Grok Build CLI
 > **Migration & Breaking Changes**:
 > 1. **Do Not Mix**: Never enable upstream `@zseven-w/dsh-crew` and `dsh-crew-x` simultaneously in the same host—MCP tool names will collide.
 > 2. **Async Persistent Refusal**: `dsh_spawn_worker` strictly runs in one-shot mode. Passing `persistent` or `session_id` (even `false` or `""`) is explicitly rejected with `PERSISTENT_ASYNC_UNSUPPORTED`.
-> 3. **Worktree Metadata**: When an `auto` task triggers Windows ACL fallback, the response explicitly includes `worktree_path` and `isolation: true`.
+> 3. **Worktree Metadata**: When an `auto` task triggers Windows ACL fallback, the response explicitly includes `worktree_path`, `isolation: "git-worktree"`, and `degraded_from`.
 
 ---
 
@@ -206,8 +206,8 @@ node src/install/cli.mjs grok                       # Grok Build CLI
 
 | Tool | Role | Key Parameters |
 |---|---|---|
-| `dsh_run_worker` | Blocking execution (supports persistent sessions) | `task`, `tier`, `effort`, `cwd`, `timeout_seconds`, `permission`, `preset`, `allow_concurrent_cwd`, `persistent`, `session_id`, `inline_limit`, `full_reply` |
-| `dsh_spawn_worker` | Asynchronous background dispatch (one-shot only) | `task`, `tier`, `effort`, `cwd`, `permission`, `preset`, `allow_concurrent_cwd` |
+| `dsh_run_worker` | Blocking execution (supports persistent sessions) | `task`, `tier`, `effort`, `worker`, `cwd`, `timeout_seconds`, `permission`, `preset`, `allow_concurrent_cwd`, `persistent`, `session_id`, `inline_limit`, `full_reply` |
+| `dsh_spawn_worker` | Asynchronous background dispatch (one-shot only) | `task`, `tier`, `effort`, `worker`, `cwd`, `permission`, `preset`, `allow_concurrent_cwd` |
 | `dsh_worker_status` | List live Hub / Standalone / CLI jobs & CWD locks | *(none)* |
 | `dsh_worker_result` | Retrieve settled output with summary extraction | `job_id`, `wait_seconds`, `inline_limit`, `full_reply` |
 | `dsh_worker_cancel` | Terminate a running worker and release its CWD lock | `job_id` |
@@ -223,7 +223,7 @@ node src/install/cli.mjs grok                       # Grok Build CLI
 {
   "mode": "auto",                                    // auto | hub | standalone
   "default_tier": "flash",                           // flash | pro
-  "default_effort": "high",                          // off | high | max
+  "default_effort": "max",                           // off | high | max
   "persistent_sessions": false,                      // Global opt-in toggle
   "persistent_session_idle_timeout_enabled": true,   // Auto-reap idle sessions
   "persistent_session_idle_timeout_minutes": 30,     // Idle threshold (1–1440 min)

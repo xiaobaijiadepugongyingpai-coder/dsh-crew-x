@@ -20,8 +20,10 @@ process.env.USERPROFILE = ISOLATED_HOME;
 const {
   DEFAULT_OUTPUT_TOKEN_LIMIT,
   DEFAULT_CHAR_LIMIT,
+  DEFAULT_INLINE_MAX_CHARS,
   resolveOffloadLimits,
   shouldOffloadResult,
+  buildReportIndex,
   ensureGitignoreHasReports,
   offloadWorkerResult,
 } = await import('../src/result-offload.mjs');
@@ -39,7 +41,7 @@ test('result-offload.mjs keeps strict realm isolation (zero @deepseek-ai/* impor
   assert.equal(/(?:from|import\s*\()\s*['"]@deepseek-ai\//.test(src), false);
 });
 
-test('resolveOffloadLimits and shouldOffloadResult apply default and proportional inline_limit thresholds', () => {
+test('resolveOffloadLimits keeps the legacy token/char thresholds for inline_limit callers', () => {
   assert.deepEqual(resolveOffloadLimits(), {
     tokenLimit: DEFAULT_OUTPUT_TOKEN_LIMIT,
     charLimit: DEFAULT_CHAR_LIMIT,
@@ -49,13 +51,97 @@ test('resolveOffloadLimits and shouldOffloadResult apply default and proportiona
   assert.throws(() => resolveOffloadLimits(0), RangeError);
   assert.throws(() => resolveOffloadLimits(-5), RangeError);
   assert.throws(() => resolveOffloadLimits(12.5), RangeError);
+});
 
-  assert.equal(shouldOffloadResult({ result: 'a'.repeat(4000), tokens: { output: 1500 } }), false);
-  assert.equal(shouldOffloadResult({ result: 'short', tokens: { output: 1501 } }), true);
-  assert.equal(shouldOffloadResult({ result: 'a'.repeat(4001), tokens: undefined }), true);
-  assert.equal(shouldOffloadResult({ result: 'a'.repeat(800), tokens: { output: 300 }, inlineLimit: 300 }), false);
-  assert.equal(shouldOffloadResult({ result: 'a'.repeat(801), tokens: { output: 10 }, inlineLimit: 300 }), true);
-  assert.equal(shouldOffloadResult({ result: 'short', tokens: { output: 301 }, inlineLimit: 300 }), true);
+test('default policy is a pure 20,000-character budget, independent of output tokens', () => {
+  assert.equal(DEFAULT_INLINE_MAX_CHARS, 20_000);
+
+  // Token counts no longer drive the default decision...
+  assert.equal(shouldOffloadResult({ result: 'a'.repeat(8_000), tokens: { output: 2_500 } }), false);
+  assert.equal(shouldOffloadResult({ result: 'a'.repeat(20_000), tokens: { output: 99_999 } }), false);
+  // ...characters do, and the boundary is exact (> 20_000).
+  assert.equal(shouldOffloadResult({ result: 'a'.repeat(20_001) }), true);
+  assert.equal(shouldOffloadResult({ result: 'a'.repeat(21_000), tokens: { output: 1 } }), true);
+  assert.equal(shouldOffloadResult({ result: '' }), false);
+
+  // An out-of-range char budget is a caller error, not a silent fallback.
+  assert.throws(() => shouldOffloadResult({ result: 'x', inlineMaxChars: -2 }), RangeError);
+  assert.throws(() => shouldOffloadResult({ result: 'x', inlineMaxChars: 1.5 }), RangeError);
+
+  const ws = mkdtempSync(join(ISOLATED_HOME, 'ws-default-'));
+  const opts = { now: new Date(2026, 10, 22, 12, 0, 0), fallbackRoot: join(ISOLATED_HOME, 'fb') };
+
+  // 8,000 chars + 2,500 output tokens: one-step passthrough, no report at all.
+  const eightK = 'a'.repeat(8_000);
+  const passthrough = offloadWorkerResult({
+    id: 'job-8k',
+    status: 'done',
+    stopReason: 'completed',
+    tier: 'pro',
+    cwd: ws,
+    mode: 'standalone',
+    permission: 'workspace-write',
+    tokens: { input: 100, output: 2500, reasoning: 0 },
+    toolCalls: 1,
+    result: eightK,
+  }, opts);
+  assert.equal(passthrough.result, eightK);
+  assert.equal(passthrough.report_path, undefined);
+  assert.equal(passthrough.report_index, undefined);
+  assert.equal(passthrough.summary_missing, true); // no summary block in this body
+  assert.equal(existsSync(join(ws, '.dsh-reports')), false);
+
+  // Exactly 20,000 chars still travels inline.
+  const exactlyTwentyK = offloadWorkerResult({
+    id: 'job-20k',
+    status: 'done',
+    cwd: ws,
+    tokens: { input: 1, output: 9_000, reasoning: 0 },
+    result: 'b'.repeat(20_000),
+  }, opts);
+  assert.equal(exactlyTwentyK.result.length, 20_000);
+  assert.equal(exactlyTwentyK.report_path, undefined);
+  assert.equal(existsSync(join(ws, '.dsh-reports')), false);
+
+  // 20,001 chars is the first offloaded size.
+  const overByOne = offloadWorkerResult({
+    id: 'job-20k1',
+    status: 'done',
+    cwd: ws,
+    tokens: { input: 1, output: 1, reasoning: 0 },
+    toolCalls: 0,
+    result: 'c'.repeat(20_001),
+  }, opts);
+  assert.equal('result' in overByOne, false);
+  assert.equal(isAbsolute(overByOne.report_path), true);
+  assert.equal(existsSync(overByOne.report_path), true);
+  assert.equal(overByOne.report_index.path, overByOne.report_path);
+  assert.ok(overByOne.report_index.total_chars > 20_001);
+  assert.ok(readFileSync(overByOne.report_path, 'utf8').includes('c'.repeat(20_001)));
+
+  // 21,000 chars (the size every "large" fixture uses) offloads too.
+  const overByThousand = offloadWorkerResult({
+    id: 'job-21k',
+    status: 'done',
+    cwd: ws,
+    tokens: { input: 1, output: 1, reasoning: 0 },
+    result: 'd'.repeat(21_000),
+  }, opts);
+  assert.equal('result' in overByThousand, false);
+  assert.equal(overByThousand.report_index.path, overByThousand.report_path);
+  assert.ok(readFileSync(overByThousand.report_path, 'utf8').includes('d'.repeat(21_000)));
+});
+
+test('offload precedence: full_reply / -1 forbid offload, 0 forces it, inline_max_chars outranks inline_limit', () => {
+  assert.equal(shouldOffloadResult({ result: 'a'.repeat(50_000), fullReply: true }), false);
+  assert.equal(shouldOffloadResult({ result: 'a'.repeat(50_000), inlineMaxChars: -1 }), false);
+  assert.equal(shouldOffloadResult({ result: '', inlineMaxChars: 0 }), true);
+  assert.equal(shouldOffloadResult({ result: 'tiny', inlineMaxChars: 0 }), true);
+  // Level 1 (full_reply) is checked before level 2 (forced offload).
+  assert.equal(shouldOffloadResult({ result: 'a'.repeat(50_000), inlineMaxChars: 0, fullReply: true }), false);
+  // Level 3 (explicit char budget) wins over the legacy token threshold.
+  assert.equal(shouldOffloadResult({ result: 'a'.repeat(50), inlineLimit: 10, inlineMaxChars: 100 }), false);
+  assert.equal(shouldOffloadResult({ result: 'a'.repeat(101), inlineLimit: 1_000_000, inlineMaxChars: 100 }), true);
 });
 
 test('small done results stay inline with parsed summary and create no report file', () => {
@@ -88,11 +174,11 @@ test('small done results stay inline with parsed summary and create no report fi
   assert.equal(existsSync(join(ws, '.dsh-reports')), false);
 });
 
-test('large done results offload to <cwd>/.dsh-reports, maintain .gitignore idempotently, and omit result unless fullReply', () => {
+test('done results over the 20,000-char default offload to <cwd>/.dsh-reports, keep .gitignore idempotent, and omit result unless fullReply', () => {
   const ws = mkdtempSync(join(ISOLATED_HOME, 'ws-large-'));
   writeFileSync(join(ws, '.gitignore'), 'node_modules/', 'utf8'); // deliberately no trailing newline
 
-  const longBody = 'x'.repeat(4500);
+  const longBody = 'x'.repeat(21_000);
   const view = {
     id: 'job-large-1',
     status: 'done',
@@ -112,10 +198,8 @@ test('large done results offload to <cwd>/.dsh-reports, maintain .gitignore idem
   };
 
   const fixedNow = new Date(2026, 10, 22, 15, 30, 45);
-  const out = offloadWorkerResult(view, {
-    now: fixedNow,
-    fallbackRoot: join(ISOLATED_HOME, 'fb'),
-  });
+  const opts = { now: fixedNow, fallbackRoot: join(ISOLATED_HOME, 'fb') };
+  const out = offloadWorkerResult(view, opts);
 
   assert.equal('result' in out, false);
   assert.equal(isAbsolute(out.report_path), true);
@@ -123,6 +207,9 @@ test('large done results offload to <cwd>/.dsh-reports, maintain .gitignore idem
   assert.equal(existsSync(out.report_path), true);
   const fileText = readFileSync(out.report_path, 'utf8');
   assert.ok(fileText.includes(longBody));
+  assert.equal(out.report_index.path, out.report_path);
+  assert.equal(out.report_index.total_lines, fileText.split(/\r?\n/).length);
+  assert.ok(out.report_index.headings.some((h) => h.title === 'Full Output'));
   assert.equal(out.summary_missing, false);
   assert.deepEqual(out.summary.changed, ['src/a.mjs']);
   assert.equal(out.tokens.output, 1800);
@@ -131,13 +218,20 @@ test('large done results offload to <cwd>/.dsh-reports, maintain .gitignore idem
   const giAfterFirst = readFileSync(join(ws, '.gitignore'), 'utf8');
   assert.equal(giAfterFirst, 'node_modules/\n.dsh-reports/\n');
 
-  // Second offload must NOT duplicate .dsh-reports/ in .gitignore; fullReply keeps result inline.
-  const outFull = offloadWorkerResult(
-    { ...view, id: 'job-large-2' },
-    { now: fixedNow, fullReply: true, fallbackRoot: join(ISOLATED_HOME, 'fb') },
-  );
+  // A second large offload (new id) must NOT duplicate .dsh-reports/ in .gitignore.
+  const out2 = offloadWorkerResult({ ...view, id: 'job-large-2' }, opts);
+  assert.equal(out2.report_path, join(ws, '.dsh-reports', '20261122-153045-job-large-2.md'));
+  assert.equal(existsSync(out2.report_path), true);
+  assert.equal(readFileSync(join(ws, '.gitignore'), 'utf8'), 'node_modules/\n.dsh-reports/\n');
+
+  // full_reply: true is level 1 of the precedence ladder: a done job keeps the
+  // whole result inline and writes nothing at all.
+  const outFull = offloadWorkerResult({ ...view, id: 'job-large-3' }, { ...opts, fullReply: true });
+  assert.equal(outFull.status, 'done');
   assert.equal(outFull.result, view.result);
-  assert.equal(existsSync(outFull.report_path), true);
+  assert.equal(outFull.report_path, undefined);
+  assert.equal(outFull.report_index, undefined);
+  assert.equal(existsSync(join(ws, '.dsh-reports', '20261122-153045-job-large-3.md')), false);
   assert.equal(readFileSync(join(ws, '.gitignore'), 'utf8'), 'node_modules/\n.dsh-reports/\n');
 
   // ensureGitignoreHasReports creates .gitignore when missing and recognizes .dsh-reports without trailing slash.
@@ -151,7 +245,7 @@ test('large done results offload to <cwd>/.dsh-reports, maintain .gitignore idem
 test('unwritable primary directory falls back safely to isolated fallbackRoot/<workspace-slug>/', () => {
   const ws = mkdtempSync(join(ISOLATED_HOME, 'ws-ro-'));
   const fbRoot = join(ISOLATED_HOME, 'isolated-reports-root');
-  const view = {
+  const baseView = {
     id: 'hub-fb-1',
     status: 'done',
     stopReason: 'completed',
@@ -161,7 +255,7 @@ test('unwritable primary directory falls back safely to isolated fallbackRoot/<w
     permission: 'read-only',
     tokens: { input: 50, output: 2000, reasoning: 0 },
     toolCalls: 2,
-    result: 'VERDICT: PASS\nFINDINGS:\n- none\n',
+    result: `VERDICT: PASS\nFINDINGS:\n- none\n\n${'e'.repeat(21_000)}`,
   };
 
   // Simulate EACCES on primary directory while allowing fallbackRoot writes.
@@ -187,7 +281,9 @@ test('unwritable primary directory falls back safely to isolated fallbackRoot/<w
     },
   };
 
-  const out = offloadWorkerResult(view, {
+  // Triggered by the default 20,000-char policy (the 2,000 output tokens alone
+  // would no longer offload anything).
+  const out = offloadWorkerResult(baseView, {
     fallbackRoot: fbRoot,
     now: new Date(2026, 10, 22, 9, 5, 3),
     fsOps,
@@ -197,7 +293,18 @@ test('unwritable primary directory falls back safely to isolated fallbackRoot/<w
   assert.ok(out.report_path.startsWith(fbRoot), `expected ${out.report_path} under ${fbRoot}`);
   assert.match(out.report_path, /20261122-090503-hub-fb-1\.md$/);
   assert.equal(existsSync(out.report_path), true);
+  assert.equal(out.report_index.path, out.report_path);
   assert.equal(existsSync(join(ws, '.gitignore')), false);
+
+  // inline_max_chars: 0 forces the same fallback path for an otherwise tiny reply.
+  const forced = offloadWorkerResult(
+    { ...baseView, id: 'hub-fb-2', result: 'VERDICT: PASS\nFINDINGS:\n- none\n' },
+    { inlineMaxChars: 0, fallbackRoot: fbRoot, now: new Date(2026, 10, 22, 9, 5, 4), fsOps },
+  );
+  assert.equal('result' in forced, false);
+  assert.ok(forced.report_path.startsWith(fbRoot), `expected ${forced.report_path} under ${fbRoot}`);
+  assert.match(forced.report_path, /20261122-090504-hub-fb-2\.md$/);
+  assert.equal(existsSync(forced.report_path), true);
 });
 
 test('failed jobs always write report_path and preserve error, stopReason, and short or truncated partial result', () => {
@@ -224,6 +331,7 @@ test('failed jobs always write report_path and preserve error, stopReason, and s
   const reportText = readFileSync(shortFailed.report_path, 'utf8');
   assert.match(reportText, /- error: tool crashed/);
   assert.match(reportText, /partial output before crash/);
+  assert.ok(shortFailed.report_index);
 
   const longPartial = 'z'.repeat(2000);
   const longFailed = offloadWorkerResult({
@@ -236,12 +344,261 @@ test('failed jobs always write report_path and preserve error, stopReason, and s
     tokens: { input: 10, output: 1900, reasoning: 0 },
     result: longPartial,
   });
-  assert.match(longFailed.result, /… \[truncated; see report_path\]$/);
+  assert.match(longFailed.result, /… \[truncated; see report_path \/ report_index\]$/);
   assert.ok(longFailed.result.length < longPartial.length);
   assert.ok(readFileSync(longFailed.report_path, 'utf8').includes(longPartial));
+
+  // A diagnostic report is still written when the caller asks for the full
+  // reply (or pins -1), but the partial result must come back verbatim.
+  const longPartialFull = 'q'.repeat(3_000);
+  const failedFull = offloadWorkerResult({
+    id: 'job-fail-3',
+    status: 'failed',
+    error: 'boom',
+    stopReason: 'error',
+    cwd: ws,
+    permission: 'workspace-write',
+    tokens: { input: 1, output: 1, reasoning: 0 },
+    result: longPartialFull,
+  }, { fullReply: true, now: new Date(2026, 10, 22, 9, 30, 0) });
+  assert.equal(failedFull.status, 'failed');
+  assert.equal(failedFull.result, longPartialFull);
+  assert.equal(failedFull.result.length, 3_000);
+  assert.equal(existsSync(failedFull.report_path), true);
+  assert.match(readFileSync(failedFull.report_path, 'utf8'), /- error: boom/);
+  assert.ok(failedFull.report_index);
+  assert.equal(failedFull.report_index.path, failedFull.report_path);
+
+  const failedNoOffload = offloadWorkerResult({
+    id: 'job-fail-4',
+    status: 'failed',
+    error: 'boom',
+    stopReason: 'error',
+    cwd: ws,
+    permission: 'workspace-write',
+    tokens: { input: 1, output: 1, reasoning: 0 },
+    result: longPartialFull,
+  }, { inlineMaxChars: -1, now: new Date(2026, 10, 22, 9, 30, 1) });
+  assert.equal(failedNoOffload.result, longPartialFull);
+  assert.equal(existsSync(failedNoOffload.report_path), true);
 });
 
-test('MCP server integrates summary contract, offload, inline_limit, full_reply, and report_dir end-to-end', async () => {
+test('inline_max_chars: 0 forces offload with exact 1-based heading lines and fenced code excluded', () => {
+  const ws = mkdtempSync(join(ISOLATED_HOME, 'ws-index-'));
+  const id = 'job-index-1';
+  // Multi-level headings plus ``` and ~~~ fences whose bodies contain
+  // `# not a heading` / `## fence comment` — none of which may be indexed.
+  const body = [
+    '# Alpha',
+    'alpha intro paragraph',
+    '',
+    '## Alpha One',
+    'alpha one body',
+    '',
+    '```bash',
+    '# not a heading',
+    'echo hi',
+    '## fence comment',
+    '```',
+    '',
+    'alpha one after fence',
+    '',
+    '### Alpha One Detail',
+    'detail body',
+    '',
+    '## Alpha Two',
+    'alpha two body',
+    '',
+    '~~~js',
+    '# not a heading',
+    '## fence comment',
+    '~~~',
+    '',
+    'alpha two after fence',
+    '',
+    '# Beta',
+    'beta body',
+  ].join('\n');
+
+  const out = offloadWorkerResult({
+    id,
+    status: 'done',
+    stopReason: 'completed',
+    tier: 'pro',
+    cwd: ws,
+    mode: 'standalone',
+    permission: 'workspace-write',
+    tokens: { input: 1, output: 1, reasoning: 0 },
+    toolCalls: 0,
+    result: body,
+  }, { inlineMaxChars: 0, now: new Date(2026, 10, 22, 16, 0, 0), fallbackRoot: join(ISOLATED_HOME, 'fb') });
+
+  // Forced offload despite a short reply: result is dropped for a done job.
+  assert.equal('result' in out, false);
+  assert.equal(isAbsolute(out.report_path), true);
+  assert.equal(existsSync(out.report_path), true);
+
+  const markdown = readFileSync(out.report_path, 'utf8');
+  const lines = markdown.split(/\r?\n/);
+  const index = out.report_index;
+  assert.equal(index.path, out.report_path);
+  assert.equal(index.total_lines, lines.length);
+  assert.equal(index.total_chars, markdown.length);
+  // The primitive is deterministic over the exact on-disk string.
+  assert.deepEqual(index, buildReportIndex(markdown, out.report_path));
+
+  const headingRe = /^(#{1,3})\s+(.+?)\s*#*$/;
+  const titles = index.headings.map((h) => h.title);
+  assert.deepEqual(titles, [
+    `DSH Worker Report: ${id}`,
+    'Full Output',
+    'Alpha',
+    'Alpha One',
+    'Alpha One Detail',
+    'Alpha Two',
+    'Beta',
+  ]);
+  // Fenced lines stay literal text: never collected as headings.
+  assert.equal(titles.includes('not a heading'), false);
+  assert.equal(titles.includes('fence comment'), false);
+  assert.equal(index.headings_truncated, undefined);
+
+  // Every start_line points at the literal heading text on disk (1-based).
+  for (const h of index.headings) {
+    const line = lines[h.start_line - 1];
+    assert.notEqual(line, undefined, `line ${h.start_line} is missing`);
+    const m = headingRe.exec(line);
+    assert.ok(m, `line ${h.start_line} is not a heading: ${JSON.stringify(line)}`);
+    assert.equal(m[1].length, h.level, `level mismatch at line ${h.start_line}`);
+    assert.equal(m[2].trim(), h.title, `title mismatch at line ${h.start_line}`);
+    assert.equal(line, `${'#'.repeat(h.level)} ${h.title}`, `raw heading mismatch at line ${h.start_line}`);
+  }
+
+  // end_line is the line before the next sibling-or-shallower heading, or EOF.
+  for (let i = 0; i < index.headings.length; i += 1) {
+    const h = index.headings[i];
+    const next = index.headings.slice(i + 1).find((other) => other.level <= h.level);
+    assert.equal(
+      h.end_line,
+      next ? next.start_line - 1 : lines.length,
+      `end_line for ${JSON.stringify(h.title)}`,
+    );
+    assert.ok(h.end_line >= h.start_line, `end_line before start_line for ${JSON.stringify(h.title)}`);
+  }
+
+  // Spot checks on the exact structure the report shape produces.
+  const byTitle = new Map(index.headings.map((h) => [h.title, h]));
+  const alpha = byTitle.get('Alpha');
+  assert.equal(lines[alpha.start_line - 1], '# Alpha');
+  assert.equal(alpha.level, 1);
+  assert.equal(alpha.end_line, byTitle.get('Beta').start_line - 1);
+
+  const fullOutput = byTitle.get('Full Output');
+  assert.equal(lines[fullOutput.start_line - 1], '## Full Output');
+  assert.equal(fullOutput.end_line, alpha.start_line - 1);
+
+  const detail = byTitle.get('Alpha One Detail');
+  assert.equal(lines[detail.start_line - 1], '### Alpha One Detail');
+  assert.equal(detail.end_line, byTitle.get('Alpha Two').start_line - 1);
+
+  // A section also swallows its own subsections: Alpha One ends where Alpha Two
+  // begins, not where its child `### Alpha One Detail` begins.
+  const alphaOne = byTitle.get('Alpha One');
+  assert.equal(lines[alphaOne.start_line - 1], '## Alpha One');
+  assert.equal(alphaOne.end_line, byTitle.get('Alpha Two').start_line - 1);
+
+  // The fenced comments still exist verbatim on disk — only the index ignores them.
+  assert.ok(lines.includes('# not a heading'));
+  assert.ok(lines.includes('## fence comment'));
+
+  assert.equal(typeof index.tail_summary, 'string');
+  assert.ok(index.tail_summary.length > 0);
+  assert.ok(index.tail_summary.length <= 600, `tail_summary too long: ${index.tail_summary.length}`);
+  assert.ok(index.tail_summary.includes('beta body'));
+});
+
+test('inline_max_chars: -1 never offloads, even for a 30,000-character reply', () => {
+  const ws = mkdtempSync(join(ISOLATED_HOME, 'ws-neg-'));
+  const big = 'w'.repeat(30_000);
+
+  assert.equal(shouldOffloadResult({ result: big, tokens: { output: 99_999 }, inlineMaxChars: -1 }), false);
+
+  const out = offloadWorkerResult({
+    id: 'job-neg-1',
+    status: 'done',
+    stopReason: 'completed',
+    tier: 'pro',
+    cwd: ws,
+    mode: 'standalone',
+    permission: 'workspace-write',
+    tokens: { input: 1, output: 99_999, reasoning: 0 },
+    toolCalls: 3,
+    result: big,
+  }, { inlineMaxChars: -1, fallbackRoot: join(ISOLATED_HOME, 'fb') });
+
+  assert.equal(out.result, big);
+  assert.equal(out.result.length, 30_000);
+  assert.equal(out.report_path, undefined);
+  assert.equal(out.report_index, undefined);
+  assert.equal(typeof out.summary_missing, 'boolean');
+  assert.equal(existsSync(join(ws, '.dsh-reports')), false);
+});
+
+test('legacy inline_limit keeps the old token/char double threshold end-to-end', () => {
+  // Decision level: `inlineLimit` given and `inlineMaxChars` absent reproduces
+  // the original (token > limit) OR (chars > derived limit) contract.
+  assert.equal(shouldOffloadResult({ result: 'a'.repeat(4000), tokens: { output: 1500 }, inlineLimit: 1500 }), false);
+  assert.equal(shouldOffloadResult({ result: 'short', tokens: { output: 1501 }, inlineLimit: 1500 }), true);
+  assert.equal(shouldOffloadResult({ result: 'a'.repeat(4001), tokens: undefined, inlineLimit: 1500 }), true);
+  assert.equal(shouldOffloadResult({ result: 'a'.repeat(800), tokens: { output: 300 }, inlineLimit: 300 }), false);
+  assert.equal(shouldOffloadResult({ result: 'a'.repeat(801), tokens: { output: 10 }, inlineLimit: 300 }), true);
+  assert.equal(shouldOffloadResult({ result: 'short', tokens: { output: 301 }, inlineLimit: 300 }), true);
+
+  const ws = mkdtempSync(join(ISOLATED_HOME, 'ws-legacy-'));
+  const opts = { now: new Date(2026, 10, 22, 17, 0, 0), fallbackRoot: join(ISOLATED_HOME, 'fb') };
+  const reply = 'a'.repeat(5_000);
+
+  // Without inline_limit the pure-char default keeps a 5,000-char reply inline,
+  // even though it burns far more than 1,500 output tokens.
+  const inlineOut = offloadWorkerResult({
+    id: 'job-legacy-1',
+    status: 'done',
+    cwd: ws,
+    permission: 'workspace-write',
+    tokens: { input: 1, output: 9_000, reasoning: 0 },
+    result: reply,
+  }, opts);
+  assert.equal(inlineOut.result, reply);
+  assert.equal(inlineOut.report_path, undefined);
+  assert.equal(existsSync(join(ws, '.dsh-reports')), false);
+
+  // With inline_limit: 1500 the derived 4,000-char cap still offloads it.
+  const legacyOut = offloadWorkerResult({
+    id: 'job-legacy-2',
+    status: 'done',
+    cwd: ws,
+    permission: 'workspace-write',
+    tokens: { input: 1, output: 10, reasoning: 0 },
+    result: reply,
+  }, { ...opts, inlineLimit: 1500 });
+  assert.equal('result' in legacyOut, false);
+  assert.equal(existsSync(legacyOut.report_path), true);
+  assert.ok(readFileSync(legacyOut.report_path, 'utf8').includes(reply));
+
+  // The token half of the legacy threshold still fires on its own.
+  const legacyTokenOut = offloadWorkerResult({
+    id: 'job-legacy-3',
+    status: 'done',
+    cwd: ws,
+    permission: 'workspace-write',
+    tokens: { input: 1, output: 1600, reasoning: 0 },
+    result: 'VERDICT: PASS\nFINDINGS:\n- none\n',
+  }, { ...opts, inlineLimit: 1500 });
+  assert.equal('result' in legacyTokenOut, false);
+  assert.equal(existsSync(legacyTokenOut.report_path), true);
+});
+
+test('MCP server integrates summary contract, offload, inline_max_chars, legacy inline_limit, full_reply, and report_dir end-to-end', async () => {
   const ws = mkdtempSync(join(ISOLATED_HOME, 'ws-mcp-'));
   const customDir = 'custom-reports';
   const spawnedRequests = [];
@@ -302,7 +659,7 @@ test('MCP server integrates summary contract, offload, inline_limit, full_reply,
             toolCalls: 2,
             result: isMedium
               ? 'VERDICT: PASS\nFINDINGS:\n- none\n\nMedium detail.'
-              : `VERDICT: PASS\nFINDINGS:\n- none\n\n${'L'.repeat(4500)}`,
+              : `VERDICT: PASS\nFINDINGS:\n- none\n\n${'L'.repeat(21000)}`,
           };
       hubJobs.set(id, job);
       res.writeHead(200, { 'content-type': 'application/json' });
@@ -370,50 +727,145 @@ test('MCP server integrates summary contract, offload, inline_limit, full_reply,
     });
     child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
 
+    // ---------- tool surface ----------
     const listed = await request('tools/list', {});
-    const tools = new Map((listed.result?.tools ?? []).map((t) => [t.name, t]));
+    const toolList = listed.result?.tools ?? [];
+    const tools = new Map(toolList.map((t) => [t.name, t]));
+    assert.equal(toolList.length, 8, `expected exactly 8 tools, got ${toolList.length}: ${JSON.stringify([...tools.keys()])}`);
+    assert.deepEqual([...tools.keys()].sort(), [
+      'dsh_run_worker',
+      'dsh_session_close',
+      'dsh_spawn_worker',
+      'dsh_worker_cancel',
+      'dsh_worker_config',
+      'dsh_worker_probe',
+      'dsh_worker_result',
+      'dsh_worker_status',
+    ]);
+
+    const propsOf = (name) => tools.get(name)?.inputSchema?.properties ?? {};
+
     for (const toolName of ['dsh_run_worker', 'dsh_worker_result']) {
-      const props = tools.get(toolName)?.inputSchema?.properties ?? {};
+      const props = propsOf(toolName);
       assert.equal(props.inline_limit?.type, 'integer');
       assert.equal(props.full_reply?.type, 'boolean');
+      assert.equal(props.inline_max_chars?.type, 'integer');
+      assert.ok(
+        JSON.stringify(props.inline_max_chars ?? {}).includes('-1'),
+        `${toolName}.inline_max_chars must allow -1: ${JSON.stringify(props.inline_max_chars)}`,
+      );
     }
-    assert.equal(tools.get('dsh_worker_config')?.inputSchema?.properties?.report_dir?.type, 'string');
+
+    for (const toolName of ['dsh_run_worker', 'dsh_spawn_worker']) {
+      const props = propsOf(toolName);
+      assert.equal(props.stall_timeout_sec?.type, 'integer', `${toolName}.stall_timeout_sec`);
+      const approval = JSON.stringify(props.on_approval ?? {});
+      assert.ok(approval.includes('abort') && approval.includes('wait'), `${toolName}.on_approval: ${approval}`);
+      const steps = JSON.stringify(props.max_steps ?? {});
+      assert.ok(steps.includes('integer') && steps.includes('null'), `${toolName}.max_steps: ${steps}`);
+      const outputTokens = JSON.stringify(props.max_output_tokens ?? {});
+      assert.ok(outputTokens.includes('integer') && outputTokens.includes('null'), `${toolName}.max_output_tokens: ${outputTokens}`);
+    }
+
+    assert.equal(propsOf('dsh_worker_config').inline_max_chars?.type, 'integer');
+    assert.equal(propsOf('dsh_worker_config').report_dir?.type, 'string');
+
+    // dsh_spawn_worker is one-shot and must not ADVERTISE persistence...
+    const spawnProps = propsOf('dsh_spawn_worker');
+    assert.equal('persistent' in spawnProps, false);
+    assert.equal('session_id' in spawnProps, false);
+    // ...while dsh_run_worker still does.
+    const runProps = propsOf('dsh_run_worker');
+    assert.equal(runProps.persistent?.type, 'boolean');
+    assert.equal(runProps.session_id?.type, 'string');
+
+    // ---------- session config defaults ----------
+    const cfgDefault = JSON.parse((await request('tools/call', {
+      name: 'dsh_worker_config',
+      arguments: {},
+    })).result.content[0].text);
+    assert.equal(cfgDefault.inline_max_chars, 20000);
+    assert.equal(cfgDefault.max_steps, null);
+    assert.equal(cfgDefault.max_output_tokens, null);
+    assert.equal(cfgDefault.stall_timeout_sec, 120);
+    assert.equal(cfgDefault.on_approval, 'abort');
+    assert.equal(cfgDefault.report_dir, '');
+
+    // An integer cap is accepted, and an explicit null switches it back off.
+    const cfgSteps = JSON.parse((await request('tools/call', {
+      name: 'dsh_worker_config',
+      arguments: { max_steps: 7 },
+    })).result.content[0].text);
+    assert.equal(cfgSteps.max_steps, 7);
+    const cfgStepsOff = JSON.parse((await request('tools/call', {
+      name: 'dsh_worker_config',
+      arguments: { max_steps: null },
+    })).result.content[0].text);
+    assert.equal(cfgStepsOff.max_steps, null);
 
     // Configure hub mode + custom report_dir, then verify reset via empty string.
-    const cfg1 = await request('tools/call', {
+    const cfg1 = JSON.parse((await request('tools/call', {
       name: 'dsh_worker_config',
       arguments: { mode: 'hub', report_dir: customDir },
-    });
-    assert.equal(JSON.parse(cfg1.result.content[0].text).report_dir, customDir);
+    })).result.content[0].text);
+    assert.equal(cfg1.report_dir, customDir);
+    assert.equal(cfg1.inline_max_chars, 20000);
 
-    // 1. Large read-only blocking run -> offloaded to custom report_dir, summary parsed, result omitted.
+    // 1. Large read-only blocking run -> offloaded by the 20,000-char default to
+    //    the custom report_dir, with summary parsed and result omitted.
     const runLarge = await request('tools/call', {
       name: 'dsh_run_worker',
       arguments: { task: 'Audit file', cwd: ws, permission: 'read-only' },
     });
     const largePayload = JSON.parse(runLarge.result.content[0].text);
-    assert.match(spawnedRequests[0].task, /\bVERDICT\b/);
-    assert.match(spawnedRequests[0].task, /\bFINDINGS\b/);
+    const firstSpawn = spawnedRequests[0];
+    assert.match(firstSpawn.task, /\bVERDICT\b/);
+    assert.match(firstSpawn.task, /\bFINDINGS\b/);
+    // Execution primitives travel with the dispatch.
+    assert.equal(firstSpawn.stall_timeout_sec, 120);
+    assert.equal(firstSpawn.on_approval, 'abort');
+    assert.equal(firstSpawn.max_steps, null);
+    assert.equal(firstSpawn.max_output_tokens, null);
     assert.equal('result' in largePayload, false);
     assert.equal(largePayload.summary_missing, false);
     assert.equal(largePayload.summary.verdict, 'PASS');
     assert.ok(largePayload.report_path.startsWith(resolve(ws, customDir)));
     assert.equal(existsSync(largePayload.report_path), true);
+    assert.equal(largePayload.report_index.path, largePayload.report_path);
+    assert.ok(largePayload.report_index.total_lines > 1);
+    assert.ok(largePayload.report_index.headings.some((h) => h.title === 'Full Output'));
 
-    // 2. Reset report_dir to '' -> returns to <cwd>/.dsh-reports; full_reply: true retains result.
+    // 2. Reset report_dir to '' -> returns to <cwd>/.dsh-reports + .gitignore;
+    //    the same 21,000-char reply still offloads under the default policy.
     await request('tools/call', { name: 'dsh_worker_config', arguments: { report_dir: '' } });
+    const runDefault = await request('tools/call', {
+      name: 'dsh_run_worker',
+      arguments: { task: 'Audit defaults', cwd: ws, permission: 'read-only' },
+    });
+    const defaultPayload = JSON.parse(runDefault.result.content[0].text);
+    assert.equal('result' in defaultPayload, false);
+    assert.ok(defaultPayload.report_path.startsWith(resolve(ws, '.dsh-reports')));
+    assert.equal(existsSync(defaultPayload.report_path), true);
+    assert.equal(defaultPayload.report_index.path, defaultPayload.report_path);
+    assert.equal(existsSync(join(ws, '.gitignore')), true);
+
+    // 3. full_reply: true under the new precedence keeps a done job inline and
+    //    generates no report_path at all.
     const runFull = await request('tools/call', {
       name: 'dsh_run_worker',
       arguments: { task: 'Audit again\nVERDICT: PASS\nFINDINGS:\n- none', cwd: ws, permission: 'read-only', full_reply: true },
     });
     // Task already had VERDICT & FINDINGS -> not appended twice.
-    assert.equal(spawnedRequests[1].task, 'Audit again\nVERDICT: PASS\nFINDINGS:\n- none');
+    assert.equal(spawnedRequests.at(-1).task, 'Audit again\nVERDICT: PASS\nFINDINGS:\n- none');
     const fullPayload = JSON.parse(runFull.result.content[0].text);
+    assert.equal(fullPayload.status, 'done');
+    assert.equal('report_path' in fullPayload, false);
+    assert.equal('report_index' in fullPayload, false);
     assert.ok(fullPayload.result.includes('LLLL'));
-    assert.ok(fullPayload.report_path.startsWith(resolve(ws, '.dsh-reports')));
-    assert.equal(existsSync(join(ws, '.gitignore')), true);
+    assert.ok(fullPayload.result.length >= 21_000);
 
-    // 3. Async spawn + dsh_worker_result with inline_limit override.
+    // 4. Async spawn + dsh_worker_result with the legacy inline_limit override:
+    //    the old token/char threshold still offloads a short reply.
     const spawnMed = await request('tools/call', {
       name: 'dsh_spawn_worker',
       arguments: { task: 'MEDIUM_CASE check', cwd: ws, permission: 'read-only' },
@@ -427,15 +879,18 @@ test('MCP server integrates summary contract, offload, inline_limit, full_reply,
     assert.equal('result' in medPayload, false);
     assert.equal(medPayload.summary_missing, false);
     assert.equal(existsSync(medPayload.report_path), true);
+    assert.equal(medPayload.report_index.path, medPayload.report_path);
 
-    // 4. Failed job via dsh_spawn_worker + dsh_worker_result -> offloaded with error/stopReason/summary_missing.
+    // 5. Failed job via dsh_spawn_worker + dsh_worker_result -> offloaded with
+    //    error/stopReason/summary_missing.
     const spawnFail = await request('tools/call', {
       name: 'dsh_spawn_worker',
       arguments: { task: 'FAIL_CASE edit', cwd: ws },
     });
-    assert.match(spawnedRequests[3].task, /\bCHANGED\b/);
-    assert.match(spawnedRequests[3].task, /\bVERIFIED\b/);
-    assert.match(spawnedRequests[3].task, /\bUNVERIFIED\b/);
+    const failSpawn = spawnedRequests.at(-1);
+    assert.match(failSpawn.task, /\bCHANGED\b/);
+    assert.match(failSpawn.task, /\bVERIFIED\b/);
+    assert.match(failSpawn.task, /\bUNVERIFIED\b/);
     const failJobId = JSON.parse(spawnFail.result.content[0].text).id;
     const failRes = await request('tools/call', {
       name: 'dsh_worker_result',
@@ -448,6 +903,7 @@ test('MCP server integrates summary contract, offload, inline_limit, full_reply,
     assert.equal(failPayload.summary_missing, true);
     assert.equal(failPayload.result, 'incomplete output without summary');
     assert.equal(existsSync(failPayload.report_path), true);
+    assert.ok(failPayload.report_index);
 
     // Repeated dsh_worker_result calls reuse the same report_path (even across seconds).
     await new Promise((r) => setTimeout(r, 1100));

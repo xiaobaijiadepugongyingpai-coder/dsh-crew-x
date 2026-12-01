@@ -23,10 +23,21 @@
 //        - grok: `.../grok -p <task> --output-format streaming-messages-json
 //          --include-partial-messages --permission-mode bypassPermissions ...`
 //          (same two sources; native binary at ~/.local/bin/grok here).
+//        - Windows PowerShell shim: the pnpm/npm .ps1 wrapper is
+//          `powershell.exe ... node_modules\.bin\dsh-jsonrpc-agent.ps1 ...
+//          worker.cordis.yml` (same exec target as the POSIX /bin/sh shim
+//          above). Only the -File shape counts: an inline -Command payload is
+//          arbitrary user code, never a shape this plugin spawns.
+//
+// On win32 a pgid request cannot become kill(-pgid): Windows has no POSIX
+// process groups. It is degraded - after the same command-line verification -
+// to a pid-scoped SIGTERM followed by a taskkill /T tree sweep, and reports
+// degradedFromGroupKill so callers can surface that no group kill happened.
 //
 // Refusals follow the origin-guard style: a code, a reason and a readable
 // multi-line message (zh/en via i18n.mjs, adopted per request by the hub).
 
+import { execFileSync } from 'node:child_process';
 import { tr } from './i18n.mjs';
 import { readProcessCommand } from './process-info.mjs';
 
@@ -110,6 +121,16 @@ export function isWorkerCommand(command) {
     // /bin/sh .../node_modules/.bin/dsh-jsonrpc-agent .../worker.cordis.yml
     return /\bdsh-jsonrpc-agent\b/i.test(cmd) && /worker\.cordis\.yml/.test(cmd);
   }
+  if (base === 'powershell' || base === 'powershell.exe' || base === 'pwsh' || base === 'pwsh.exe') {
+    // Windows pnpm/npm .ps1 shim launching the standalone DSH runtime:
+    // powershell.exe ... node_modules\.bin\dsh-jsonrpc-agent.ps1 ... worker.cordis.yml
+    //
+    // Only the -File shape is a shim. An inline command (-Command/-c/
+    // -EncodedCommand) is arbitrary code the user typed: it is never a process
+    // shape this plugin spawns, even when its payload mentions the markers.
+    if (/(?:^|\s)-(?:command|encodedcommand|c)(?=\s|$)/i.test(cmd)) return false;
+    return /\bdsh-jsonrpc-agent(?:\.ps1)?\b/i.test(cmd) && /worker\.cordis\.yml/.test(cmd);
+  }
   return false;
 }
 
@@ -117,25 +138,63 @@ const NOT_A_WORKER_ZH = (pid, command) =>
   '拒绝杀死 pid ' + pid + '：其命令行不匹配任何 dsh-crew 工作进程特征（该 pid 可能已被系统回收复用）。\n' +
   '命令行：' + command + '\n' +
   '可杀特征：standalone DSH 运行时（…dsh-sdk-jsonrpc-demo… worker.cordis.yml）、' +
+  'Windows PowerShell shim（powershell/pwsh -File …dsh-jsonrpc-agent.ps1… worker.cordis.yml）、' +
   'agy（…--output-format stream-json…）、grok（…streaming-messages-json…）。';
 
 const NOT_A_WORKER_EN = (pid, command) =>
   'Refusing to kill pid ' + pid + ': its command line matches no process shape dsh-crew spawns (the pid may have been recycled).\n' +
   'command: ' + command + '\n' +
   'Accepted shapes: standalone DSH runtime (…dsh-sdk-jsonrpc-demo… worker.cordis.yml), ' +
+  'Windows PowerShell shim (powershell/pwsh -File …dsh-jsonrpc-agent.ps1… worker.cordis.yml), ' +
   'agy (…--output-format stream-json…), grok (…streaming-messages-json…).';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /**
- * Verified kill of a recorded worker process. Verifies the command line
- * BEFORE signalling; SIGTERMs the pid (or the whole group via kill(-pgid)
- * when pgid is given - it must equal pid, the only group relationship this
- * plugin ever records); after ~3s of grace anything still alive gets SIGKILL.
- * Throws ProcKillRefused on invalid input, an unreadable/gone process or a
- * non-worker command line. `ps` is injectable for tests.
+ * Windows process-tree termination via taskkill (best effort). Returns true
+ * when taskkill exited 0, false on any failure - the caller then falls back to
+ * a plain SIGKILL. Never throws.
  */
-export async function killWorkerProcess({ pid, pgid, graceMs = PROC_KILL_GRACE_MS, ps = undefined, platform = process.platform }) {
+function runTaskkill(pid) {
+  try {
+    execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
+      stdio: 'ignore',
+      windowsHide: true,
+      timeout: 5_000,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Verified kill of a recorded worker process. Verifies the command line
+ * BEFORE signalling; SIGTERMs the pid, then after ~3s of grace anything still
+ * alive is escalated:
+ *   - POSIX with a pgid: kill(-pgid) - the whole group dies at once.
+ *   - win32 with a pgid: Windows has no POSIX process groups, so the request
+ *     is DEGRADED instead of refused (`degradedFromGroupKill: true`,
+ *     `group: false`, `pgid: null`): the same command-line verification still
+ *     runs first, then SIGTERM, then a taskkill /T tree cleanup, then SIGKILL.
+ * Throws ProcKillRefused on invalid input, an unreadable/gone process or a
+ * non-worker command line. `ps` / `kill` / `alive` / `taskkill` are injectable
+ * for tests: the taskkill shell-out only runs on a fully real call (no injected
+ * `kill` or `alive`) or through an explicit `taskkill` stub, so a unit test
+ * driving mock pids through `kill`/`alive` never reaches the host. On the
+ * degraded win32 path `signal` names the escalation stage reached ('SIGKILL'
+ * once the grace window expired, whether taskkill or SIGKILL did the work).
+ */
+export async function killWorkerProcess({
+  pid,
+  pgid,
+  graceMs = PROC_KILL_GRACE_MS,
+  ps = undefined,
+  kill = undefined,
+  alive = undefined,
+  taskkill = undefined,
+  platform = process.platform,
+}) {
   if (parsePid(pid) === null) {
     throw new ProcKillRefused('bad-pid', 'pid 必须是正整数', 'pid must be a positive integer');
   }
@@ -148,14 +207,27 @@ export async function killWorkerProcess({ pid, pgid, graceMs = PROC_KILL_GRACE_M
       { pid, pgid },
     );
   }
-  if (groupKill && platform === 'win32') {
-    throw new ProcKillRefused(
-      'unsupported-platform',
-      'Windows 尚不支持工作进程组终止；未发送任何停止信号',
-      'Worker process-group termination is not supported on Windows; no signal was sent',
-      { pid, pgid },
-    );
-  }
+  // WPC14/WPC-15: win32 has no POSIX process groups, so a pgid request used to
+  // be a hard refusal. It is now a verified degradation: the command-line check
+  // below still runs (a recycled pid is still refused as not-a-worker), and the
+  // kill goes pid-scoped with a taskkill /T tree sweep in the escalation.
+  const degradedFromGroupKill = groupKill && platform === 'win32';
+  const effectiveGroupKill = groupKill && !degradedFromGroupKill;
+  const realKillPath = typeof kill !== 'function';
+  const killFn = realKillPath ? process.kill.bind(process) : kill;
+  const target = effectiveGroupKill ? -pgid : pid;
+  const result = (fields) => ({
+    ok: true,
+    killed: true,
+    alreadyGone: false,
+    pid,
+    pgid: effectiveGroupKill ? pgid : null,
+    signal: 'SIGTERM',
+    group: effectiveGroupKill,
+    degradedFromGroupKill,
+    command: '',
+    ...fields,
+  });
 
   const info = procCommand(pid, ps);
   if (!info.ok) {
@@ -176,13 +248,12 @@ export async function killWorkerProcess({ pid, pgid, graceMs = PROC_KILL_GRACE_M
     });
   }
 
-  const target = groupKill ? -pgid : pid;
   let signal = 'SIGTERM';
   try {
-    process.kill(target, 'SIGTERM');
+    killFn(target, 'SIGTERM');
   } catch (err) {
     if (err?.code === 'ESRCH') {
-      return { ok: true, killed: false, alreadyGone: true, pid, pgid: groupKill ? pgid : null, signal: 'none', group: groupKill, command: info.command };
+      return result({ killed: false, alreadyGone: true, signal: 'none', command: info.command });
     }
     throw new ProcKillRefused(
       'signal-failed',
@@ -195,14 +266,28 @@ export async function killWorkerProcess({ pid, pgid, graceMs = PROC_KILL_GRACE_M
   // Grace: poll the target's existence; SIGKILL whatever survives. For a
   // group kill, kill(-pgid, 0) answers for the WHOLE group (ESRCH only when
   // no member remains), so stragglers are caught too.
-  const stillAlive = () => {
-    try { process.kill(target, 0); return true; } catch (err) { return err?.code === 'EPERM'; }
-  };
+  const stillAlive = typeof alive === 'function'
+    ? () => alive(target)
+    : () => {
+      try { killFn(target, 0); return true; } catch (err) { return err?.code === 'EPERM'; }
+    };
   const deadline = Date.now() + graceMs;
   while (stillAlive() && Date.now() < deadline) await sleep(200);
   if (stillAlive()) {
     signal = 'SIGKILL';
-    try { process.kill(target, 'SIGKILL'); } catch { /* raced with exit */ }
+    // win32 escalation: the degraded path has no group to signal, so sweep the
+    // child tree with taskkill first and only then SIGKILL the pid. taskkill is
+    // reached only on a fully real call (no injected stub) or through an
+    // explicit `taskkill` stub, so a unit test driving mock pids through
+    // `kill`/`alive` never shells out to the host.
+    const useTaskkill = platform === 'win32' &&
+      (typeof taskkill === 'function' || (typeof kill !== 'function' && typeof alive !== 'function'));
+    const treeKilled = useTaskkill
+      ? (typeof taskkill === 'function' ? !!taskkill(pid) : runTaskkill(pid))
+      : false;
+    if (!treeKilled) {
+      try { killFn(target, 'SIGKILL'); } catch { /* raced with exit */ }
+    }
   }
-  return { ok: true, killed: true, alreadyGone: false, pid, pgid: groupKill ? pgid : null, signal, group: groupKill, command: info.command };
+  return result({ signal, command: info.command });
 }

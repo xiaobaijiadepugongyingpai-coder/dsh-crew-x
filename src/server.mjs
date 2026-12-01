@@ -8,9 +8,10 @@ import { hubAvailable, hub, getActiveHubUrl, redactHubUrl } from './hub-client.m
 import { startCliJob } from './cli-workers.mjs';
 import { listProfiles, resolveProfile } from './worker-profiles.mjs';
 import { readInheritedOrigin, extendOrigin, DEFAULT_ORIGIN_DEPTH_LIMIT } from './origin-guard.mjs';
-import { acquireCwdLock, releaseCwdLockByJobId, updateCwdLockHolder, getCwdLocks, CwdLockError } from './cwd-lock.mjs';
+import { acquireCwdLockWithSelfHeal, releaseCwdLockByJobId, updateCwdLockHolder, getCwdLocks, CwdLockError } from './cwd-lock.mjs';
 import { resolveWorkerCwd } from './paths.mjs';
 import { detectOrchestrator } from './process-info.mjs';
+import { procAlive } from './proc-kill.mjs';
 import { PERMISSIONS, resolveWorkerPermission, resolveEffectivePreset, readMaxPermission } from './permission-policy.mjs';
 import { appendSummaryContract } from './summary-parser.mjs';
 import { offloadWorkerResult } from './result-offload.mjs';
@@ -26,6 +27,16 @@ const presetSchema = z.string().optional().describe('Optional hub-mode agent pre
 const inlineLimitSchema = z.number().int().positive().optional().describe('Override the inline output-token threshold (default 1500 tokens; char threshold scales proportionally as round(inline_limit * 4000 / 1500), default 4000 chars). Outputs exceeding the threshold are offloaded to report_path with only summary + stats returned unless full_reply=true.');
 const fullReplySchema = z.boolean().optional().describe('When true, keep the full result text inline even when offloaded to report_path or when the job failed.');
 
+// ---------- execution primitives shared by the dispatch tools ----------
+// Declared once and reused so the three tools cannot drift apart. They are
+// ORTHOGONAL: a silence budget, an approval policy, a step cap, an output-token
+// cap and an inline-size policy answer five different questions.
+const stallTimeoutSecSchema = z.number().int().min(0).max(7200).optional().describe('Seconds without session/event before aborting a stalled worker (default 120; 0 disables).');
+const onApprovalSchema = z.enum(['abort', 'wait']).optional().describe('Policy when DSH emits approval/asked: "abort" (default) fails fast with stopReason="approval_required"; "wait" keeps waiting.');
+const maxStepsSchema = z.number().int().positive().nullable().optional().describe('Hard cap on agent steps (null = unlimited, default null). Exceeding stops cleanly with stopReason="budget_exceeded".');
+const maxOutputTokensSchema = z.number().int().positive().nullable().optional().describe('Hard cap on cumulative output tokens (null = unlimited, default null). Exceeding stops cleanly with stopReason="budget_exceeded".');
+const inlineMaxCharsSchema = z.number().int().min(-1).optional().describe('Inline result char threshold (default 20000; 0 = always offload with heading index; -1 = never offload).');
+
 // Session-level configuration. This MCP server process lives as long as one
 // Claude Code / Codex / Antigravity session, while users may edit global
 // defaults (~/.config/dsh-crew/config.json) live in the DSH settings panel.
@@ -39,7 +50,7 @@ const sessionOverrides = Object.create(null);
 
 function buildSessionConfig(base, overrides) {
   return {
-    enabled: true,
+    enabled: base.enabled ?? true,
     default_tier: base.default_tier,
     default_effort: base.default_effort,
     mode: base.mode, // auto | hub | standalone
@@ -56,10 +67,25 @@ function buildSessionConfig(base, overrides) {
     pro_provider: base.pro_provider ?? '',
     pro_model: base.pro_model ?? '',
     // WPC9: max worker→worker nesting depth before a dispatch is refused.
-    origin_depth_limit: DEFAULT_ORIGIN_DEPTH_LIMIT,
+    origin_depth_limit: base.origin_depth_limit ?? DEFAULT_ORIGIN_DEPTH_LIMIT,
     // Opt-in persistent DSH sessions (hub mode only). Off unless the global
     // config turns it on, so an existing install keeps its one-shot behaviour.
     persistent_sessions: base.persistent_sessions ?? false,
+    // ---------- execution primitives (orthogonal to each other) ----------
+    // Silence budget: seconds without a session event before a stalled worker
+    // is aborted (0 disables). Orthogonal to default_timeout_seconds, which
+    // bounds a whole turn by wall clock.
+    stall_timeout_sec: base.stall_timeout_sec ?? 120,
+    // What an unattended `approval/asked` means: 'abort' fails fast,
+    // 'wait' keeps waiting for a human/caller that may still answer.
+    on_approval: base.on_approval ?? 'abort',
+    // Hard budgets (null = unlimited). Deliberately placed BEFORE `...overrides`
+    // so an explicit per-dispatch `null` can switch the hub's cap back off.
+    max_steps: base.max_steps ?? null,
+    max_output_tokens: base.max_output_tokens ?? null,
+    // Inline-result size policy: >0 = char threshold, 0 = always offload,
+    // -1 = never offload (see finalizeWorkerResult).
+    inline_max_chars: base.inline_max_chars ?? 20000,
     ...overrides,
   };
 }
@@ -100,8 +126,15 @@ function prepareCliDispatch({ worker, task, permission, allowConcurrentCwd }) {
 
 const settledReportTimestamps = new Map();
 
-function finalizeWorkerResult(view, { inline_limit, full_reply } = {}) {
+function finalizeWorkerResult(view, { inline_limit, inline_max_chars, full_reply } = {}) {
   if (!view || typeof view !== 'object' || view.status === 'running' || !view.id) return view;
+  // The char-threshold primitive is INDEPENDENT of the legacy token limit:
+  // when the caller names `inline_max_chars` it wins outright; when it only
+  // names `inline_limit` the token threshold keeps owning the decision (and
+  // carries its own derived char limit), so the old contract is untouched.
+  const effectiveInlineMaxChars = inline_max_chars !== undefined
+    ? inline_max_chars
+    : (inline_limit !== undefined ? undefined : sessionConfig.inline_max_chars);
   const dirKey = `${view.id}\0${sessionConfig.report_dir}`;
   let now = settledReportTimestamps.get(dirKey);
   if (!now) {
@@ -113,6 +146,7 @@ function finalizeWorkerResult(view, { inline_limit, full_reply } = {}) {
   }
   return offloadWorkerResult(view, {
     inlineLimit: inline_limit,
+    inlineMaxChars: effectiveInlineMaxChars,
     fullReply: full_reply,
     reportDir: sessionConfig.report_dir,
     now,
@@ -196,25 +230,76 @@ function persistentTurnWatchdogMs(timeoutSeconds) {
 }
 
 /**
- * Acquire the cwd advisory lock for a hub dispatch (job id is unknown until
- * the hub answers, so it is backfilled by updateCwdLockHolder). A conflict
- * against a hub-held lock is re-checked once against the hub: a hub job can
- * settle without this side ever hearing about it, and a stale lock must not
- * permanently block the cwd.
+ * Is the job holding this cwd demonstrably dead?
+ *
+ *   true  -> the holder settled or vanished, so its lock entry is garbage and
+ *            may be evicted (acquireCwdLockWithSelfHeal does the eviction).
+ *   false -> the holder is alive, OR its liveness cannot be established.
+ *
+ * The asymmetry is deliberate: "cannot tell" must read as alive. Evicting a
+ * live writer's lock would admit a second writer to the same repo and corrupt
+ * it (the incident cwd-lock.mjs was written for), while keeping a stale lock
+ * for one more round only costs a refused dispatch.
+ *
+ * hub: a hub job settles without this side ever hearing about it, so ask the
+ * hub. A job the hub no longer knows is settled by definition; a network or
+ * timeout error proves nothing and must not evict.
+ * standalone / cli: the local job registry plus, when the row carries a pid,
+ * the OS process itself — a job row can outlive the process that ran it.
  */
-async function acquireDispatchLock({ cwd, backend, mode, allowConcurrent }) {
-  for (let attempt = 0; ; attempt++) {
+async function holderIsStale(holder) {
+  if (!holder || typeof holder !== 'object') return false;
+
+  if (holder.mode === 'hub') {
+    // No backfilled id yet (the spawn has not answered): the hub cannot be
+    // asked about anything, and the spawn's own catch releases the lock.
+    if (!holder.jobId) return false;
     try {
-      return acquireCwdLock({ cwd, jobId: null, backend, mode, startedAt: new Date().toISOString(), allowConcurrent });
+      if ((await hub.get(holder.jobId, 0)).status !== 'running') return true;
+      return false;
     } catch (err) {
-      if (!(err instanceof CwdLockError) || attempt > 0 || err.holder.mode !== 'hub') throw err;
-      let settled = false;
-      try { settled = (await hub.get(err.holder.jobId, 0)).status !== 'running'; }
-      catch (e) { if (String(e?.message ?? e).includes('no such job')) settled = true; }
-      if (!settled) throw err;
-      releaseCwdLockByJobId(err.holder.jobId);
+      // A 404 / "no such job" is the hub's explicit "this job does not exist"
+      // (a restarted hub forgets its jobs) — the lock is provably stale.
+      if (Number(err?.status) === 404) return true;
+      if (/no such job/i.test(String(err?.message ?? err))) return true;
+      // Anything else (refused connection, timeout, 5xx, unparseable body) is
+      // an unknown state: keep the lock.
+      return false;
     }
   }
+
+  if (holder.mode === 'standalone' || holder.mode === 'cli') {
+    if (!holder.jobId) return false;
+    const job = getJob(holder.jobId);
+    if (!job || job.status !== 'running') return true;
+    if (job.pid && !procAlive(job.pid)) return true;
+    return false;
+  }
+
+  // Unknown mode: refuse to guess about a lock this version does not understand.
+  return false;
+}
+
+/**
+ * Acquire the cwd advisory lock for a dispatch (job id is unknown until the
+ * hub answers, so it is backfilled by updateCwdLockHolder).
+ *
+ * Delegates to acquireCwdLockWithSelfHeal so a lock whose holder is provably
+ * gone — a hub job that settled unobserved, a CLI job whose process died — is
+ * evicted once and the acquire retried, instead of blocking that cwd forever.
+ * The call shape and return value are unchanged: the lock object on success,
+ * CwdLockError when a live holder owns the cwd.
+ */
+async function acquireDispatchLock({ cwd, backend, mode, allowConcurrent }) {
+  return acquireCwdLockWithSelfHeal({
+    cwd,
+    jobId: null,
+    backend,
+    mode,
+    startedAt: new Date().toISOString(),
+    allowConcurrent,
+    isHolderStale: holderIsStale,
+  });
 }
 
 function dispatchDisabled() {
@@ -298,7 +383,7 @@ async function resolveMode() {
 
 server.registerTool('dsh_run_worker', {
   title: 'Run DSH worker (blocking)',
-  description: 'Run one DSH (DeepSeek Harness) coding agent task and block until it finishes. Tier guidance: flash for mechanical, well-scoped work (single-file edits, lookups, formatting); pro for multi-file changes, debugging, and design judgment. The task string must be self-contained: the worker has zero conversation context, so include absolute paths, exact acceptance criteria, and constraints. Set permission ("read-only" | "workspace-write" | "auto" | "full-access") and optional preset per task; the server automatically appends a fixed summary-block contract (read-only: VERDICT + FINDINGS; implementation: CHANGED + VERIFIED + UNVERIFIED) and parses { summary, summary_missing } from the final output. Outputs exceeding inline_limit (default 1500 output tokens / 4000 chars) or non-done jobs are offloaded to report_path (default <cwd>/.dsh-reports/ with .gitignore updated, or ~/.config/dsh-crew/reports fallback when unwritable) and omit the full result unless full_reply=true. Set worker="agy" or "grok" only when the user explicitly asks for that CLI, never as a default. Guardrails refuse (never queue) worker→worker recursion beyond the origin-chain depth cap and a second writer on the same cwd; allow_concurrent_cwd: true only for read-only tasks. OPT-IN PERSISTENT SESSIONS (hub mode, requires persistent_sessions enabled): pass persistent: true to start a reusable DSH session and get its session_id back, then pass that session_id on later calls to append turns to the SAME session with its conversation history intact. Persistent turns keep their locked cwd and agent preset (omit preset after the first turn to inherit it), may switch tier/effort/permission per turn, and never auto-escalate flash -> pro. Close a session with dsh_session_close when done.',
+  description: 'Run one DSH (DeepSeek Harness) coding agent task and block until it finishes. Tier guidance: flash for mechanical, well-scoped work (single-file edits, lookups, formatting); pro for multi-file changes, debugging, and design judgment. The task string must be self-contained: the worker has zero conversation context, so include absolute paths, exact acceptance criteria, and constraints. Set permission ("read-only" | "workspace-write" | "auto" | "full-access") and optional preset per task; the server automatically appends a fixed summary-block contract (read-only: VERDICT + FINDINGS; implementation: CHANGED + VERIFIED + UNVERIFIED) and parses { summary, summary_missing } from the final output. Outputs exceeding inline_max_chars (default 20000 chars; 0 = always offload with heading report_index; -1 = never offload; legacy inline_limit also supported) or non-done jobs are offloaded to report_path (default <cwd>/.dsh-reports/ with .gitignore updated, or ~/.config/dsh-crew/reports fallback when unwritable) and omit the full result unless full_reply=true or inline_max_chars=-1. Set worker="agy" or "grok" only when the user explicitly asks for that CLI, never as a default. Guardrails refuse (never queue) worker→worker recursion beyond the origin-chain depth cap and a second writer on the same cwd; allow_concurrent_cwd: true only for read-only tasks. OPT-IN PERSISTENT SESSIONS (hub mode, requires persistent_sessions enabled): pass persistent: true to start a reusable DSH session and get its session_id back, then pass that session_id on later calls to append turns to the SAME session with its conversation history intact. Persistent turns keep their locked cwd and agent preset (omit preset after the first turn to inherit it), may switch tier/effort/permission per turn, and never auto-escalate flash -> pro. Close a session with dsh_session_close when done.',
   inputSchema: {
     task: z.string().describe('Full task description for the worker, self-contained'),
     tier: tierSchema,
@@ -310,11 +395,16 @@ server.registerTool('dsh_run_worker', {
     permission: permissionSchema,
     preset: presetSchema,
     inline_limit: inlineLimitSchema,
+    inline_max_chars: inlineMaxCharsSchema,
     full_reply: fullReplySchema,
+    stall_timeout_sec: stallTimeoutSecSchema,
+    on_approval: onApprovalSchema,
+    max_steps: maxStepsSchema,
+    max_output_tokens: maxOutputTokensSchema,
     persistent: z.boolean().optional().describe('Opt-in persistent sessions (hub mode only, requires persistent_sessions enabled). true starts a NEW reusable DSH session with this task as its first turn and returns session_id in the result. Later turns pass that session_id instead, so the worker keeps its full conversation context. Never combine with session_id. Ignored argument for external CLI workers (worker=...), which are refused.'),
     session_id: z.string().optional().describe('Append this task as the NEXT turn on an existing persistent session (the session_id a previous persistent: true call returned). The session keeps its locked cwd and agent preset: pass the same cwd, and omit preset unless it is the identical one you created the session with. A busy session fails with SESSION_BUSY; a closed one with SESSION_CLOSED. Never combine with persistent: true.'),
   },
-}, async ({ task, tier, effort, worker, cwd, timeout_seconds, allow_concurrent_cwd, permission, preset, inline_limit, full_reply, persistent, session_id }) => {
+}, async ({ task, tier, effort, worker, cwd, timeout_seconds, allow_concurrent_cwd, permission, preset, inline_limit, inline_max_chars, full_reply, stall_timeout_sec, on_approval, max_steps, max_output_tokens, persistent, session_id }) => {
   syncSessionConfig();
   if (!sessionConfig.enabled) return dispatchDisabled();
   const workDir = resolveWorkerCwd(cwd);
@@ -361,7 +451,7 @@ server.registerTool('dsh_run_worker', {
     await waitJob(job.id, timeout * 1000);
     const view = jobView(job, { withResult: true });
     if (view.status === 'running') return text({ ...view, note: `still running after ${timeout}s; poll with dsh_worker_result` });
-    return text(finalizeWorkerResult(view, { inline_limit, full_reply }));
+    return text(finalizeWorkerResult(view, { inline_limit, inline_max_chars, full_reply }));
   }
 
   const perm = resolveWorkerPermission({ permission, allowConcurrentCwd: !!allow_concurrent_cwd });
@@ -413,6 +503,10 @@ server.registerTool('dsh_run_worker', {
         ...bindingForTier(t),
         ...(presetExplicit !== null ? { preset: presetExplicit } : {}),
         ...(turnTimeoutMs === undefined ? {} : { turnTimeoutMs }),
+        stall_timeout_sec: stall_timeout_sec ?? sessionConfig.stall_timeout_sec,
+        on_approval: on_approval ?? sessionConfig.on_approval,
+        max_steps: max_steps !== undefined ? max_steps : sessionConfig.max_steps,
+        max_output_tokens: max_output_tokens !== undefined ? max_output_tokens : sessionConfig.max_output_tokens,
         origin_chain: origin.origin.chain,
         origin_depth: origin.origin.depth,
       };
@@ -420,7 +514,7 @@ server.registerTool('dsh_run_worker', {
         ? await hub.sessionTurn(sessionId, dispatch)
         // First turn: the resolved default preset is correct here, because this
         // call is the one that LOCKS it for the session's whole life.
-        : await hub.spawn({ task: taskWithContract, tier: t, effort: e, cwd: workDir, source: ORCHESTRATOR, preset: presetForTier(t, preset), permission: perm.permission, allow_concurrent_cwd: !!allow_concurrent_cwd, maxPermission: perm.childMaxPermission, ...bindingForTier(t), persistent: true, ...(turnTimeoutMs === undefined ? {} : { turnTimeoutMs }), origin_chain: origin.origin.chain, origin_depth: origin.origin.depth });
+        : await hub.spawn({ task: taskWithContract, tier: t, effort: e, cwd: workDir, source: ORCHESTRATOR, preset: presetForTier(t, preset), permission: perm.permission, allow_concurrent_cwd: !!allow_concurrent_cwd, maxPermission: perm.childMaxPermission, ...bindingForTier(t), persistent: true, ...(turnTimeoutMs === undefined ? {} : { turnTimeoutMs }), stall_timeout_sec: stall_timeout_sec ?? sessionConfig.stall_timeout_sec, on_approval: on_approval ?? sessionConfig.on_approval, max_steps: max_steps !== undefined ? max_steps : sessionConfig.max_steps, max_output_tokens: max_output_tokens !== undefined ? max_output_tokens : sessionConfig.max_output_tokens, origin_chain: origin.origin.chain, origin_depth: origin.origin.depth });
       turnSessionId = spawned?.sessionId ?? spawned?.session_id ?? turnSessionId;
       if (!spawned?.id) {
         return { refusal: text({ error: 'the hub accepted the persistent dispatch but returned no job id', code: 'SESSION_RESUME_FAILED', session_id: turnSessionId }) };
@@ -461,23 +555,48 @@ server.registerTool('dsh_run_worker', {
         if (err instanceof CwdLockError) return { refusal: text({ error: err.message, rejected_by: 'cwd-lock', holder: err.holder }) };
         throw err;
       }
+      // The lock covers exactly this one job. It is released on every path that
+      // does not end with a confirmed "still running" job — including a throw
+      // from hub.get (network cut, timeout, unparseable body), because a lock
+      // that outlives this call with no job behind it deadlocks the cwd until
+      // someone notices. Mirrors runPersistent's keepLockUntilSettled pattern.
       let spawned;
+      let keepLockUntilSettled = false;
       try {
-        spawned = await hub.spawn({ task: taskWithContract, tier: t, effort: e, cwd: workDir, source: ORCHESTRATOR, preset: effectivePreset, permission: perm.permission, allow_concurrent_cwd: !!allow_concurrent_cwd, maxPermission: perm.childMaxPermission, ...bindingForTier(t), origin_chain: origin.origin.chain, origin_depth: origin.origin.depth });
+        spawned = await hub.spawn({ task: taskWithContract, tier: t, effort: e, cwd: workDir, source: ORCHESTRATOR, preset: effectivePreset, permission: perm.permission, allow_concurrent_cwd: !!allow_concurrent_cwd, maxPermission: perm.childMaxPermission, ...bindingForTier(t), stall_timeout_sec: stall_timeout_sec ?? sessionConfig.stall_timeout_sec, on_approval: on_approval ?? sessionConfig.on_approval, max_steps: max_steps !== undefined ? max_steps : sessionConfig.max_steps, max_output_tokens: max_output_tokens !== undefined ? max_output_tokens : sessionConfig.max_output_tokens, origin_chain: origin.origin.chain, origin_depth: origin.origin.depth });
+        // A spawn answer without an id cannot be waited on, polled or released
+        // by id — the lock would be stuck on a job this process cannot name.
+        // Release immediately and refuse, exactly like runPersistent (:425-427).
+        if (!spawned?.id) {
+          return { refusal: text({ error: 'the hub accepted the dispatch but returned no job id', code: 'DISPATCH_NO_JOB_ID' }) };
+        }
         updateCwdLockHolder({ cwd: workDir, jobId: spawned.id });
         hubOrigins.set(spawned.id, origin.origin);
         hubDispatchMeta.set(spawned.id, { permission: perm.permission, effective_sandbox_mode: perm.effective_sandbox_mode, preset: effectivePreset, ...(perm.permission_warning ? { permission_warning: perm.permission_warning } : {}) });
+        // The hub client slices this wait internally; a single request that
+        // waits minutes would be cut by undici's 300 s header timeout and
+        // reported as a bare "fetch failed" while the job kept running.
+        const got = await hub.get(spawned.id, timeout);
+        attachOrigin(got, spawned.id);
+        // Only a confirmed running job keeps the lock; a settled one releases
+        // it right here so a follow-up dispatch to this cwd is not refused.
+        if (got.status === 'running') keepLockUntilSettled = true;
+        return { view: got };
       } catch (err) {
-        lock.release();
+        // The wait did not answer. Ask once more, cheaply and without waiting:
+        // a job the hub still reports as running is the one case where the lock
+        // MUST survive this call, so the cwd stays protected for it. Anything
+        // else — terminal, gone, or an unreachable hub that cannot confirm
+        // anything — falls through to the finally, which releases.
+        if (spawned?.id) {
+          try {
+            if ((await hub.get(spawned.id, 0)).status === 'running') keepLockUntilSettled = true;
+          } catch { /* unknown state: do not hold the lock on a guess */ }
+        }
         throw err;
+      } finally {
+        if (!keepLockUntilSettled) lock.release();
       }
-      // The hub client slices this wait internally; a single request that
-      // waits minutes would be cut by undici's 300 s header timeout and
-      // reported as a bare "fetch failed" while the job kept running.
-      const got = await hub.get(spawned.id, timeout);
-      attachOrigin(got, spawned.id);
-      if (got.status !== 'running') releaseCwdLockByJobId(spawned.id);
-      return { view: got };
     }
     const origin = extendOrigin({ inherited: INHERITED_ORIGIN, backend: 'standalone', cwd: workDir, source: ORCHESTRATOR, depthLimit });
     if (!origin.ok) return { refusal: originRefusal(origin) };
@@ -506,7 +625,7 @@ server.registerTool('dsh_run_worker', {
     if (withSession.status === 'running') {
       return text({ ...withSession, note: `still running after ${timeout}s; poll with dsh_worker_result, then continue this session with session_id` });
     }
-    return text(finalizeWorkerResult(withSession, { inline_limit, full_reply }));
+    return text(finalizeWorkerResult(withSession, { inline_limit, inline_max_chars, full_reply }));
   }
 
   let res = await runOnce(firstTier);
@@ -523,9 +642,9 @@ server.registerTool('dsh_run_worker', {
     if (res.refusal) return res.refusal;
     job = res.view;
     if (job.status === 'running') return text({ ...job, escalated: true, note: `escalated to pro, still running after ${timeout}s; poll with dsh_worker_result` });
-    return text(finalizeWorkerResult({ ...job, escalated: true, flash_failure: String(firstError).slice(0, 200) }, { inline_limit, full_reply }));
+    return text(finalizeWorkerResult({ ...job, escalated: true, flash_failure: String(firstError).slice(0, 200) }, { inline_limit, inline_max_chars, full_reply }));
   }
-  return text(finalizeWorkerResult(job, { inline_limit, full_reply }));
+  return text(finalizeWorkerResult(job, { inline_limit, inline_max_chars, full_reply }));
 });
 
 server.registerTool('dsh_worker_probe', {
@@ -558,6 +677,11 @@ server.registerTool('dsh_worker_config', {
     pro_provider: z.string().optional().describe('LLM provider route the pro tier dispatches to. Same rules as flash_provider.'),
     pro_model: z.string().optional().describe('Model id for the pro tier. Empty string restores the default.'),
     origin_depth_limit: z.number().int().min(1).max(32).optional().describe('Max worker→worker origin-chain depth (default 3). Deeper dispatches are refused to stop recursive self-amplification; raise only for deliberate deep delegation.'),
+    stall_timeout_sec: stallTimeoutSecSchema,
+    on_approval: onApprovalSchema,
+    max_steps: maxStepsSchema,
+    max_output_tokens: maxOutputTokensSchema,
+    inline_max_chars: inlineMaxCharsSchema,
     persistent_sessions: z.boolean().optional().describe('Enable opt-in persistent DSH sessions (default false; global config value otherwise). While off, passing persistent/session_id to dsh_run_worker or calling dsh_session_close fails with PERSISTENT_SESSIONS_DISABLED. Turning it on does NOT change existing dispatches: only calls that pass persistent or session_id use a persistent session.'),
     reset: z.boolean().optional().describe('true = restore all defaults first'),
   },
@@ -630,6 +754,13 @@ const spawnWorkerShape = {
   allow_concurrent_cwd: allowConcurrentCwdSchema,
   permission: permissionSchema,
   preset: presetSchema,
+  // Execution primitives, same semantics as on dsh_run_worker. Deliberately
+  // NOT here: persistent / session_id — this tool is one-shot fan-out and
+  // declares exactly that surface (see the refusal below).
+  stall_timeout_sec: stallTimeoutSecSchema,
+  on_approval: onApprovalSchema,
+  max_steps: maxStepsSchema,
+  max_output_tokens: maxOutputTokensSchema,
 };
 
 // The registered tool's `inputSchema` is a ZodObject built from this shape by
@@ -641,7 +772,7 @@ const spawnWorkerTool = server.registerTool('dsh_spawn_worker', {
   title: 'Spawn DSH worker (async)',
   description: 'Start a DSH (DeepSeek Harness) coding agent in the background and return immediately with a job id — use it to fan out several workers in parallel. The spawn response carries claims, not results: always fetch each job\'s final result later with dsh_worker_result (which parses { summary, summary_missing } and offloads large or failed outputs to report_path unless full_reply=true). Same tier guidance as dsh_run_worker: flash for mechanical, well-scoped work, pro for multi-file changes and debugging. Set permission ("read-only" | "workspace-write" | "auto" | "full-access") and optional preset per task; the server automatically appends the summary-block contract (read-only: VERDICT + FINDINGS; implementation: CHANGED + VERIFIED + UNVERIFIED). The task string must be self-contained (absolute paths, acceptance criteria, constraints) — the worker sees nothing of your conversation. worker="agy" or "grok" only when the user explicitly asks for that CLI, never a default. Guardrails refuse (never queue) origin-chain recursion and a second writer on the same cwd; allow_concurrent_cwd: true only for read-only fan-out. This tool is ALWAYS one-shot: persistent sessions are only available on dsh_run_worker, and passing persistent or session_id here is refused with PERSISTENT_ASYNC_UNSUPPORTED, never silently ignored.',
   inputSchema: spawnWorkerShape,
-}, async ({ task, tier, effort, worker, cwd, allow_concurrent_cwd, permission, preset, ...undeclared }) => {
+}, async ({ task, tier, effort, worker, cwd, allow_concurrent_cwd, permission, preset, stall_timeout_sec, on_approval, max_steps, max_output_tokens, ...undeclared }) => {
   // Presence, not value: `persistent: false` and `session_id: ""` are still a
   // caller asking for async persistence, and silently degrading that to a cold
   // one-shot job is the defect. An omitted key is absent from `undeclared`
@@ -684,7 +815,7 @@ const spawnWorkerTool = server.registerTool('dsh_spawn_worker', {
     }
     let spawned;
     try {
-      spawned = await hub.spawn({ task: taskWithContract, tier: t, effort: e, cwd: workDir, source: ORCHESTRATOR, preset: effectivePreset, permission: perm.permission, allow_concurrent_cwd: !!allow_concurrent_cwd, maxPermission: perm.childMaxPermission, ...bindingForTier(t), origin_chain: origin.origin.chain, origin_depth: origin.origin.depth });
+      spawned = await hub.spawn({ task: taskWithContract, tier: t, effort: e, cwd: workDir, source: ORCHESTRATOR, preset: effectivePreset, permission: perm.permission, allow_concurrent_cwd: !!allow_concurrent_cwd, maxPermission: perm.childMaxPermission, ...bindingForTier(t), stall_timeout_sec: stall_timeout_sec ?? sessionConfig.stall_timeout_sec, on_approval: on_approval ?? sessionConfig.on_approval, max_steps: max_steps !== undefined ? max_steps : sessionConfig.max_steps, max_output_tokens: max_output_tokens !== undefined ? max_output_tokens : sessionConfig.max_output_tokens, origin_chain: origin.origin.chain, origin_depth: origin.origin.depth });
       updateCwdLockHolder({ cwd: workDir, jobId: spawned.id });
       hubOrigins.set(spawned.id, origin.origin);
       hubDispatchMeta.set(spawned.id, { permission: perm.permission, effective_sandbox_mode: perm.effective_sandbox_mode, preset: effectivePreset, ...(perm.permission_warning ? { permission_warning: perm.permission_warning } : {}) });
@@ -734,6 +865,16 @@ server.registerTool('dsh_worker_status', {
     }
   }
   for (const j of remoteJobs) attachOrigin(j, j.id);
+  // Local (standalone / cli) locks: their holders live in THIS process, so the
+  // evidence is local and needs no hub — it is checked whether or not the hub
+  // answered. A local settle path releases its own lock, but a job row can
+  // outlive its OS process (killed runtime, crashed CLI child), and that ghost
+  // row is exactly what pins a cwd until someone notices. Purge it here.
+  for (const l of getCwdLocks()) {
+    if (l.holder.mode !== 'standalone' && l.holder.mode !== 'cli') continue;
+    const j = getJob(l.holder.jobId);
+    if (!j || j.status !== 'running' || (j.pid && !procAlive(j.pid))) releaseCwdLockByJobId(l.holder.jobId);
+  }
   const local = listJobs().map((j) => jobView(j));
   const locks = getCwdLocks().map((l, i) => ({
     kind: 'cwd-lock',
@@ -747,14 +888,15 @@ server.registerTool('dsh_worker_status', {
 
 server.registerTool('dsh_worker_result', {
   title: 'DSH worker result',
-  description: 'Fetch the final result of a worker job, optionally waiting up to wait_seconds. Always call this for spawned jobs: the dsh_spawn_worker response returns only the job id and status claims, never the result. Settled jobs return parsed { summary, summary_missing } from the leading summary block; outputs exceeding inline_limit (default 1500 output tokens / 4000 chars) or non-done jobs are written to report_path (default <cwd>/.dsh-reports/ with .gitignore updated, or ~/.config/dsh-crew/reports fallback when unwritable) and omit full result unless full_reply=true. If a result seems missing or stale (for example after a hub restart orphaned the job), verify against the working tree and dsh_worker_status instead of trusting the summary.',
+  description: 'Fetch the final result of a worker job, optionally waiting up to wait_seconds. Always call this for spawned jobs: the dsh_spawn_worker response returns only the job id and status claims, never the result. Settled jobs return parsed { summary, summary_missing } from the leading summary block; outputs exceeding inline_max_chars (default 20000 chars; 0 = always offload with heading report_index; -1 = never offload; legacy inline_limit also supported) or non-done jobs are written to report_path (default <cwd>/.dsh-reports/ with .gitignore updated, or ~/.config/dsh-crew/reports fallback when unwritable) and omit full result unless full_reply=true or inline_max_chars=-1. If a result seems missing or stale (for example after a hub restart orphaned the job), verify against the working tree and dsh_worker_status instead of trusting the summary.',
   inputSchema: {
     job_id: z.string(),
     wait_seconds: z.number().int().min(0).max(7200).default(0).describe('0 = return current state immediately'),
     inline_limit: inlineLimitSchema,
+    inline_max_chars: inlineMaxCharsSchema,
     full_reply: fullReplySchema,
   },
-}, async ({ job_id, wait_seconds, inline_limit, full_reply }) => {
+}, async ({ job_id, wait_seconds, inline_limit, inline_max_chars, full_reply }) => {
   syncSessionConfig();
   if (job_id.startsWith('hub-')) {
     if (!(await hubAvailable())) return text({ error: 'hub not reachable' });
@@ -763,7 +905,7 @@ server.registerTool('dsh_worker_result', {
       attachOrigin(view, view.id);
       if (view.status !== 'running') {
         releaseCwdLockByJobId(job_id);
-        return text(finalizeWorkerResult(view, { inline_limit, full_reply }));
+        return text(finalizeWorkerResult(view, { inline_limit, inline_max_chars, full_reply }));
       }
     }
     return text(view);
@@ -772,7 +914,7 @@ server.registerTool('dsh_worker_result', {
   const job = await waitJob(job_id, wait_seconds > 0 ? wait_seconds * 1000 : 1);
   const view = jobView(job, { withResult: true });
   if (view.status === 'running') return text(view);
-  return text(finalizeWorkerResult(view, { inline_limit, full_reply }));
+  return text(finalizeWorkerResult(view, { inline_limit, inline_max_chars, full_reply }));
 });
 
 server.registerTool('dsh_worker_cancel', {

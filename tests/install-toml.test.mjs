@@ -5,36 +5,83 @@
 // grok refused to start ("too few unicode value digits"). The check parses
 // with a real TOML parser (Python's tomllib) rather than comparing strings,
 // since a string comparison would only restate the quoting rule under test.
+//
+// Two Windows traps this file deliberately avoids:
+//
+//  - `python3` is often only the Microsoft Store alias stub, which fails to
+//    run while `python` works. Hardcoding `python3` therefore turned the whole
+//    suite into a silent `skip`: green output that asserted nothing. The
+//    interpreter is probed once instead, and every parse below reuses it.
+//  - The installer migrates ~/.config at import time, and os.homedir() reads
+//    USERPROFILE on Windows and HOME elsewhere. Redirecting only HOME left the
+//    real Windows profile exposed to that migration, so both are redirected
+//    and afterwards restored verbatim (undefined-ness included).
 
-import { test, before } from 'node:test';
+import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const TEMPLATE_DIR = join(REPO_ROOT, 'codex', 'agents');
+const TEMPLATES = ['ds-flash.toml', 'ds-pro.toml'];
+const PLACEHOLDER = '<PATH_TO_DSH_CREW_X>';
+const PLACEHOLDER_SERVER = `${PLACEHOLDER}/src/server.mjs`;
 
 const PY_PARSE = 'import sys, json, tomllib; print(json.dumps(tomllib.loads(sys.stdin.read())))';
 
+// First interpreter that actually has tomllib (Python 3.11+): `python3` first
+// to keep the POSIX/macOS preference, `python` as the Windows fallback.
+const PYTHON_CMD = ['python3', 'python'].find((cmd) => {
+  const probe = spawnSync(cmd, ['-c', 'import tomllib'], { encoding: 'utf8' });
+  return !probe.error && probe.status === 0;
+}) ?? null;
+
+// Not a silent skip: the reason names what was tried, so a red-less run still
+// says why nothing was parsed.
+const NO_TOML_PARSER = PYTHON_CMD
+  ? false
+  : 'no python interpreter with tomllib on PATH (tried python3, python)';
+
 function parseToml(text) {
-  const r = spawnSync('python3', ['-c', PY_PARSE], { input: text, encoding: 'utf8' });
+  if (!PYTHON_CMD) return { ok: false, error: 'no python interpreter with tomllib' };
+  // The probed interpreter, never a hardcoded 'python3'.
+  const r = spawnSync(PYTHON_CMD, ['-c', PY_PARSE], { input: text, encoding: 'utf8' });
   if (r.error || r.status !== 0) {
     return { ok: false, error: (r.stderr || String(r.error)).trim() };
   }
   return { ok: true, value: JSON.parse(r.stdout) };
 }
 
-const hasTomllib = spawnSync('python3', ['-c', 'import tomllib'], { encoding: 'utf8' }).status === 0;
-
 // The installer migrates ~/.config at import time; keep that off the real home.
 let home;
 let install;
+let savedEnv = { HOME: undefined, USERPROFILE: undefined };
+
 before(async () => {
+  savedEnv = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
   home = mkdtempSync(join(tmpdir(), 'dsh-crew-toml-'));
   process.env.HOME = home;
+  process.env.USERPROFILE = home;
   install = await import('../src/install/install.mjs');
 });
 
-test('a Windows path survives the round trip', { skip: !hasTomllib && 'python3 tomllib unavailable' }, () => {
+function restoreEnv(name, value) {
+  // An unset variable must go back to unset, not to the string "undefined".
+  if (value === undefined) delete process.env[name];
+  else process.env[name] = value;
+}
+
+after(() => {
+  restoreEnv('HOME', savedEnv.HOME);
+  restoreEnv('USERPROFILE', savedEnv.USERPROFILE);
+  if (home) rmSync(home, { recursive: true, force: true });
+});
+
+test('a Windows path survives the round trip', { skip: NO_TOML_PARSER }, () => {
   const path = 'C:\\Users\\kk\\.dsh\\profiles\\web\\node_modules\\@zseven-w\\dsh-crew\\lib\\server.mjs';
 
   // The shape that shipped: rejected by the parser.
@@ -45,7 +92,7 @@ test('a Windows path survives the round trip', { skip: !hasTomllib && 'python3 t
   assert.deepEqual(parsed.value.args, [path]);
 });
 
-test('quotes and control characters survive the round trip', { skip: !hasTomllib && 'python3 tomllib unavailable' }, () => {
+test('quotes and control characters survive the round trip', { skip: NO_TOML_PARSER }, () => {
   for (const path of [`C:\\Users\\O'Brien\\x`, '/home/a "b"/x', 'C:\\tab\there', 'del\x7fchar']) {
     const parsed = parseToml(`v = ${install.tomlString(path)}\n`);
     assert.ok(parsed.ok, `${JSON.stringify(path)}: ${parsed.error}`);
@@ -53,7 +100,7 @@ test('quotes and control characters survive the round trip', { skip: !hasTomllib
   }
 });
 
-test('installGrok writes a config.toml that parses', { skip: !hasTomllib && 'python3 tomllib unavailable' }, () => {
+test('installGrok writes a config.toml that parses', { skip: NO_TOML_PARSER }, () => {
   const result = install.installGrok({ home });
   assert.ok(result.ok);
   const parsed = parseToml(readFileSync(join(home, '.grok', 'config.toml'), 'utf8'));
@@ -63,13 +110,53 @@ test('installGrok writes a config.toml that parses', { skip: !hasTomllib && 'pyt
   assert.match(server.args[0], /server\.mjs$/);
 });
 
-test('installCodex writes agent roles that parse', { skip: !hasTomllib && 'python3 tomllib unavailable' }, () => {
-  install.installCodex({ home });
-  for (const f of ['ds-flash.toml', 'ds-pro.toml']) {
-    const parsed = parseToml(readFileSync(join(home, '.codex', 'agents', f), 'utf8'));
-    assert.ok(parsed.ok, `${f}: ${parsed.error}`);
-    assert.match(parsed.value.mcp_servers['dsh-crew'].args[0], /server\.mjs$/);
+test('the shipped codex templates carry the placeholder, not one machine\'s path', () => {
+  // Needs no TOML parser, so it must not be skipped with the parsing checks.
+  for (const f of TEMPLATES) {
+    const text = readFileSync(join(TEMPLATE_DIR, f), 'utf8');
+
+    // A committed absolute macOS path would ship one user's layout to
+    // everyone; the placeholder is what installCodex substitutes.
+    assert.equal(text.includes('/Users/'), false, `${f}: committed a macOS home path`);
+    assert.ok(text.includes(PLACEHOLDER_SERVER), `${f}: missing ${PLACEHOLDER_SERVER}`);
   }
 });
 
-test.after(() => rmSync(home, { recursive: true, force: true }));
+test('the shipped codex templates parse and keep the 2h timeout', { skip: NO_TOML_PARSER }, () => {
+  // installCodex renders a template with a textual replace and never reflows
+  // it, so a broken template stays broken all the way into ~/.codex/agents.
+  for (const f of TEMPLATES) {
+    const parsed = parseToml(readFileSync(join(TEMPLATE_DIR, f), 'utf8'));
+    assert.ok(parsed.ok, `template ${f}: ${parsed.error}`);
+    assert.equal(
+      parsed.value.mcp_servers['dsh-crew'].tool_timeout_sec,
+      7200,
+      `${f}: template must keep the 2h worker timeout`,
+    );
+  }
+});
+
+test('installCodex writes agent roles that parse', { skip: NO_TOML_PARSER }, () => {
+  const result = install.installCodex({ home });
+  assert.equal(result.ok, true);
+
+  for (const f of TEMPLATES) {
+    const text = readFileSync(join(home, '.codex', 'agents', f), 'utf8');
+
+    // The placeholder parses fine, so only an explicit check catches a
+    // rendering step that quietly did nothing.
+    assert.equal(text.includes(PLACEHOLDER), false, `${f}: placeholder left in the rendered file`);
+
+    const parsed = parseToml(text);
+    assert.ok(parsed.ok, `${f}: ${parsed.error}`);
+    const server = parsed.value.mcp_servers['dsh-crew'];
+    assert.equal(server.command, 'node');
+
+    // A path that merely ends in server.mjs is not enough — if the file is not
+    // there, codex loads a role whose MCP server cannot start.
+    assert.match(server.args[0], /server\.mjs$/);
+    assert.equal(server.args[0].includes(PLACEHOLDER), false, `${f}: args[0] still holds the placeholder`);
+    assert.equal(existsSync(server.args[0]), true, `${f}: args[0] points at a missing file: ${server.args[0]}`);
+    assert.equal(server.tool_timeout_sec, 7200);
+  }
+});

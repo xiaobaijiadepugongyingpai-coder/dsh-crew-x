@@ -17,10 +17,10 @@
 //   C: hub path with an in-process mock hub (origin in spawn spec, cwd lock,
 //      stale-lock purge, origin re-attachment to hub views)
 
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, writeFileSync, copyFileSync, chmodSync, rmSync, readFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve, dirname } from 'node:path';
+import { join, resolve, dirname, delimiter } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import http from 'node:http';
 
@@ -42,8 +42,48 @@ function check(cond, label, detail) {
 function sec(label) { console.log(String.fromCharCode(10) + '===== ' + label + ' ====='); }
 
 // ---------- fake agy CLI (stream-json double, controlled via env/files) ----------
-copyFileSync(join(REPO, 'scripts', 'fake-agy.sh'), join(BIN, 'agy'));
-chmodSync(join(BIN, 'agy'), 0o755);
+if (process.platform === 'win32') {
+  const csPath = join(BIN, 'FakeAgy.cs');
+  writeFileSync(csPath, [
+    'using System;',
+    'using System.IO;',
+    'using System.Threading;',
+    'class FakeAgy {',
+    '  static void Main() {',
+    '    var modeFile = Environment.GetEnvironmentVariable("FAKE_AGY_MODE_FILE");',
+    '    var mode = !string.IsNullOrEmpty(modeFile) && File.Exists(modeFile) ? File.ReadAllText(modeFile).Trim() : (Environment.GetEnvironmentVariable("FAKE_AGY_MODE") ?? "NORMAL");',
+    '    var delayFile = Environment.GetEnvironmentVariable("FAKE_AGY_DELAY_FILE");',
+    '    var delayRaw = !string.IsNullOrEmpty(delayFile) && File.Exists(delayFile) ? File.ReadAllText(delayFile).Trim() : (Environment.GetEnvironmentVariable("FAKE_AGY_DELAY_MS") ?? "150");',
+    '    int delayMs = 150;',
+    '    if (!int.TryParse(delayRaw, out delayMs) || delayMs < 0) delayMs = 150;',
+    '    var capture = Environment.GetEnvironmentVariable("FAKE_AGY_CAPTURE");',
+    '    if (!string.IsNullOrEmpty(capture)) {',
+    '      File.WriteAllText(capture, Environment.GetEnvironmentVariable("DSH_CREW_ORIGIN_CHAIN") ?? "");',
+    '      File.WriteAllText(capture + ".depth", Environment.GetEnvironmentVariable("DSH_CREW_DEPTH") ?? "");',
+    '    }',
+    '    Console.WriteLine("{\\"event\\":\\"init\\",\\"init\\":{\\"permission_mode\\":\\"acceptEdits\\",\\"tools\\":[]}}");',
+    '    Console.Out.Flush();',
+    '    Thread.Sleep(50);',
+    '    Console.WriteLine("{\\"event\\":\\"step_update\\",\\"step_update\\":{\\"step_index\\":0,\\"step_type\\":\\"agent_response\\",\\"text_delta\\":\\"working\\",\\"usage\\":{\\"input_tokens\\":12,\\"output_tokens\\":4}}}");',
+    '    Console.Out.Flush();',
+    '    if (mode == "HANG") { while (true) Thread.Sleep(5000); }',
+    '    Thread.Sleep(delayMs);',
+    '    Console.WriteLine("{\\"event\\":\\"result\\",\\"result\\":{\\"status\\":\\"SUCCESS\\",\\"response\\":\\"ok\\"}}");',
+    '    Console.Out.Flush();',
+    '  }',
+    '}',
+  ].join('\n'));
+  const windir = process.env.WINDIR || 'C:\\Windows';
+  const csc = [
+    join(windir, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe'),
+    join(windir, 'Microsoft.NET', 'Framework', 'v4.0.30319', 'csc.exe'),
+  ].find((p) => existsSync(p));
+  if (!csc) throw new Error('win32 fake-agy shim requires .NET csc.exe');
+  execFileSync(csc, ['/nologo', '/optimize', `/out:${join(BIN, 'agy.exe')}`, csPath], { stdio: 'pipe', windowsHide: true });
+} else {
+  copyFileSync(join(REPO, 'scripts', 'fake-agy.sh'), join(BIN, 'agy'));
+  chmodSync(join(BIN, 'agy'), 0o755);
+}
 
 // ---------- MCP stdio client ----------
 function makeClient(child) {
@@ -81,9 +121,10 @@ function makeClient(child) {
 }
 
 async function startServer(envExtra = {}) {
+  const hubUrl = envExtra.DSHPLUGIN_CREW_HUB ?? envExtra.DSH_CREW_HUB ?? DEAD_HUB;
   const child = spawn(process.execPath, [join(REPO, 'lib', 'server.mjs')], {
     cwd: REPO,
-    env: { ...process.env, HOME: FAKE_HOME, DSH_CREW_HUB: DEAD_HUB, PATH: BIN + ':' + process.env.PATH, ...envExtra },
+    env: { ...process.env, HOME: FAKE_HOME, USERPROFILE: FAKE_HOME, DSH_CREW_HUB: hubUrl, DSHPLUGIN_CREW_HUB: hubUrl, PATH: BIN + delimiter + process.env.PATH, ...envExtra },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   const client = makeClient(child);
@@ -241,7 +282,9 @@ sec('Phase B — bundled MCP server end-to-end with fake agy');
     'B3 job record carries origin_depth + origin_chain', JSON.stringify({ origin_depth: v?.origin_depth, origin_chain: v?.origin_chain }));
   const capturedChain = existsSync(capture) ? readFileSync(capture, 'utf8') : '(no capture file)';
   const capturedDepth = existsSync(capture + '.depth') ? readFileSync(capture + '.depth', 'utf8') : '(no depth file)';
-  check(capturedChain.includes('"agy"') && capturedChain.includes(normalizeCwd(dirB)) && capturedDepth === '1',
+  let parsedChain = [];
+  try { parsedChain = JSON.parse(capturedChain); } catch {}
+  check(Array.isArray(parsedChain) && parsedChain.some((h) => h?.backend === 'agy' && h?.cwd === normalizeCwd(dirB)) && capturedDepth === '1',
     'B3 CLI child inherited the chain via DSH_CREW_ORIGIN_CHAIN/DSH_CREW_DEPTH env', 'chain=' + capturedChain + ' depth=' + capturedDepth);
   const cfg = await srv.call('dsh_worker_config', {});
   check(cfg.json?.origin?.depth === 0 && cfg.json?.origin?.depth_limit === 3 && cfg.json?.origin_depth_limit === 3,
@@ -381,7 +424,7 @@ async function startMockHub() {
     }
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  return { state, url: 'http://127.0.0.1:' + server.address().port, close: () => server.close() };
+  return { state, url: 'http://127.0.0.1:' + server.address().port, close: () => { server.closeAllConnections?.(); server.close(); } };
 }
 
 {
@@ -427,6 +470,6 @@ async function startMockHub() {
 sec('SUMMARY');
 console.log('failures: ' + failures);
 console.log('work dir: ' + WORK);
-rmSync(WORK, { recursive: true, force: true });
+rmSync(WORK, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 if (failures > 0) { console.error('VERIFICATION FAILED (' + failures + ' failing checks)'); process.exit(1); }
 console.log('ALL_WPC9_GUARDRAIL_CHECKS_PASSED');

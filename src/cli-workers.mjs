@@ -29,7 +29,7 @@
 // run with a quiet CLI may false-positive, but the process is still alive and
 // job.status stays "running"). dsh_worker_status surfaces liveness + activity.
 
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { resolveProfile } from './worker-profiles.mjs';
 import { registerJob, publishStatus } from './jobs.mjs';
@@ -45,11 +45,41 @@ const STDERR_TAIL_BYTES = 4_096;
 
 let nextCliId = 1;
 
-/** SIGTERM the process group, SIGKILL it after a grace period. Never throws. */
+/**
+ * Stop the CLI child and everything it spawned. Never throws.
+ *
+ * POSIX: the child was spawned with detached:true, so it leads its own process
+ * group and kill(-pid) reaches the whole tree (agy's in-process language server
+ * included). That is the shape this module has always used.
+ *
+ * win32: there are no POSIX process groups - kill(-pid) fails silently, which
+ * is exactly the bug this branch fixes: a timed-out or cancelled CLI kept
+ * running. taskkill /T /F walks the real child tree instead; when it cannot run
+ * (policy, missing exe), child.kill() still stops at least the root process.
+ */
 export function killGroup(child) {
-  try { process.kill(-child.pid, 'SIGTERM'); } catch {}
+  const pid = child?.pid;
+  if (!Number.isInteger(pid) || pid <= 0) return;
+  if (process.platform === 'win32') {
+    let treeKilled = false;
+    try {
+      const r = spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+        timeout: 5_000,
+      });
+      treeKilled = r?.status === 0;
+    } catch {
+      treeKilled = false;
+    }
+    if (!treeKilled) {
+      try { child.kill(); } catch {}
+    }
+    return;
+  }
+  try { process.kill(-pid, 'SIGTERM'); } catch {}
   const t = setTimeout(() => {
-    try { process.kill(-child.pid, 'SIGKILL'); } catch {}
+    try { process.kill(-pid, 'SIGKILL'); } catch {}
   }, SIGKILL_GRACE_MS);
   t.unref?.();
 }

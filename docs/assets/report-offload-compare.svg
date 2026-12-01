@@ -102,7 +102,7 @@
       <rect x="-8" y="122" width="476" height="106" fill="#064e3b" fill-opacity="0.32" stroke="#059669" stroke-width="1" rx="6" />
       <g transform="translate(8, 146)">
         <text y="0" class="code" fill="#10b981" font-weight="bold">[OFFLOADED] Full report saved to disk:</text>
-        <text y="22" class="code" fill="#6ee7b7">report_path: .dsh-reports/2026-11-23-sec-audit.md</text>
+        <text y="22" class="code" fill="#6ee7b7">report_path: .dsh-reports/20261123-141500-hub-1.md</text>
         <text y="44" class="code" fill="#9ca3af">Size: 48.2 KB (12,450 tokens) · Full details intact</text>
         <text y="66" class="code" fill="#34d399">+ .gitignore entry managed idempotently</text>
       </g>

@@ -80,9 +80,84 @@ test('quoted worker executables require both the executable and backend markers'
   assert.equal(isWorkerCommand('cmd.exe /c "node dsh-sdk-jsonrpc-demo/lib/bin.js worker.cordis.yml"'), false);
 });
 
-test('Windows group termination refuses explicitly before querying or signalling', async () => {
-  await assert.rejects(killWorkerProcess({ pid: 42, pgid: 42, platform: 'win32', ps: () => assert.fail('must refuse first') }),
-    (error) => error.code === 'unsupported-platform');
+test('Windows PowerShell .ps1 shims are recognized, inline PowerShell commands are not', () => {
+  const shim = 'powershell.exe -NoProfile -File C:\\repo\\node_modules\\.bin\\dsh-jsonrpc-agent.ps1 --config worker.cordis.yml';
+  assert.ok(isWorkerCommand(shim));
+  assert.ok(isWorkerCommand('pwsh.exe -NoProfile -File C:\\repo\\node_modules\\.bin\\dsh-jsonrpc-agent.ps1 worker.cordis.yml'));
+  assert.ok(isWorkerCommand('pwsh -NoProfile -File /repo/node_modules/.bin/dsh-jsonrpc-agent worker.cordis.yml'));
+  // Arbitrary inline scripts are never a shape this plugin spawns.
+  assert.equal(isWorkerCommand('powershell.exe -Command "Start-Sleep 60"'), false);
+  assert.equal(isWorkerCommand('cmd.exe /c echo hi'), false);
+  assert.equal(isWorkerCommand('powershell.exe -Command "node dsh-jsonrpc-agent.ps1 worker.cordis.yml"'), false);
+});
+
+test('Windows group termination degrades after the command check instead of refusing', async () => {
+  const nonWorkerSignals = [];
+  await assert.rejects(
+    killWorkerProcess({
+      pid: 42,
+      pgid: 42,
+      platform: 'win32',
+      ps: () => 'sleep 300',
+      kill: (...args) => nonWorkerSignals.push(args),
+    }),
+    (error) => error.code === 'not-a-worker',
+  );
+  assert.deepEqual(nonWorkerSignals, [], 'no signal may be sent to an unverified pid');
+
+  const signals = [];
+  const calls = [];
+  const killed = await killWorkerProcess({
+    pid: 42,
+    pgid: 42,
+    platform: 'win32',
+    graceMs: 0,
+    ps: () => 'powershell.exe -NoProfile -File C:\\repo\\node_modules\\.bin\\dsh-jsonrpc-agent.ps1 --config worker.cordis.yml',
+    kill: (target, signal) => { signals.push([target, signal]); calls.push(target); },
+    alive: () => false,
+    taskkill: (pid) => { calls.push(`taskkill:${pid}`); return true; },
+  });
+  assert.equal(killed.ok, true);
+  assert.equal(killed.killed, true);
+  assert.equal(killed.alreadyGone, false);
+  assert.equal(killed.group, false, 'win32 cannot do a POSIX group kill');
+  assert.equal(killed.degradedFromGroupKill, true);
+  assert.equal(killed.pgid, null);
+  // The signal goes to the pid itself, never to -pgid on Windows.
+  assert.deepEqual(signals, [[42, 'SIGTERM']]);
+  assert.equal(calls.includes(-42), false);
+});
+
+test('Windows escalation sweeps the tree with the injected taskkill stub', async () => {
+  const taskkills = [];
+  const signals = [];
+  const killed = await killWorkerProcess({
+    pid: 77,
+    platform: 'win32',
+    graceMs: 0,
+    ps: () => 'pwsh.exe -NoProfile -File C:\\repo\\node_modules\\.bin\\dsh-jsonrpc-agent.ps1 worker.cordis.yml',
+    kill: (target, signal) => { signals.push([target, signal]); },
+    alive: () => true,
+    taskkill: (pid) => { taskkills.push(pid); return true; },
+  });
+  assert.equal(killed.signal, 'SIGKILL');
+  assert.deepEqual(taskkills, [77]);
+  // taskkill succeeded, so no SIGKILL fallback was needed.
+  assert.deepEqual(signals, [[77, 'SIGTERM']]);
+  assert.equal(killed.degradedFromGroupKill, false, 'no pgid was requested');
+
+  const fallbackSignals = [];
+  const failed = await killWorkerProcess({
+    pid: 78,
+    platform: 'win32',
+    graceMs: 0,
+    ps: () => 'pwsh.exe -NoProfile -File C:\\repo\\node_modules\\.bin\\dsh-jsonrpc-agent.ps1 worker.cordis.yml',
+    kill: (target, signal) => { fallbackSignals.push([target, signal]); },
+    alive: () => true,
+    taskkill: () => false,
+  });
+  assert.equal(failed.signal, 'SIGKILL');
+  assert.deepEqual(fallbackSignals, [[78, 'SIGTERM'], [78, 'SIGKILL']]);
 });
 
 test('native process inspection refuses an unrelated child and kills only the verified fixture', async () => {

@@ -52,7 +52,7 @@ Initial Hard Fork release from upstream `ZSeven-W/dsh-crew` (`0.1.0-rc.15` at co
 
 - **Antigravity Fine-Grained Permissions**:
   - Split MCP tools into Safe (4 low-risk query tools auto-allowed) and Sensitive (4 dispatch/cancel/session tools asking by default).
-  - Added CLI flag `--agy-permissions=safe|all|none` and one-click rule copier for Antigravity Desktop App `Global Permissions`.
+  - Added CLI flag `--agy-permissions=safe|all|dispatch|none` and one-click rule copier for Antigravity Desktop App `Global Permissions`.
 
 - **Concurrent Read-Only Execution**:
   - Supported `allow_concurrent_cwd: true` on read-only tasks, unlocking concurrent multi-worker code exploration without workspace write-lock contention.
@@ -81,5 +81,5 @@ Initial Hard Fork release from upstream `ZSeven-W/dsh-crew` (`0.1.0-rc.15` at co
 ### ⚠️ Breaking Changes & Migration Notes
 
 - `dsh_spawn_worker` now explicitly rejects `persistent` and `session_id` arguments with error code `PERSISTENT_ASYNC_UNSUPPORTED`.
-- When an `auto` task degrades to a Git Worktree on Windows, the returned payload includes `worktree_path` and `isolation: true`.
+- When an `auto` task degrades to a Git Worktree on Windows, the returned payload includes `worktree_path`, `isolation: "git-worktree"`, and `degraded_from`.
 - Upstream `@zseven-w/dsh-crew` and `dsh-crew-x` should not be enabled simultaneously in the same host configuration to avoid tool name collisions.

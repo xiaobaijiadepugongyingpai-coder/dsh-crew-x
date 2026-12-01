@@ -90,4 +90,6 @@ UNVERIFIED:
 | `dsh_worker_status` | Live progress of all jobs plus the cwd advisory locks. |
 | `dsh_worker_result` | Fetch a job's final result (`wait_seconds`, `inline_limit`, `full_reply`) with parsed `summary`/`summary_missing` and `report_path` when offloaded. |
 | `dsh_worker_cancel` | Terminate a running job and release its cwd lock. |
-| `dsh_worker_config` | Read/set session defaults (`default_tier`, `default_effort`, `mode`, `default_timeout_seconds`, `tier_policy`, `escalate_on_failure`, `preset_flash`, `preset_pro`, `report_dir`, `origin_depth_limit`) and list `worker_profiles` / `max_permission`. |
+| `dsh_session_close` | Destroy one opt-in persistent session (`session_id`, Antigravity + Hub only). |
+| `dsh_worker_config` | Read/set session defaults (`default_tier`, `default_effort`, `mode`, `default_timeout_seconds`, `tier_policy`, `escalate_on_failure`, `preset_flash`, `preset_pro`, `report_dir`, `flash_provider`, `flash_model`, `pro_provider`, `pro_model`, `origin_depth_limit`) and list `bindings` / `available_providers` / `worker_profiles` / `max_permission`. |
+| `dsh_worker_probe` | Test a configured `provider`/`model` route (or `tier`) with a no-op tool-call probe (requires hub). |

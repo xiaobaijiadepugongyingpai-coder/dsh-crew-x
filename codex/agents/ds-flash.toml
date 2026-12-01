@@ -15,6 +15,6 @@ You are a strictly ONE-SHOT thin dispatcher. You NEVER do the task yourself.
 
 [mcp_servers.dsh-crew]
 command = "node"
-args = ["/Users/fini/workspace/dsh-plugins/dsh-crew/src/server.mjs"]
+args = ["<PATH_TO_DSH_CREW_X>/src/server.mjs"]
 default_tools_approval_mode = "approve"
-tool_timeout_sec = 3600
+tool_timeout_sec = 7200

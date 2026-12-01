@@ -68,7 +68,7 @@
     <text x="0" y="0" class="title">DSH Crew X</text>
     <g transform="translate(274, -33)">
       <rect width="84" height="30" rx="15" fill="#172554" stroke="#3b82f6" stroke-width="1.2" />
-      <text x="42" y="20" text-anchor="middle" class="badge-txt">v0.2.0</text>
+      <text x="42" y="20" text-anchor="middle" class="badge-txt">v0.2.1</text>
     </g>
     <text x="0" y="38" class="subtitle">Production-Grade DeepSeek Harness (DSH) Multi-Agent Orchestrator</text>
   </g>

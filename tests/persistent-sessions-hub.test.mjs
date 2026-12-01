@@ -772,6 +772,7 @@ test('needs_input cancels only the turn and keeps the reusable handle', async ()
 
   assert.equal(turn1.status, 'needs_input');
   assert.equal(turn1.questions[0].id, 'overwrite');
+  assert.equal(JSON.parse(turn1.result).needs_input, true);
   assert.equal(fake.log.disposes, 0, 'a persistent session must not be disposed for a question');
   assert.equal(fake.log.cancels.length, 1, 'the in-flight turn is cancelled instead');
   assert.equal(registry.persistentSessions.get(sessionId).status, 'idle');

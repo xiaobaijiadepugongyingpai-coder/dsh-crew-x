@@ -38,7 +38,7 @@ test('the hub no longer keeps its own tier -> model table', () => {
 });
 
 test('the hub hands the resolved route to the model selection and to agents.create', () => {
-  assert.ok(hub.includes('provider: resolvedProvider, model: resolvedModel, reasoningEffort: effort'));
+  assert.ok(/provider:\s*resolvedProvider,\s*model:\s*resolvedModel,\s*reasoningEffort:\s*(?:effort|resolvedEffort)/.test(hub));
   assert.ok(hub.includes('provider: selection.provider,'));
   assert.ok(hub.includes('model: selection.model,'));
   assert.ok(hub.includes('reasoningEffort: selection.reasoningEffort'));
