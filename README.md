@@ -4,7 +4,7 @@
 
 <p align="center">
   <strong>Production-Grade <a href="https://github.com/deepseek-ai/deepseek-harness">DeepSeek Harness</a> Worker Orchestrator</strong><br />
-  <sub>Opt-In Persistent Sessions &bull; Dynamic Hub Discovery &bull; 4-Tier Per-Task Permissions &bull; Windows Auto-Worktree &bull; Threshold Auto-Offload</sub>
+  <sub>Opt-In Persistent Sessions &bull; Stall &amp; Approval Guards &bull; Zero-Polling Watcher &bull; Dynamic Hub Discovery &bull; 4-Tier Permissions &bull; Indexed Char Offload</sub>
 </p>
 
 <p align="center">
@@ -64,8 +64,10 @@ This repository is a hard fork of [**ZSeven-W/dsh-crew**](https://github.com/ZSe
 | **Hub Discovery** | Static loopback port (`3080`); breaks on port change | **Atomic `hub.json` Discovery + CAS Hot Reconnect** | Works seamlessly with DSH Desktop's randomized ports across restarts |
 | **Model Routing** | Manual `config.json` edits with no live validation | **Visual Catalog Dropdowns + Custom IDs + Route Probe** | Enumerates live DSH providers and tests real tool-call capability in one click |
 | **Sandbox & Windows ACL** | Global mode; restricted paths fail with `Win32 5 Access Denied` | **4-Tier Per-Task Permissions + Ceiling + Auto-Worktree** | Least-privilege per task; auto-degrades to `%TEMP%\dsh-crew-worktrees` on ACL failure |
-| **Output Management** | Full multi-thousand-token output inlined into host chat | **Auto-Offload (`<cwd>/.dsh-reports/`) + Summary Contract** | Saves 85%+ host context window while extracting `VERDICT` / `CHANGED` blocks |
-| **Workspace Concurrency** | One worker per directory at a time | **Exclusive Write Lock + `allow_concurrent_cwd` for Reads** | Run multiple parallel `flash` read-only auditors in the same repo safely |
+| **Output Management** | Full multi-thousand-token output inlined into host chat | **Char-Threshold Offload (`inline_max_chars: 20000`) + `report_index`** | Saves 85%+ host context window with 1-based heading line ranges &amp; `tail_summary` |
+| **Workspace Concurrency** | One worker per directory at a time | **Exclusive Write Lock (Self-Healing) + `allow_concurrent_cwd` for Reads** | Run multiple parallel `flash` read-only auditors safely; reverse-lookup evicts stale locks |
+| **Stall &amp; Budget Guards** | Unbounded hangs on stalls, approvals, or runaway loops | **5 Orthogonal Primitives (`stall_timeout_sec`, `on_approval`, `max_steps`, `max_output_tokens`, `inline_max_chars`)** | Fast-aborts stalled/approval-blocked turns, enforces clean `budget_exceeded` stops, bounds `dispose()` |
+| **Waiting Model** | Repeated manual status polling burning host context | **Zero-Polling Watcher (`scripts/dsh-watch.mjs`)** | Silent background wait for single/multi jobs (`--mode all\|any`); wakes host with one `< 150`-char JSON line |
 
 ---
 
@@ -77,7 +79,7 @@ This repository is a hard fork of [**ZSeven-W/dsh-crew**](https://github.com/ZSe
   <img src="docs/assets/report-offload-compare.svg" alt="Unbounded Inline vs Threshold Auto-Offload" width="96%" />
 </p>
 
-Dispatch multiple `read-only` workers concurrently against the same repository (`allow_concurrent_cwd: true`). Any output exceeding `inline_limit` (default `1500` tokens / `4000` chars) or ending in a non-`done` state is automatically saved to `<cwd>/.dsh-reports/` (with `.gitignore` managed idempotently), returning only the parsed structured summary to the host:
+Dispatch multiple `read-only` workers concurrently against the same repository (`allow_concurrent_cwd: true`). Any output exceeding `inline_max_chars` (default `20000` chars; `0` = always offload with 1-based `report_index` heading slices, `-1` = never offload; legacy `inline_limit` also supported) or ending in a non-`done` state is automatically saved to `<cwd>/.dsh-reports/` (with `.gitignore` managed idempotently), returning only the parsed structured summary, `report_index`, and `tail_summary` to the host:
 
 ```json
 // MCP tool call: dsh_spawn_worker (Worker 1 — Auth Audit)
@@ -182,9 +184,9 @@ Use the built-in installer CLI to register the MCP server, role definitions, ski
 node src/install/cli.mjs all
 
 # Or install individual hosts:
-node src/install/cli.mjs agy --agy-permissions=safe  # Antigravity (auto-allows 4 safe query tools)
+node src/install/cli.mjs agy --agy-permissions=safe  # Antigravity (auto-allows 4 safe query tools; writes MCP timeoutSeconds: 7200)
 node src/install/cli.mjs claude --statusline        # Claude Code (installs statusline.sh; use `hud` for claude-hud)
-node src/install/cli.mjs codex                      # OpenAI Codex CLI
+node src/install/cli.mjs codex                      # OpenAI Codex CLI (tool_timeout_sec = 7200)
 node src/install/cli.mjs grok                       # Grok Build CLI
 ```
 
@@ -193,6 +195,7 @@ node src/install/cli.mjs grok                       # Grok Build CLI
 > 1. **Do Not Mix**: Never enable upstream `@zseven-w/dsh-crew` and `dsh-crew-x` simultaneously in the same host—MCP tool names will collide.
 > 2. **Async Persistent Refusal**: `dsh_spawn_worker` strictly runs in one-shot mode. Passing `persistent` or `session_id` (even `false` or `""`) is explicitly rejected with `PERSISTENT_ASYNC_UNSUPPORTED`.
 > 3. **Worktree Metadata**: When an `auto` task triggers Windows ACL fallback, the response explicitly includes `worktree_path`, `isolation: "git-worktree"`, and `degraded_from`.
+> 4. **0.2.2 Default Guards & Antigravity Upgrade**: `stall_timeout_sec` defaults to `120` and `on_approval` defaults to `'abort'` (`approval_required` fast-abort; pass `'wait'` to keep waiting). `max_steps` / `max_output_tokens` settle cleanly with `stopReason: "budget_exceeded"`. Existing Antigravity users should re-run `node src/install/cli.mjs agy` (or reinstall in DSH) to sync `timeoutSeconds: 7200` and the updated `dsh-playbook/SKILL.md`.
 
 ---
 
@@ -206,14 +209,24 @@ node src/install/cli.mjs grok                       # Grok Build CLI
 
 | Tool | Role | Key Parameters |
 |---|---|---|
-| `dsh_run_worker` | Blocking execution (supports persistent sessions) | `task`, `tier`, `effort`, `worker`, `cwd`, `timeout_seconds`, `permission`, `preset`, `allow_concurrent_cwd`, `persistent`, `session_id`, `inline_limit`, `full_reply` |
-| `dsh_spawn_worker` | Asynchronous background dispatch (one-shot only) | `task`, `tier`, `effort`, `worker`, `cwd`, `permission`, `preset`, `allow_concurrent_cwd` |
-| `dsh_worker_status` | List live Hub / Standalone / CLI jobs & CWD locks | *(none)* |
-| `dsh_worker_result` | Retrieve settled output with summary extraction | `job_id`, `wait_seconds`, `inline_limit`, `full_reply` |
-| `dsh_worker_cancel` | Terminate a running worker and release its CWD lock | `job_id` |
-| `dsh_worker_config` | Inspect or override session configuration at runtime | `persistent_sessions`, `default_tier`, `mode`, `report_dir`, `preset_flash`, `preset_pro`, `flash_provider`, `flash_model`, `reset`, etc. |
+| `dsh_run_worker` | Blocking execution (supports persistent sessions) | `task`, `tier`, `effort`, `worker`, `cwd`, `timeout_seconds`, `permission`, `preset`, `allow_concurrent_cwd`, `persistent`, `session_id`, `stall_timeout_sec`, `on_approval`, `max_steps`, `max_output_tokens`, `inline_max_chars`, `inline_limit`, `full_reply` |
+| `dsh_spawn_worker` | Asynchronous background dispatch (one-shot only) | `task`, `tier`, `effort`, `worker`, `cwd`, `permission`, `preset`, `allow_concurrent_cwd`, `stall_timeout_sec`, `on_approval`, `max_steps`, `max_output_tokens` |
+| `dsh_worker_status` | List live Hub / Standalone / CLI jobs & self-healing CWD locks | *(none)* |
+| `dsh_worker_result` | Retrieve settled output (`done`, `budget_exceeded`, `needs_input`, etc.) with `report_index` & `tail_summary` | `job_id`, `wait_seconds`, `inline_max_chars`, `inline_limit`, `full_reply` |
+| `dsh_worker_cancel` | Terminate a running worker (soft-cancel + bounded dispose) and release its CWD lock | `job_id` |
+| `dsh_worker_config` | Inspect or override session configuration at runtime | `persistent_sessions`, `default_tier`, `mode`, `report_dir`, `preset_flash`, `preset_pro`, `flash_provider`, `flash_model`, `stall_timeout_sec`, `on_approval`, `max_steps`, `max_output_tokens`, `inline_max_chars`, `reset`, etc. |
 | `dsh_worker_probe` | Zero-side-effect no-op tool-call route probe | `tier`, `provider`, `model` |
 | `dsh_session_close` | Explicitly destroy a persistent session (tombstone) | `session_id` |
+
+### 🔭 Zero-Polling Watcher (`scripts/dsh-watch.mjs`)
+
+For background jobs launched via `dsh_spawn_worker`, run the zero-dependency watcher in a background shell instead of polling `dsh_worker_status`:
+
+```bash
+node scripts/dsh-watch.mjs --job <id1[,id2...]> [--mode all|any] [--deadline 900] [--poll 4]
+```
+
+It stays completely silent while polling and emits one `< 150`-character JSON line on settlement (`0`), bad args/unreachable Hub (`1`), or deadline (`2`).
 
 <details>
 <summary><strong>⚙️ Configuration, Environment Variables &amp; Verification Gates</strong></summary>
@@ -229,7 +242,12 @@ node src/install/cli.mjs grok                       # Grok Build CLI
   "persistent_session_idle_timeout_minutes": 30,     // Idle threshold (1–1440 min)
   "preset_flash": "default",                         // DSH agent preset for flash
   "preset_pro": "default",                           // DSH agent preset for pro
-  "report_dir": ""                                   // Custom report path (empty = <cwd>/.dsh-reports/)
+  "report_dir": "",                                  // Custom report path (empty = <cwd>/.dsh-reports/)
+  "stall_timeout_sec": 120,                          // Silence watchdog in seconds (0 = disable)
+  "on_approval": "abort",                            // abort | wait on DSH approval/asked
+  "max_steps": null,                                 // Hard step cap (null = unlimited)
+  "max_output_tokens": null,                         // Hard output token cap (null = unlimited)
+  "inline_max_chars": 20000                          // >0 threshold | 0 force offload | -1 never offload
 }
 ```
 

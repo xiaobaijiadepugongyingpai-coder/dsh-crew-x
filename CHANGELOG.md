@@ -9,12 +9,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Antigravity Interface & Documentation
+---
 
-- `installAgy` now writes MCP `timeoutSeconds: 7200` by default, preserves an existing valid non-zero integer on reinstall, and accepts an explicit `timeoutSeconds` override.
-- Installed `dsh-playbook` now renders the machine-specific absolute `scripts/dsh-watch.mjs` path while the source template retains its portable `<repo>` placeholder.
-- Updated the playbook and dispatch reference with the watcher defaults (`--job <id1[,id2...]>`, `--mode all|any`, `--deadline 900`, `--poll 4`), blocking versus background call mechanics, and the Windows single-process `node --test --test-isolation=none` environment fact. No global dispatch defaults or scheduling gates were changed.
-- Fixed `dsh_worker_status` (`src/server.mjs`) falling back to `[]` instead of `null` when the Hub is unreachable, which previously released live Hub `cwd-lock` entries during transient Hub downtime.
+## [0.2.2] - 2026-12-01
+
+### 🛡️ Hub Resilience & Lifecycle Guards
+
+- **Stall Watchdog & Approval Fast-Abort**: Added orthogonal silence-based `armStallWatchdog` (`stall_timeout_sec`, default `120`, `0` disables) alongside persistent turn wall-clock watchdogs, plus fast-abort handling on DSH `approval/asked` events (`on_approval: 'abort'` by default; `'wait'` opts into waiting), preserving `modifiedFiles`, `lastTool`, and partial `texts`.
+- **Bounded Handle Cleanup & Idempotent Settlement**: Extracted `src/hub/job-guards.mjs` (`disposeHandleBounded` with 5s timeout, `dispose_timed_out` / `dispose_warning` telemetry, and `settleJob` single-settlement guard). One-shot cancellation (`WorkerRegistry.cancel`) now sends `agent.cancel({ kind: 'user' })` before bounded disposal.
+- **Real `tool/result` File Tracking**: Added `extractToolResultInfo` and `recordModifiedPaths` to parse `@deepseek-ai/dsh-session` `tool/result` events (including `ToolResultBlock` `toolCallId` / `isError` and `operation: "create"` `meta.path` with empty `diffs`) and deduplicate relative vs. canonical absolute paths.
+- **CWD Lock Self-Heal & Windows Process Cleanup**: Added `acquireCwdLockWithSelfHeal` (`src/cwd-lock.mjs`) with live Hub/PID holder verification and `dsh_worker_status` dead-lock cleanup; fixed `dsh_worker_status` (`src/server.mjs`) falling back to `[]` instead of `null` when the Hub is unreachable, preventing premature release of live Hub `cwd-lock` entries during transient Hub downtime. Hardened `src/proc-kill.mjs` and `src/cli-workers.mjs` for Windows `dsh-jsonrpc-agent` PowerShell shims and `taskkill /PID /T /F` fallback. Also made `POST /jobs/:id/cancel` tolerate empty-body JSON requests.
+
+### ⚙️ 5 Orthogonal Primitives & Structured Report Indexing
+
+- **5 Orthogonal Execution Primitives**: Exposed `stall_timeout_sec` (default `120`), `on_approval` (default `'abort'`), `max_steps` (default `null`), `max_output_tokens` (default `null`), and `inline_max_chars` (default `20000`) across `GLOBAL_CONFIG_DEFAULTS` and `dsh_run_worker` / `dsh_spawn_worker` / `dsh_worker_config` / `dsh_worker_result`, with `budget_exceeded` clean stop and unified `resolveDefaultEffort` (`INVALID_EFFORT` on bad values). Preserved `needs_input` JSON results in `.finally` settlement.
+- **Character-Based Result Offloading & `report_index`**: `shouldOffloadResult` now defaults to character count (`inline_max_chars: 20000`, `0` forces offload, `-1` forces inline, backward-compatible with `inline_limit`), and `buildReportIndex` returns 1-based `start_line` / `end_line` heading ranges plus `tail_summary`.
+
+### 🔭 Zero-Polling Watcher, Installer Convergence & Release Sync
+
+- **Zero-Polling Watcher (`scripts/dsh-watch.mjs`)**: Added dependency-free watcher (`--job <id1[,id2...]>`, `--mode all|any`, `--deadline 900`, `--poll 4`) that stays silent while polling and exits with a single `< 150`-char JSON line (preserving full `job_id` via `noSr` degradation before truncating).
+- **Installer & Naming Convergence**: Unified installer identifiers to `dsh-crew-x@dsh-crew-x` and the 8-tool `MCP_TOOLS` roster with safe same-repo legacy migration, updated Codex agent `tool_timeout_sec = 7200`, and updated client `/dsh-crew-x:config` hints.
+- **Antigravity Integration**: `installAgy` now writes MCP `timeoutSeconds: 7200` by default (preserving existing valid non-zero integers on reinstall and accepting an explicit `timeoutSeconds` override); installed `dsh-playbook/SKILL.md` renders the machine-specific absolute `scripts/dsh-watch.mjs` path while keeping the portable `<repo>` placeholder in source; updated `agy/skills/dsh-playbook/SKILL.md` with multi-job `dsh-watch.mjs` syntax and Windows `node --test --test-isolation=none` notes without hardcoding scheduling rules.
+- **Release Docs, Banner & Sanitization**: Updated `README.md`, `README.zh.md`, `package.json`, `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `src/server.mjs` (plus rebuilt `lib/server.mjs` / `lib/client.js`), and redesigned `docs/assets/banner.svg` for `0.2.2`; sanitized machine-specific paths in `scripts/capture-ui.mjs` and expanded `.gitignore` credential/local patterns.
 
 **Upgrade note:** Existing Antigravity users must run the integration once more (reinstall from the DSH panel or run `node src/install/cli.mjs agy`) to synchronize `timeoutSeconds: 7200` and the updated `dsh-playbook/SKILL.md`.
 

@@ -3,13 +3,14 @@
   "owner": {
     "name": "xiaobaijiadepugongyingpai-coder"
   },
-  "description": "Production-grade DeepSeek Harness (DSH) worker orchestrator: dispatch work to native subagents with live progress, persistent sessions, per-task permissions, and Windows worktree isolation",
+  "description": "Production-grade DeepSeek Harness (DSH) worker orchestrator: persistent sessions, stall & approval resilience guards, 5 orthogonal primitives, zero-polling watcher, per-task permissions, Windows worktree isolation, and indexed report offload",
   "plugins": [
     {
       "name": "dsh-crew-x",
+      "version": "0.2.2",
       "source": "./",
-      "description": "Production-grade DeepSeek Harness (DSH) worker orchestrator: dispatch work to native subagents with live progress, persistent sessions, per-task permissions, and Windows worktree isolation",
-      "category": "productivity"
+      "description": "Production-grade DeepSeek Harness (DSH) worker orchestrator: persistent sessions, stall & approval resilience guards, 5 orthogonal primitives, zero-polling watcher, per-task permissions, Windows worktree isolation, and indexed report offload",
+      "category": "workflow"
     }
   ]
 }

@@ -1,10 +1,10 @@
 {
   "name": "dsh-crew-x",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "type": "module",
   "main": "./src/hub/index.mjs",
   "icon": "./docs/assets/icon-180.png",
-  "description": "Production-grade DeepSeek Harness (DSH) worker orchestrator: dispatch work to native subagents with live progress, persistent sessions, per-task permissions, and Windows worktree isolation",
+  "description": "Production-grade DeepSeek Harness (DSH) worker orchestrator: persistent sessions, stall & approval resilience guards, 5 orthogonal primitives, zero-polling watcher, per-task permissions, Windows worktree isolation, and indexed report offload",
   "author": "xiaobaijiadepugongyingpai-coder <xiaobaijiadepugongyingpai@gmail.com>",
   "homepage": "https://github.com/xiaobaijiadepugongyingpai-coder/dsh-crew-x#readme",
   "bugs": {
@@ -29,8 +29,8 @@
     "catalog": {
       "category": "workflow",
       "summary": {
-        "en": "DSH worker orchestrator for Claude Code, Codex, Antigravity & Grok: persistent sessions, dynamic hub discovery, 4-tier permissions, Windows worktrees & report offload.",
-        "zh": "面向 Claude Code / Codex / Antigravity / Grok 的 DSH 编排器：支持持久会话、动态端口发现、4 档权限、Windows Worktree 降级与报告自动落档。"
+        "en": "DSH worker orchestrator for Claude Code, Codex, Antigravity & Grok: persistent sessions, stall/approval guards, zero-polling watcher, 4-tier permissions, Windows worktrees & indexed char offload.",
+        "zh": "面向 Claude Code / Codex / Antigravity / Grok 的 DSH 编排器：支持持久会话、停滞与审批快断、零轮询监听、4 档权限、Windows Worktree 降级及按字符索引落档。"
       },
       "capabilities": [
         "agents",

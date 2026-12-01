@@ -4,7 +4,7 @@
 
 <p align="center">
   <strong>面向生产级多代理研发的 <a href="https://github.com/deepseek-ai/deepseek-harness">DeepSeek Harness</a> Worker 编排插件</strong><br />
-  <sub>可选持久会话 &bull; 动态端口热重连 &bull; 逐任务 4 档沙盒权限 &bull; Windows 智能 Worktree 降级 &bull; 超限结果自动落档</sub>
+  <sub>可选持久会话 &bull; 停滞与审批快断 &bull; 零轮询监听 &bull; 动态端口热重连 &bull; 4 档沙盒权限 &bull; 按字符索引落档</sub>
 </p>
 
 <p align="center">
@@ -64,8 +64,10 @@
 | **连接与发现** | 固定回环端口（默认 `3080`），端口变更即报错失联 | **原子 `hub.json` 发现 + CAS 热切流重连** | 完美适配 DSH Desktop 随机端口，重启宿主免重配秒级恢复 |
 | **模型路由绑定** | 手写 `config.json`，缺少可用性反馈 | **可视化下拉目录 + 自定义 ID + 一键连通性探针** | 实时枚举 DSH 已接入 Provider，一键验证模型是否支持 tool-call |
 | **沙盒与 Windows ACL** | 全局统一模式，受限目录易报 `Win32 5 Access Denied` | **4 档逐任务权限 + 权限天花板 + Worktree 自动降级** | 最小权限隔离；Windows 遇 ACL 限制自动迁入临时 Git Worktree 续跑 |
-| **结果输出管理** | 上万 Token 的审查报告全量回传，极易挤爆主上下文 | **阈值自动落档（`<cwd>/.dsh-reports/`）+ 摘要契约** | 节省 85%+ 主会话上下文，自动提取 `VERDICT` / `CHANGED` 结构化结论 |
-| **并发与目录锁** | 同一工作区（CWD）严格串行互斥 | **排他写锁 + 只读并发放行（`allow_concurrent_cwd`）** | 可同时扇出多个 `flash` 只读 Worker 并行审计不同模块 |
+| **结果输出管理** | 上万 Token 的审查报告全量回传，极易挤爆主上下文 | **按字符阈值落档（`inline_max_chars: 20000`）+ `report_index`** | 节省 85%+ 主会话上下文，自动返回 1-based 标题行号目录与 `tail_summary` |
+| **并发与目录锁** | 同一工作区（CWD）严格串行互斥 | **排他写锁（反查自愈）+ 只读并发放行（`allow_concurrent_cwd`）** | 可同时扇出多个 `flash` 只读 Worker 并行审计，死锁自动反查清理 |
+| **停滞与预算守卫** | 子代理卡死、审批阻塞或循环失控时无限期挂起 | **5 组正交原语（`stall_timeout_sec`、`on_approval`、`max_steps`、`max_output_tokens`、`inline_max_chars`）** | 无进展快断并保留现场、审批触发快返回、触顶干净 `budget_exceeded`、有界清理 |
+| **任务等待模型** | 多次手动轮询状态，持续浪费宿主上下文 Cache | **零轮询后台监听脚本（`scripts/dsh-watch.mjs`）** | 静默监听单/多任务（`--mode all\|any`），终态输出 `< 150` 字符单行 JSON 自动唤醒 |
 
 ---
 
@@ -77,7 +79,7 @@
   <img src="docs/assets/report-offload-compare.svg" alt="全量回传与阈值自动落档对比" width="96%" />
 </p>
 
-为只读审计任务同时传入 `permission: "read-only"` 与 `allow_concurrent_cwd: true`，即可在同一仓库内安全并行扇出。超过 `inline_limit`（默认 `1500` tokens / `4000` 字符）或非 `done` 状态的报告会自动写入 `<cwd>/.dsh-reports/`（同步幂等维护 `.gitignore`），主模型只接收紧凑的结构化摘要：
+为只读审计任务同时传入 `permission: "read-only"` 与 `allow_concurrent_cwd: true`，即可在同一仓库内安全并行扇出。超过 `inline_max_chars`（默认 `20000` 字符；`0` 强制落档并生成 1-based `report_index` 标题目录，`-1` 强制内联；旧 `inline_limit` 仍向后兼容）或非 `done` 状态的报告会自动写入 `<cwd>/.dsh-reports/`（同步幂等维护 `.gitignore`），主模型只接收紧凑的结构化摘要、`report_index` 与 `tail_summary`：
 
 ```json
 // MCP 调用示例：dsh_spawn_worker（Worker 1 — 认证模块审计）
@@ -182,9 +184,9 @@ dsh web
 node src/install/cli.mjs all
 
 # 或按需接入单个宿主：
-node src/install/cli.mjs agy --agy-permissions=safe  # Antigravity（默认仅放行 4 项安全只读工具）
+node src/install/cli.mjs agy --agy-permissions=safe  # Antigravity（默认仅放行 4 项安全只读工具；默认写入 MCP timeoutSeconds: 7200）
 node src/install/cli.mjs claude --statusline        # Claude Code（安装 statusline.sh；claude-hud 段需执行 cli.mjs hud）
-node src/install/cli.mjs codex                      # OpenAI Codex CLI
+node src/install/cli.mjs codex                      # OpenAI Codex CLI（tool_timeout_sec = 7200）
 node src/install/cli.mjs grok                       # Grok Build CLI
 ```
 
@@ -193,6 +195,7 @@ node src/install/cli.mjs grok                       # Grok Build CLI
 > 1. **禁止与原版混用**：请勿在同一宿主内同时启用上游 `@zseven-w/dsh-crew` 与 `dsh-crew-x`，避免 MCP 工具名冲突。
 > 2. **异步派发禁止持久参数**：`dsh_spawn_worker` 严格保持一次性模式，传入 `persistent` 或 `session_id`（即使为 `false` 或空串）将被显式拒绝并返回 `PERSISTENT_ASYNC_UNSUPPORTED`。
 > 3. **Worktree 降级信号**：当 `auto` 任务触发 Windows ACL 降级时，返回结果会显式包含 `worktree_path`、`isolation: "git-worktree"` 与 `degraded_from`。
+> 4. **0.2.2 默认守卫与 Antigravity 升级重装**：`stall_timeout_sec` 默认 `120`，`on_approval` 默认 `'abort'`（遇审批快速返回 `approval_required`，传 `'wait'` 可继续等待）；`max_steps` / `max_output_tokens` 触顶时以 `stopReason: "budget_exceeded"` 干净停止。已安装老版本 Antigravity 集成的用户请重跑 `node src/install/cli.mjs agy`（或在 DSH 面板重装）以同步 `timeoutSeconds: 7200` 与最新 `dsh-playbook/SKILL.md`。
 
 ---
 
@@ -206,14 +209,24 @@ node src/install/cli.mjs grok                       # Grok Build CLI
 
 | 工具名称 | 功能定位 | 核心入参 |
 |---|---|---|
-| `dsh_run_worker` | 阻塞执行任务（支持持久会话） | `task`, `tier`, `effort`, `worker`, `cwd`, `timeout_seconds`, `permission`, `preset`, `allow_concurrent_cwd`, `persistent`, `session_id`, `inline_limit`, `full_reply` |
-| `dsh_spawn_worker` | 异步后台派发（仅一次性模式） | `task`, `tier`, `effort`, `worker`, `cwd`, `permission`, `preset`, `allow_concurrent_cwd` |
-| `dsh_worker_status` | 查看全部实时任务进度与 CWD 锁 | *（无参数）* |
-| `dsh_worker_result` | 拉取结算结果并提取结构化摘要 | `job_id`, `wait_seconds`, `inline_limit`, `full_reply` |
-| `dsh_worker_cancel` | 终止运行中的任务并释放 CWD 锁 | `job_id` |
-| `dsh_worker_config` | 读取或动态覆盖当前会话配置 | `persistent_sessions`, `default_tier`, `mode`, `report_dir`, `preset_flash`, `preset_pro`, `flash_provider`, `flash_model`, `reset` 等 |
+| `dsh_run_worker` | 阻塞执行任务（支持持久会话） | `task`, `tier`, `effort`, `worker`, `cwd`, `timeout_seconds`, `permission`, `preset`, `allow_concurrent_cwd`, `persistent`, `session_id`, `stall_timeout_sec`, `on_approval`, `max_steps`, `max_output_tokens`, `inline_max_chars`, `inline_limit`, `full_reply` |
+| `dsh_spawn_worker` | 异步后台派发（仅一次性模式） | `task`, `tier`, `effort`, `worker`, `cwd`, `permission`, `preset`, `allow_concurrent_cwd`, `stall_timeout_sec`, `on_approval`, `max_steps`, `max_output_tokens` |
+| `dsh_worker_status` | 查看全部实时任务进度与可自愈 CWD 锁 | *（无参数）* |
+| `dsh_worker_result` | 拉取结算结果（`done` / `budget_exceeded` / `needs_input` 等）与 `report_index` / `tail_summary` | `job_id`, `wait_seconds`, `inline_max_chars`, `inline_limit`, `full_reply` |
+| `dsh_worker_cancel` | 终止运行中的任务（软取消 + 有界清理）并释放 CWD 锁 | `job_id` |
+| `dsh_worker_config` | 读取或动态覆盖当前会话配置 | `persistent_sessions`, `default_tier`, `mode`, `report_dir`, `preset_flash`, `preset_pro`, `flash_provider`, `flash_model`, `stall_timeout_sec`, `on_approval`, `max_steps`, `max_output_tokens`, `inline_max_chars`, `reset` 等 |
 | `dsh_worker_probe` | 无副作用测试模型路由 tool-call 连通性 | `tier`, `provider`, `model` |
 | `dsh_session_close` | 显式销毁持久会话并写入墓碑 | `session_id` |
+
+### 🔭 零轮询后台监听脚本（`scripts/dsh-watch.mjs`）
+
+通过 `dsh_spawn_worker` 派发后台并发任务后，可在后台终端运行零依赖监听脚本替代手动轮询 `dsh_worker_status`：
+
+```bash
+node scripts/dsh-watch.mjs --job <id1[,id2...]> [--mode all|any] [--deadline 900] [--poll 4]
+```
+
+轮询期间静默无输出，仅在任务终态（退出码 `0`）、参数错误/Hub 连续不可达（`1`）或超时（`2`）时输出严格 `< 150` 字符的单行紧凑 JSON 自动唤醒主代理。
 
 <details>
 <summary><strong>⚙️ 配置文件、环境变量与本地验收命令（点击展开）</strong></summary>
@@ -229,7 +242,12 @@ node src/install/cli.mjs grok                       # Grok Build CLI
   "persistent_session_idle_timeout_minutes": 30,     // 空闲超时阈值（1–1440 分钟）
   "preset_flash": "default",                         // Flash 绑定的 Agent 预设
   "preset_pro": "default",                           // Pro 绑定的 Agent 预设
-  "report_dir": ""                                   // 自定义报告目录（留空则写入 <cwd>/.dsh-reports/）
+  "report_dir": "",                                  // 自定义报告目录（留空则写入 <cwd>/.dsh-reports/）
+  "stall_timeout_sec": 120,                          // 无事件进展停滞看门狗秒数（0 关闭）
+  "on_approval": "abort",                            // abort | wait（DSH 触发 approval/asked 时的策略）
+  "max_steps": null,                                 // 单次任务最大步数硬上限（null 为不限）
+  "max_output_tokens": null,                         // 单次任务累计输出 Token 上限（null 为不限）
+  "inline_max_chars": 20000                          // >0 字符阈值 | 0 强制落档 | -1 禁止落档
 }
 ```
 

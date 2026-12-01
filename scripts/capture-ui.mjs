@@ -9,8 +9,21 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(__dirname, '..');
 
-const PLAYWRIGHT_PATH = 'C:/Users/soyori/AppData/Local/npm-cache/_npx/e41f203b7505f1fb/node_modules/playwright/index.mjs';
-const { chromium } = await import(pathToFileURL(PLAYWRIGHT_PATH).href);
+async function loadPlaywright() {
+  const customEntry = process.env.PLAYWRIGHT_ENTRY;
+  if (customEntry) {
+    return import(pathToFileURL(path.resolve(customEntry)).href);
+  }
+  try {
+    return await import('playwright');
+  } catch (err) {
+    throw new Error(
+      `Playwright not found (${err.message}). Install playwright or set PLAYWRIGHT_ENTRY=/path/to/playwright/index.mjs`,
+    );
+  }
+}
+
+const { chromium } = await loadPlaywright();
 
 const reactCode = fs.readFileSync(path.join(ROOT, 'node_modules/react/umd/react.production.min.js'), 'utf8');
 const reactDomCode = fs.readFileSync(path.join(ROOT, 'node_modules/react-dom/umd/react-dom.production.min.js'), 'utf8');
@@ -428,10 +441,9 @@ const server = http.createServer((req, res) => {
 
 server.listen(0, '127.0.0.1', async () => {
   serverPort = server.address().port;
-  const browser = await chromium.launch({
-    executablePath: 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
-    headless: true,
-  });
+  const launchOpts = { headless: true };
+  if (process.env.EDGE_PATH) launchOpts.executablePath = process.env.EDGE_PATH;
+  const browser = await chromium.launch(launchOpts);
 
   fs.mkdirSync(path.join(ROOT, 'docs/assets'), { recursive: true });
 
