@@ -11,6 +11,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.2.3] - 2026-12-01
+
+### 🎨 Landing Page & Brand Redesign
+
+- **Mascot Hero Banner & Crew Spotlight**: Added custom widescreen illustrated hero banner (`docs/assets/hero-banner.jpg`) and original mascot emblem/comic showcase (`docs/assets/mascot-emblem.jpg`, `docs/assets/mascot-comic.jpg`) across both `README.md` and `README.zh.md`.
+- **Dual-Theme v0.2.2 Diagrams**: Redesigned light/dark adaptive architecture and indexed char-offload SVGs (`architecture-{en,zh}-{light,dark}.svg`, `report-offload-{light,dark}.svg`) harmonized to the Starlight Violet + DeepSeek Cobalt + Emerald palette and updated to reflect `inline_max_chars: 20000`, `report_index`, `5 Orthogonal Guards`, and `scripts/dsh-watch.mjs`.
+- **Inverted-Pyramid README Layout**: Promoted Quick Start above the fold, converted core capabilities into a scannable 2×3 grid, placed Control Plane screenshots side-by-side, and tucked reference details into collapsible sections.
+
+---
+
 ## [0.2.2] - 2026-12-01
 
 ### 🛡️ Hub Resilience & Lifecycle Guards
