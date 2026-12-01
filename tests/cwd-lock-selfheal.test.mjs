@@ -684,3 +684,49 @@ test('a hub.get network failure does not leave the cwd locked forever', async ()
     await stub.close();
   }
 });
+
+test('dsh_worker_status preserves hub cwd-locks when the hub is unreachable', async () => {
+  // Regression for server.mjs:854 — when hubAvailable() returned false,
+  // `remote` fell back to `[]` instead of `null`, entering `if (remote !== null)`
+  // and wiping every live hub cwd-lock while the hub was temporarily down.
+  const workspace = tempCwd('e2e-hub-down-status');
+  const stub = makeStubHub();
+  stub.state.plan.push({
+    id: 'hub-down-1', status: 'running', sessionId: 'session-down-1', tier: 'flash', task: 'still running on hub',
+    tokens: { input: 1, output: 0, reasoning: 0 },
+  });
+  const hubUrl = await stub.listen();
+  const mcp = await startServer(hubUrl);
+  let closed = false;
+  try {
+    await mcp.callTool('dsh_worker_config', { mode: 'hub' });
+
+    // 1. Spawn a job that remains running past timeout_seconds so the MCP server keeps its cwd-lock.
+    const first = await mcp.callTool('dsh_run_worker', {
+      task: 'long running writer',
+      cwd: workspace,
+      timeout_seconds: 1,
+    });
+    assert.equal(first.isError, false, first.text);
+    assert.equal(first.payload.id, 'hub-down-1');
+    assert.equal(first.payload.status, 'running', first.text);
+
+    // 2. Take the hub offline. Call dsh_worker_status twice:
+    //    - first call invalidates any positive probe cache via hub.list() ECONNREFUSED;
+    //    - second call hits the `hubUp === false` branch directly.
+    await stub.close();
+    closed = true;
+
+    for (const round of ['first', 'second']) {
+      const status = await mcp.callTool('dsh_worker_status', {});
+      assert.equal(status.isError, false, `${round} status call failed: ${status.text}`);
+      const locks = (Array.isArray(status.payload) ? status.payload : []).filter((e) => e?.kind === 'cwd-lock');
+      assert.equal(locks.length, 1, `${round} status call must preserve hub cwd-lock while hub is down, got ${JSON.stringify(status.payload)}`);
+      assert.equal(locks[0].holder.jobId, 'hub-down-1');
+      assert.equal(locks[0].holder.mode, 'hub');
+    }
+  } finally {
+    await mcp.stop();
+    if (!closed) await stub.close();
+  }
+});

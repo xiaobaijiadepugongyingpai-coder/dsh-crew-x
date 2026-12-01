@@ -103,6 +103,55 @@ test('installAgy defaults to "safe" and writes only the 4 low-risk rules', () =>
   assert.equal(status.agy.permissions.allowDispatch, false);
 });
 
+test('installAgy writes the default MCP timeoutSeconds on a fresh install', () => {
+  const home = makeTempHome('mcp-timeout-default');
+  assert.equal(installMod.AGY_MCP_TIMEOUT_SECONDS, 7200);
+
+  installMod.installAgy({ home });
+
+  const mcpFile = join(home, '.gemini', 'config', 'mcp_config.json');
+  const cfg = JSON.parse(readFileSync(mcpFile, 'utf8'));
+  assert.equal(cfg.mcpServers['dsh-crew'].timeoutSeconds, 7200);
+});
+
+test('installAgy preserves valid custom MCP timeouts and honors explicit overrides', () => {
+  for (const existingTimeout of [1800, -1]) {
+    const home = makeTempHome('mcp-timeout-reinstall');
+    const mcpFile = join(home, '.gemini', 'config', 'mcp_config.json');
+    mkdirSync(dirname(mcpFile), { recursive: true });
+    writeFileSync(mcpFile, JSON.stringify({
+      mcpServers: { 'dsh-crew': { timeoutSeconds: existingTimeout } },
+    }));
+
+    installMod.installAgy({ home });
+    let cfg = JSON.parse(readFileSync(mcpFile, 'utf8'));
+    assert.equal(cfg.mcpServers['dsh-crew'].timeoutSeconds, existingTimeout);
+
+    installMod.installAgy({ home, timeoutSeconds: 0 });
+    cfg = JSON.parse(readFileSync(mcpFile, 'utf8'));
+    assert.equal(cfg.mcpServers['dsh-crew'].timeoutSeconds, existingTimeout);
+
+    installMod.installAgy({ home, timeoutSeconds: 900 });
+    cfg = JSON.parse(readFileSync(mcpFile, 'utf8'));
+    assert.equal(cfg.mcpServers['dsh-crew'].timeoutSeconds, 900);
+  }
+});
+
+test('installAgy renders only the installed dsh-watch path, not the source template', () => {
+  const home = makeTempHome('playbook-render');
+  installMod.installAgy({ home });
+
+  const watchPath = join(ROOT, 'scripts', 'dsh-watch.mjs');
+  const renderedWatchPath = watchPath.includes(' ') ? `"${watchPath}"` : watchPath;
+  const installed = readFileSync(join(home, '.gemini', 'config', 'skills', 'dsh-playbook', 'SKILL.md'), 'utf8');
+  assert.equal(existsSync(watchPath), true);
+  assert.ok(installed.includes(`node ${renderedWatchPath} --job <id1[,id2...]>`));
+  assert.equal(installed.includes('<repo>'), false);
+
+  const source = readFileSync(join(ROOT, 'agy', 'skills', 'dsh-playbook', 'SKILL.md'), 'utf8');
+  assert.ok(source.includes('<repo>/scripts/dsh-watch.mjs'));
+});
+
 test('installAgy preserves non-dsh-crew rules/fields, creates backup, and supports tier switching + idempotence', () => {
   const home = makeTempHome('switch');
   const settingsFile = join(home, '.gemini', 'antigravity-cli', 'settings.json');

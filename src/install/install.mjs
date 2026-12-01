@@ -376,6 +376,7 @@ export function installCodex({ home = homedir(), scope } = {}) {
 }
 
 // ---------- agy (Antigravity CLI) ----------
+export const AGY_MCP_TIMEOUT_SECONDS = 7200;
 // Global MCP config: ~/.gemini/config/mcp_config.json
 //   { "mcpServers": { "<name>": { "command", "args", "disabled", "env"? } } }
 // Global agents: ~/.gemini/config/agents/<name>.md (frontmatter: name,
@@ -511,7 +512,15 @@ export function installAgy(opts = {}) {
   if (bak) actions.push(`backup: ${bak}`);
   const cfg = readJson(mcpFile, {});
   cfg.mcpServers = cfg.mcpServers ?? {};
-  cfg.mcpServers['dsh-crew'] = { command: 'node', args: [serverPath], disabled: false };
+  const requestedTimeout = opts?.timeoutSeconds;
+  const existingTimeout = cfg.mcpServers['dsh-crew']?.timeoutSeconds;
+  const validTimeout = (value) => Number.isInteger(value) && value !== 0;
+  const timeoutSeconds = validTimeout(requestedTimeout)
+    ? requestedTimeout
+    : validTimeout(existingTimeout)
+      ? existingTimeout
+      : AGY_MCP_TIMEOUT_SECONDS;
+  cfg.mcpServers['dsh-crew'] = { command: 'node', args: [serverPath], disabled: false, timeoutSeconds };
   writeFileSync(mcpFile, JSON.stringify(cfg, null, 2) + '\n');
   actions.push(`mcp: registered dsh-crew (node ${serverPath}) in ${mcpFile}`);
 
@@ -533,7 +542,13 @@ export function installAgy(opts = {}) {
     mkdirSync(dirname(dest), { recursive: true });
     const b = backup(dest);
     if (b) actions.push(`backup: ${b}`);
-    writeFileSync(dest, readFileSync(join(ROOT, 'agy', 'skills', s, 'SKILL.md'), 'utf8'));
+    let skill = readFileSync(join(ROOT, 'agy', 'skills', s, 'SKILL.md'), 'utf8');
+    if (s === 'dsh-playbook') {
+      const watchPath = join(ROOT, 'scripts', 'dsh-watch.mjs');
+      const renderedWatchPath = watchPath.includes(' ') ? `"${watchPath}"` : watchPath;
+      skill = skill.replaceAll('<repo>/scripts/dsh-watch.mjs', () => renderedWatchPath);
+    }
+    writeFileSync(dest, skill);
     actions.push(`skill: ${dest}`);
   }
 

@@ -10,34 +10,35 @@
 
 | 任务特征 | 派发工具 | 推荐权限 | `effort` 显式传参 | 等待与回收策略 |
 |---|---|---|---|---|
-| 预计 < 90s 的轻任务 | `dsh_run_worker` | 按最小权限 | `off` / `high` | 直接等待返回 |
-| 定向文件检索、清单核对、格式检查（> 90s） | `dsh_spawn_worker` | `read-only`（可设 `allow_concurrent_cwd: true`） | `off` / `high` | `scripts/dsh-watch.mjs` 后台跟跑，终态自动唤醒 |
-| 跨文件代码/配置审计（> 90s） | `dsh_spawn_worker` | `read-only`（可并发） | `high`（高难场景 `max`） | 同上，单次拉取 `wait_seconds <= 120` |
-| 大文档重写、批量代码修改（> 90s） | `dsh_spawn_worker` | `workspace-write` 或 `auto`（**独占锁，禁并发**） | `high` | `dsh-watch.mjs` 跟跑 + `schedule` 硬上限兜底 |
+| 需要单次阻塞返回或持久会话 | `dsh_run_worker` | 按最小权限 | `off` / `high` | 直接等待返回；新安装默认 MCP `timeoutSeconds: 7200` |
+| 定向文件检索、清单核对、格式检查 | `dsh_spawn_worker` | `read-only`（可设 `allow_concurrent_cwd: true`） | `off` / `high` | `scripts/dsh-watch.mjs` 后台跟跑，终态自动唤醒 |
+| 跨文件代码/配置审计 | `dsh_spawn_worker` | `read-only`（可并发） | `high`（高难场景 `max`） | 同上，`wait_seconds` 按实际需要设置 |
+| 大文档重写、批量代码修改 | `dsh_spawn_worker` | `workspace-write` 或 `auto`（**独占锁，禁并发**） | `high` | `dsh-watch.mjs` 跟跑，可选 `schedule` 兜底 |
 | 需本机提权或执行测试/构建校验 | **禁止交由子代理** | — | — | 由子代理输出校验命令清单，**主代理在宿主侧执行** |
 
 ---
 
 ## 二、6 条硬性避坑红线
 
-### 1. 避开 180 秒 MCP 硬超时
-- 预计耗时 **超过 90 秒** 的任务或并发扇出任务，**禁止使用 `dsh_run_worker`**，一律改用 `dsh_spawn_worker` 异步派发。
-- 调用 `dsh_worker_result` 时，`wait_seconds` 必须设置 **`<= 120`**，防止撞上客户端 180 秒单次调用硬超时。
+### 1. MCP 超时与调用机制
+- 新执行的 `installAgy` 默认向 Antigravity 的 `dsh-crew` MCP 配置写入 `timeoutSeconds: 7200`；重装保留已有合法非零整数，也可通过安装选项显式覆盖。
+- `dsh_run_worker` 单次阻塞返回，并支持持久会话；`dsh_spawn_worker` + `dsh-watch.mjs` 用于后台并发扇出。这是调用机制差异，不设人为耗时绕行门槛。
+- 仅尚未重装的旧配置仍受原 180 秒 MCP 超时约束；遇到超时时先确认原任务状态，不要重复派发。`dsh_worker_result` 的 `wait_seconds` 可按实际需要设置，不再统一限制为 `<= 120`。
 
 ### 2. 零轮询终态唤醒 + 外层硬上限
 - **严禁连续多轮手动调用 `dsh_worker_status` / `dsh_worker_result`**（高上下文下每次轮询都会产生巨额 `cache_read` 浪费）。
 - 派发长任务后，用**原生后台 `run_command`** 运行监听脚本，实现零轮询终态自动唤醒：
   ```text
-  node <repo>/scripts/dsh-watch.mjs --job <job_id> --deadline <sec> --poll 4
+  node <repo>/scripts/dsh-watch.mjs --job <id1[,id2...]> [--mode all|any] [--deadline 900] [--poll 4]
   ```
-  脚本退出时输出 **< 150 字符的单行 JSON**，主代理被自动唤醒后再按需调用 `dsh_worker_result`。
-- 同时用 `schedule(DurationSeconds, TimerCondition)` 设**总时长硬上限**作双保险（常规任务 12–15 分钟，重型重构 20–25 分钟）；到点未完必须重新评估是否中止或拆小重派。
+  `--job` 支持逗号分隔多个任务 ID（配合 `--mode all|any`），`--deadline` 默认 `900` 秒（可省略），`--poll` 默认 `4` 秒。脚本退出时输出 **< 150 字符的单行 JSON**，主代理被自动唤醒后再按需调用 `dsh_worker_result`。
+- 如需额外提醒，可选用 `schedule(DurationSeconds, TimerCondition)`；具体时长由调用方决定，不设统一强制门槛。
 
 ### 3. 源头防卡死（停滞看门狗已内置）
 - **停滞看门狗**：`stall_timeout_sec` 默认 `120`，无 session/event 进展时快断返回 `stalled` 现场快照（`0` 可关闭）。不再依赖人工比对步数判死。
 - **审批快断**：`on_approval` 默认 `'abort'`，遇审批请求立即返回 `approval_required` + `blockedAction`，不再无限期挂起；确需等待时显式传 `'wait'`。
 - **Brief 必须明文禁令**：所有只读审计与文档/代码编写子任务，必须在 `prompt` 中明文禁止执行 `npm test`、构建脚本、`powershell` 校验或任何可能触发提权/交互输入的终端命令。
-- **本机环境注意**：Windows 环境仅内置 `powershell`，**未安装 `pwsh`**；brief 中不要要求 `pwsh`。
+- **Windows 客观环境事实**：DSH Windows 沙盒内直接运行 `node --test` 时，默认多进程隔离可能遇到 `spawn EPERM`；单进程测试使用 `node --test --test-isolation=none`。这只是执行方式差异，不是派发限制。
 
 ### 4. 文件白名单与 `effort` 控费
 - **严控探索范围**：每个子任务仅提供 **2–6 个精确文件路径**，禁止传入 `src/**`、`tests/**` 等宽泛通配目录；除非明确需要，显式禁止读取 `tests/`、`lib/`、`node_modules/`。
@@ -85,7 +86,7 @@
 
 | 异常现象 | 根因 | 立即处置动作 |
 |---|---|---|
-| `dsh_run_worker` 报超时中断 | 触发客户端 180 秒 MCP 硬超时（Hub 后台仍在跑） | 调 `dsh_worker_status` 确认原任务仍在运行，改用 `dsh-watch.mjs` + `dsh_worker_result(wait_seconds=120)` 接管，**不要重复派发** |
+| `dsh_run_worker` 报超时中断 | 未重装旧配置可能仍使用 180 秒 MCP 超时；新安装默认为 `7200`（Hub 后台可能仍在跑） | 调 `dsh_worker_status` 确认原任务状态，再按需用 `dsh-watch.mjs` + `dsh_worker_result` 接管；可重装同步超时配置，**不要重复派发** |
 | 返回 `stalled` 现场快照 | 停滞看门狗触发（默认 120s 无进展） | 检查已落盘文件后决定直接验收、剔除去终端命令后重派，或 `dsh_worker_cancel` 止损 |
 | 返回 `approval_required` + `blockedAction` | 子代理触发审批（工具/权限/交互输入） | 主代理决定：宿主侧放行后传 `on_approval: 'wait'` 续跑，或剔除该动作重派 |
 | 返回 `budget_exceeded` | 触碰 `max_steps` / `max_output_tokens` 上限 | 现场已保留，按已完成部分验收或调高预算重新派发 |
@@ -99,7 +100,7 @@
 
 **Batch 2a 已合入**（one-shot 心跳看门狗、`approval/asked` 观测快断、有界 `dispose()` 强制终态、`cwd-lock` 反查自愈、Node 零轮询监听脚本 `scripts/dsh-watch.mjs`），本文相应更新已完成：
 
-1. ✅ 「第 2 条」已升级为：派发后通过原生后台 `run_command` 挂载 `scripts/dsh-watch.mjs`（零轮询 + 终态自动唤醒）+ `schedule(TimerCondition)` 硬上限兜底。
+1. ✅ 「第 2 条」已升级为：派发后通过原生后台 `run_command` 挂载 `scripts/dsh-watch.mjs`（零轮询 + 终态自动唤醒）；如需额外提醒可选用 `schedule(TimerCondition)`。
 2. ✅ 已移除「第 3 条」中的“人工心跳判死”与「第 5 条」中的“内存僵死锁需重启 MCP/Hub”临时限制；现改为说明已具备停滞看门狗与锁反查自愈，仅在 `dispose_timed_out: true` 时提示后台残留子进程风险。
 
 **长期保留（不随版本演进删除）**：

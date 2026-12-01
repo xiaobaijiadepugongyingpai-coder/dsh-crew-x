@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### Antigravity Interface & Documentation
+
+- `installAgy` now writes MCP `timeoutSeconds: 7200` by default, preserves an existing valid non-zero integer on reinstall, and accepts an explicit `timeoutSeconds` override.
+- Installed `dsh-playbook` now renders the machine-specific absolute `scripts/dsh-watch.mjs` path while the source template retains its portable `<repo>` placeholder.
+- Updated the playbook and dispatch reference with the watcher defaults (`--job <id1[,id2...]>`, `--mode all|any`, `--deadline 900`, `--poll 4`), blocking versus background call mechanics, and the Windows single-process `node --test --test-isolation=none` environment fact. No global dispatch defaults or scheduling gates were changed.
+- Fixed `dsh_worker_status` (`src/server.mjs`) falling back to `[]` instead of `null` when the Hub is unreachable, which previously released live Hub `cwd-lock` entries during transient Hub downtime.
+
+**Upgrade note:** Existing Antigravity users must run the integration once more (reinstall from the DSH panel or run `node src/install/cli.mjs agy`) to synchronize `timeoutSeconds: 7200` and the updated `dsh-playbook/SKILL.md`.
+
+---
+
 ## [0.2.1] - 2026-11-27
 
 ### 📦 Marketplace Readiness & Manifest Metadata

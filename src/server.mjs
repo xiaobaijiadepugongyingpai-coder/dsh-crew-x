@@ -851,7 +851,7 @@ server.registerTool('dsh_worker_status', {
   inputSchema: {},
 }, async () => {
   const hubUp = await hubAvailable();
-  const remote = hubUp ? await hub.list().catch(() => null) : [];
+  const remote = hubUp ? await hub.list().catch(() => null) : null;
   const remoteJobs = remote ?? [];
   if (remote !== null) {
     // The list actually arrived: hub-held locks whose job is settled or gone
