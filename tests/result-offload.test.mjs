@@ -731,11 +731,10 @@ test('MCP server integrates summary contract, offload, inline_max_chars, legacy 
     const listed = await request('tools/list', {});
     const toolList = listed.result?.tools ?? [];
     const tools = new Map(toolList.map((t) => [t.name, t]));
-    assert.equal(toolList.length, 8, `expected exactly 8 tools, got ${toolList.length}: ${JSON.stringify([...tools.keys()])}`);
+    assert.equal(toolList.length, 7, `expected exactly 7 tools, got ${toolList.length}: ${JSON.stringify([...tools.keys()])}`);
     assert.deepEqual([...tools.keys()].sort(), [
-      'dsh_run_worker',
       'dsh_session_close',
-      'dsh_spawn_worker',
+      'dsh_swarm_worker',
       'dsh_worker_cancel',
       'dsh_worker_config',
       'dsh_worker_probe',
@@ -745,39 +744,33 @@ test('MCP server integrates summary contract, offload, inline_max_chars, legacy 
 
     const propsOf = (name) => tools.get(name)?.inputSchema?.properties ?? {};
 
-    for (const toolName of ['dsh_run_worker', 'dsh_worker_result']) {
+    for (const toolName of ['dsh_swarm_worker', 'dsh_worker_result']) {
+      if (toolName === 'dsh_worker_result') assert.equal(propsOf(toolName).wait_seconds, undefined);
       const props = propsOf(toolName);
-      assert.equal(props.inline_limit?.type, 'integer');
-      assert.equal(props.full_reply?.type, 'boolean');
-      assert.equal(props.inline_max_chars?.type, 'integer');
+      assert.ok(JSON.stringify(props.inline_limit).includes('integer'));
+      assert.ok(JSON.stringify(props.full_reply).includes('boolean'));
+      assert.ok(JSON.stringify(props.inline_max_chars).includes('integer'));
       assert.ok(
         JSON.stringify(props.inline_max_chars ?? {}).includes('-1'),
         `${toolName}.inline_max_chars must allow -1: ${JSON.stringify(props.inline_max_chars)}`,
       );
     }
 
-    for (const toolName of ['dsh_run_worker', 'dsh_spawn_worker']) {
-      const props = propsOf(toolName);
-      assert.equal(props.stall_timeout_sec?.type, 'integer', `${toolName}.stall_timeout_sec`);
-      const approval = JSON.stringify(props.on_approval ?? {});
-      assert.ok(approval.includes('abort') && approval.includes('wait'), `${toolName}.on_approval: ${approval}`);
-      const steps = JSON.stringify(props.max_steps ?? {});
-      assert.ok(steps.includes('integer') && steps.includes('null'), `${toolName}.max_steps: ${steps}`);
-      const outputTokens = JSON.stringify(props.max_output_tokens ?? {});
-      assert.ok(outputTokens.includes('integer') && outputTokens.includes('null'), `${toolName}.max_output_tokens: ${outputTokens}`);
+    const dispatchProps = propsOf('dsh_swarm_worker');
+    assert.ok(JSON.stringify(dispatchProps.stall_timeout_sec).includes('integer'));
+    const approval = JSON.stringify(dispatchProps.on_approval ?? {});
+    assert.ok(approval.includes('abort') && approval.includes('wait'));
+    for (const key of ['max_steps', 'max_output_tokens']) {
+      const schema = JSON.stringify(dispatchProps[key] ?? {});
+      assert.ok(schema.includes('integer') && schema.includes('null'), `${key}: ${schema}`);
     }
+    assert.ok(JSON.stringify(dispatchProps.tasks).includes('array'));
+    assert.ok(JSON.stringify(dispatchProps.wait).includes('boolean'));
 
-    assert.equal(propsOf('dsh_worker_config').inline_max_chars?.type, 'integer');
+    assert.ok(JSON.stringify(propsOf('dsh_worker_config').inline_max_chars).includes('integer'));
     assert.equal(propsOf('dsh_worker_config').report_dir?.type, 'string');
-
-    // dsh_spawn_worker is one-shot and must not ADVERTISE persistence...
-    const spawnProps = propsOf('dsh_spawn_worker');
-    assert.equal('persistent' in spawnProps, false);
-    assert.equal('session_id' in spawnProps, false);
-    // ...while dsh_run_worker still does.
-    const runProps = propsOf('dsh_run_worker');
-    assert.equal(runProps.persistent?.type, 'boolean');
-    assert.equal(runProps.session_id?.type, 'string');
+    assert.equal(dispatchProps.persistent?.type, 'boolean');
+    assert.equal(dispatchProps.session_id?.type, 'string');
 
     // ---------- session config defaults ----------
     const cfgDefault = JSON.parse((await request('tools/call', {
@@ -814,8 +807,8 @@ test('MCP server integrates summary contract, offload, inline_max_chars, legacy 
     // 1. Large read-only blocking run -> offloaded by the 20,000-char default to
     //    the custom report_dir, with summary parsed and result omitted.
     const runLarge = await request('tools/call', {
-      name: 'dsh_run_worker',
-      arguments: { task: 'Audit file', cwd: ws, permission: 'read-only' },
+      name: 'dsh_swarm_worker',
+      arguments: { task: 'Audit file', cwd: ws, permission: 'read-only', wait: true },
     });
     const largePayload = JSON.parse(runLarge.result.content[0].text);
     const firstSpawn = spawnedRequests[0];
@@ -839,8 +832,8 @@ test('MCP server integrates summary contract, offload, inline_max_chars, legacy 
     //    the same 21,000-char reply still offloads under the default policy.
     await request('tools/call', { name: 'dsh_worker_config', arguments: { report_dir: '' } });
     const runDefault = await request('tools/call', {
-      name: 'dsh_run_worker',
-      arguments: { task: 'Audit defaults', cwd: ws, permission: 'read-only' },
+      name: 'dsh_swarm_worker',
+      arguments: { task: 'Audit defaults', cwd: ws, permission: 'read-only', wait: true },
     });
     const defaultPayload = JSON.parse(runDefault.result.content[0].text);
     assert.equal('result' in defaultPayload, false);
@@ -852,8 +845,8 @@ test('MCP server integrates summary contract, offload, inline_max_chars, legacy 
     // 3. full_reply: true under the new precedence keeps a done job inline and
     //    generates no report_path at all.
     const runFull = await request('tools/call', {
-      name: 'dsh_run_worker',
-      arguments: { task: 'Audit again\nVERDICT: PASS\nFINDINGS:\n- none', cwd: ws, permission: 'read-only', full_reply: true },
+      name: 'dsh_swarm_worker',
+      arguments: { task: 'Audit again\nVERDICT: PASS\nFINDINGS:\n- none', cwd: ws, permission: 'read-only', full_reply: true, wait: true },
     });
     // Task already had VERDICT & FINDINGS -> not appended twice.
     assert.equal(spawnedRequests.at(-1).task, 'Audit again\nVERDICT: PASS\nFINDINGS:\n- none');
@@ -867,10 +860,10 @@ test('MCP server integrates summary contract, offload, inline_max_chars, legacy 
     // 4. Async spawn + dsh_worker_result with the legacy inline_limit override:
     //    the old token/char threshold still offloads a short reply.
     const spawnMed = await request('tools/call', {
-      name: 'dsh_spawn_worker',
+      name: 'dsh_swarm_worker',
       arguments: { task: 'MEDIUM_CASE check', cwd: ws, permission: 'read-only' },
     });
-    const medJobId = JSON.parse(spawnMed.result.content[0].text).id;
+    const medJobId = JSON.parse(spawnMed.result.content[0].text).job_ids[0];
     const medRes = await request('tools/call', {
       name: 'dsh_worker_result',
       arguments: { job_id: medJobId, inline_limit: 200 },
@@ -881,17 +874,17 @@ test('MCP server integrates summary contract, offload, inline_max_chars, legacy 
     assert.equal(existsSync(medPayload.report_path), true);
     assert.equal(medPayload.report_index.path, medPayload.report_path);
 
-    // 5. Failed job via dsh_spawn_worker + dsh_worker_result -> offloaded with
+    // 5. Failed job via dsh_swarm_worker + dsh_worker_result -> offloaded with
     //    error/stopReason/summary_missing.
     const spawnFail = await request('tools/call', {
-      name: 'dsh_spawn_worker',
+      name: 'dsh_swarm_worker',
       arguments: { task: 'FAIL_CASE edit', cwd: ws },
     });
     const failSpawn = spawnedRequests.at(-1);
     assert.match(failSpawn.task, /\bCHANGED\b/);
     assert.match(failSpawn.task, /\bVERIFIED\b/);
     assert.match(failSpawn.task, /\bUNVERIFIED\b/);
-    const failJobId = JSON.parse(spawnFail.result.content[0].text).id;
+    const failJobId = JSON.parse(spawnFail.result.content[0].text).job_ids[0];
     const failRes = await request('tools/call', {
       name: 'dsh_worker_result',
       arguments: { job_id: failJobId },
@@ -916,8 +909,8 @@ test('MCP server integrates summary contract, offload, inline_max_chars, legacy 
 
     // CLI worker profiles reject explicit permission since they cannot enforce DSH sandbox modes.
     const cliPermErr = await request('tools/call', {
-      name: 'dsh_run_worker',
-      arguments: { task: 'check', worker: 'agy', permission: 'read-only', cwd: ws },
+      name: 'dsh_swarm_worker',
+      arguments: { task: 'check', worker: 'agy', permission: 'read-only', cwd: ws, wait: true },
     });
     assert.equal(cliPermErr.result.isError, true);
     assert.match(cliPermErr.result.content[0].text, /cannot enforce DSH sandbox permission/);

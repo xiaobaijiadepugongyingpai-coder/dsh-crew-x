@@ -239,12 +239,25 @@ check(DEFAULT_ORIGIN_DEPTH_LIMIT === 3, 'A0 depth limit default is 3', 'DEFAULT_
 // ================= PHASE B: bundled server end-to-end (fake agy) =================
 sec('Phase B — bundled MCP server end-to-end with fake agy');
 
+// B0: the bundled server exposes exactly the seven unified tools.
+{
+  const srv = await startServer();
+  const listed = await srv.client.request('tools/list', {});
+  const names = (listed?.tools ?? []).map((t) => t.name).sort();
+  check(names.length === 7, 'B0 bundled server exposes exactly 7 tools', JSON.stringify(names));
+  check(names.includes('dsh_swarm_worker') && !names.includes('dsh_run_worker') && !names.includes('dsh_spawn_worker'),
+    'B0 legacy dispatch tools are gone; dsh_swarm_worker is present');
+  const resultProps = (listed?.tools ?? []).find((t) => t.name === 'dsh_worker_result')?.inputSchema?.properties ?? {};
+  check(!('wait_seconds' in resultProps), 'B0 dsh_worker_result no longer advertises wait_seconds');
+  srv.stop();
+}
+
 // B1: depth-exceeded through the real tool, with a 3-hop inherited chain
 {
   const chain = [1, 2, 3].map((i) => ({ backend: i === 3 ? 'agy' : 'standalone', cwd: join(WORK, 'b1hop' + i), source: 'claude-code' }));
   const capture = join(WORK, 'b1-capture');
   const srv = await startServer({ DSH_CREW_ORIGIN_CHAIN: JSON.stringify(chain), DSH_CREW_DEPTH: '3', FAKE_AGY_CAPTURE: capture });
-  const r = await srv.call('dsh_run_worker', { task: 'say ok', worker: 'agy', cwd: dirB, timeout_seconds: 30 });
+  const r = await srv.call('dsh_swarm_worker', { task: 'say ok', worker: 'agy', cwd: dirB, timeout_seconds: 30, wait: true });
   console.log('      B1 tool response: ' + r.text.slice(0, 900));
   check(r.json?.error?.includes('origin guard') === true && r.json?.code === 'origin-depth-exceeded' && r.json?.depth === 4,
     'B1 real server refuses over-deep dispatch with readable error');
@@ -261,7 +274,7 @@ sec('Phase B — bundled MCP server end-to-end with fake agy');
     DSH_CREW_ORIGIN_CHAIN: JSON.stringify([{ backend: 'agy', cwd: canonA, source: 'claude-code' }]), DSH_CREW_DEPTH: '1',
     FAKE_AGY_CAPTURE: capture,
   });
-  const r = await srv.call('dsh_run_worker', { task: 'say ok', worker: 'agy', cwd: dirA, timeout_seconds: 30 });
+  const r = await srv.call('dsh_swarm_worker', { task: 'say ok', worker: 'agy', cwd: dirA, timeout_seconds: 30, wait: true });
   console.log('      B2 tool response: ' + r.text.slice(0, 900));
   check(r.json?.error?.includes('origin guard') === true && r.json?.code === 'origin-loop' && (r.json?.message ?? '').includes(canonA),
     'B2 real server refuses the (backend,cwd) loop with readable error');
@@ -273,7 +286,7 @@ sec('Phase B — bundled MCP server end-to-end with fake agy');
 {
   const capture = join(WORK, 'b3-capture');
   const srv = await startServer({ FAKE_AGY_CAPTURE: capture, FAKE_AGY_DELAY_MS: '150' });
-  const r = await srv.call('dsh_run_worker', { task: 'say ok', worker: 'agy', cwd: dirB, timeout_seconds: 60 });
+  const r = await srv.call('dsh_swarm_worker', { task: 'say ok', worker: 'agy', cwd: dirB, timeout_seconds: 60, wait: true });
   console.log('      B3 tool response: ' + r.text.slice(0, 700));
   const v = r.json;
   check(v?.status === 'done' && v?.result === 'ok', 'B3 fake-agy dispatch completes (done, result "ok")');
@@ -302,11 +315,11 @@ sec('Phase B — bundled MCP server end-to-end with fake agy');
   const modeFile = join(WORK, 'b4-mode'); writeFileSync(modeFile, 'NORMAL');
   const srv = await startServer({ FAKE_AGY_DELAY_FILE: delayFile, FAKE_AGY_MODE_FILE: modeFile });
 
-  const spawned = await srv.call('dsh_spawn_worker', { task: 'long task', worker: 'agy', cwd: dirC });
-  const holderId = spawned.json?.id;
-  check(spawned.json?.status === 'running' && !!holderId, 'B4 spawn job 1 in ' + dirC + ' (id ' + holderId + ')');
+  const spawned = await srv.call('dsh_swarm_worker', { task: 'long task', worker: 'agy', cwd: dirC });
+  const holderId = spawned.json?.job_ids?.[0];
+  check(spawned.json?.jobs?.[0]?.status === 'running' && !!holderId, 'B4 spawn job 1 in ' + dirC + ' (id ' + holderId + ')');
 
-  const blocked = await srv.call('dsh_run_worker', { task: 'other task', worker: 'agy', cwd: dirC, timeout_seconds: 10 });
+  const blocked = await srv.call('dsh_swarm_worker', { task: 'other task', worker: 'agy', cwd: dirC, timeout_seconds: 10, wait: true });
   console.log('      B4 rejection response: ' + blocked.text.slice(0, 700));
   check(blocked.json?.rejected_by === 'cwd-lock' && blocked.json?.holder?.jobId === holderId
       && blocked.json?.holder?.backend === 'agy' && typeof blocked.json?.holder?.startedAt === 'string',
@@ -320,32 +333,37 @@ sec('Phase B — bundled MCP server end-to-end with fake agy');
     'B4 dsh_worker_status observes the lock (which cwd is held by whom)', JSON.stringify(lockEntry));
 
   writeFileSync(delayFile, '200');
-  const allowed = await srv.call('dsh_run_worker', { task: 'read-only task', worker: 'agy', cwd: dirC, timeout_seconds: 60, allow_concurrent_cwd: true });
+  const allowed = await srv.call('dsh_swarm_worker', { task: 'read-only task', worker: 'agy', cwd: dirC, timeout_seconds: 60, allow_concurrent_cwd: true, wait: true });
   check(allowed.json?.status === 'done', 'B5 allow_concurrent_cwd: true lets the parallel dispatch through');
 
   // B6: release on completion — wait for job 1, then a plain dispatch succeeds
-  const done1 = await srv.call('dsh_worker_result', { job_id: holderId, wait_seconds: 20 });
+  let done1 = null;
+  for (let i = 0; i < 100; i++) {
+    done1 = await srv.call('dsh_worker_result', { job_id: holderId });
+    if (done1.json?.endedAt) break;
+    await sleep(200);
+  }
   check(done1.json?.status === 'done' && !!done1.json?.endedAt, 'B6 job 1 completed (release-on-completion precondition)');
-  const again = await srv.call('dsh_run_worker', { task: 'after completion', worker: 'agy', cwd: dirC, timeout_seconds: 60 });
+  const again = await srv.call('dsh_swarm_worker', { task: 'after completion', worker: 'agy', cwd: dirC, timeout_seconds: 60, wait: true });
   check(again.json?.status === 'done', 'B6 same-cwd dispatch succeeds after the holder completed (lock released)');
 
   // B7: release on cancel
   writeFileSync(modeFile, 'HANG');
-  const hanging = await srv.call('dsh_spawn_worker', { task: 'hang forever', worker: 'agy', cwd: dirD });
-  const hangId = hanging.json?.id;
-  check(hanging.json?.status === 'running' && !!hangId, 'B7 spawn hanging job in ' + dirD + ' (id ' + hangId + ')');
+  const hanging = await srv.call('dsh_swarm_worker', { task: 'hang forever', worker: 'agy', cwd: dirD });
+  const hangId = hanging.json?.job_ids?.[0];
+  check(hanging.json?.jobs?.[0]?.status === 'running' && !!hangId, 'B7 spawn hanging job in ' + dirD + ' (id ' + hangId + ')');
   await sleep(400);
   const cancelled = await srv.call('dsh_worker_cancel', { job_id: hangId });
   check(cancelled.json?.status === 'cancelled', 'B7 cancel accepted (status cancelled)');
   let settledView = null;
-  for (let i = 0; i < 30; i++) {
-    const r = await srv.call('dsh_worker_result', { job_id: hangId, wait_seconds: 1 });
+  for (let i = 0; i < 100; i++) {
+    const r = await srv.call('dsh_worker_result', { job_id: hangId });
     if (r.json?.endedAt) { settledView = r.json; break; }
     await sleep(200);
   }
   check(!!settledView && settledView.status === 'cancelled', 'B7 cancelled job fully settled (endedAt set)');
   writeFileSync(modeFile, 'NORMAL');
-  const afterCancel = await srv.call('dsh_run_worker', { task: 'after cancel', worker: 'agy', cwd: dirD, timeout_seconds: 60 });
+  const afterCancel = await srv.call('dsh_swarm_worker', { task: 'after cancel', worker: 'agy', cwd: dirD, timeout_seconds: 60, wait: true });
   check(afterCancel.json?.status === 'done', 'B7 same-cwd dispatch succeeds after cancel (lock released)');
   srv.stop();
 }
@@ -354,19 +372,20 @@ sec('Phase B — bundled MCP server end-to-end with fake agy');
 {
   const delayFile = join(WORK, 'b8-delay'); writeFileSync(delayFile, '20000');
   const srv = await startServer({ FAKE_AGY_DELAY_FILE: delayFile });
-  const r = await srv.call('dsh_run_worker', { task: 'slow task', worker: 'agy', cwd: dirE, timeout_seconds: 2 });
+  const r = await srv.call('dsh_swarm_worker', { task: 'slow task', worker: 'agy', cwd: dirE, timeout_seconds: 2, wait: true });
   console.log('      B8 first (timed-out) dispatch response: ' + r.text.slice(0, 400));
   const id = r.json?.id;
   check(!!id && (r.json?.status === 'running' || r.json?.status === 'failed'), 'B8 dispatch started then hit the 2s deadline (id ' + id + ')');
   let settled = null;
-  for (let i = 0; i < 40; i++) {
-    const p = await srv.call('dsh_worker_result', { job_id: id, wait_seconds: 2 });
+  for (let i = 0; i < 100; i++) {
+    const p = await srv.call('dsh_worker_result', { job_id: id });
     if (p.json?.endedAt) { settled = p.json; break; }
+    await sleep(200);
   }
   check(!!settled && settled.status === 'failed' && settled.stopReason === 'timeout', 'B8 timed-out job settled failed/timeout',
     JSON.stringify({ status: settled?.status, stopReason: settled?.stopReason }));
   writeFileSync(delayFile, '200');
-  const again = await srv.call('dsh_run_worker', { task: 'after timeout', worker: 'agy', cwd: dirE, timeout_seconds: 60 });
+  const again = await srv.call('dsh_swarm_worker', { task: 'after timeout', worker: 'agy', cwd: dirE, timeout_seconds: 60, wait: true });
   check(again.json?.status === 'done', 'B8 same-cwd dispatch succeeds after the timeout settled (lock released)');
   srv.stop();
 }
@@ -431,36 +450,36 @@ async function startMockHub() {
   const mock = await startMockHub();
   const srv = await startServer({ DSH_CREW_HUB: mock.url });
 
-  const first = await srv.call('dsh_spawn_worker', { task: 'hub task', cwd: dirF });
-  const hubId = first.json?.id;
-  check(first.json?.status === 'running' && !!hubId, 'C1 hub spawn accepted (id ' + hubId + ')');
+  const first = await srv.call('dsh_swarm_worker', { task: 'hub task', cwd: dirF });
+  const hubId = first.json?.job_ids?.[0];
+  check(first.json?.jobs?.[0]?.status === 'running' && !!hubId, 'C1 hub spawn accepted (id ' + hubId + ')');
   const body0 = mock.state.spawnBodies[0] ?? {};
   check(body0.origin_chain?.length === 1 && body0.origin_chain?.[0]?.backend === 'hub' && body0.origin_chain?.[0]?.cwd === normalizeCwd(dirF)
       && body0.origin_depth === 1,
     'C1 hub spawn spec carries origin_chain + origin_depth', JSON.stringify({ origin_chain: body0.origin_chain, origin_depth: body0.origin_depth }));
-  check(first.json?.origin_depth === 1 && first.json?.origin_chain?.length === 1,
-    'C1 hub job view re-attached the origin client-side', JSON.stringify({ origin_depth: first.json?.origin_depth, origin_chain: first.json?.origin_chain }));
+  check(first.json?.jobs?.[0]?.origin_depth === 1 && first.json?.jobs?.[0]?.origin_chain?.length === 1,
+    'C1 hub job view re-attached the origin client-side', JSON.stringify({ origin_depth: first.json?.jobs?.[0]?.origin_depth, origin_chain: first.json?.jobs?.[0]?.origin_chain }));
 
-  const blocked = await srv.call('dsh_spawn_worker', { task: 'second hub task', cwd: dirF });
+  const blocked = await srv.call('dsh_swarm_worker', { task: 'second hub task', cwd: dirF });
   console.log('      C1 rejection response: ' + blocked.text.slice(0, 600));
   check(blocked.json?.rejected_by === 'cwd-lock' && blocked.json?.holder?.jobId === hubId && blocked.json?.holder?.backend === 'hub',
     'C1 second hub dispatch to the same cwd is rejected with holder info');
 
-  const resWhileRunning = await srv.call('dsh_worker_result', { job_id: hubId, wait_seconds: 0 });
+  const resWhileRunning = await srv.call('dsh_worker_result', { job_id: hubId });
   check(resWhileRunning.json?.status === 'running' && resWhileRunning.json?.origin_depth === 1,
     'C2 hub result view while running carries the origin');
 
   mock.state.jobs.get(hubId).status = 'done';
   mock.state.jobs.get(hubId).endedAt = new Date().toISOString();
-  const resDone = await srv.call('dsh_worker_result', { job_id: hubId, wait_seconds: 0 });
+  const resDone = await srv.call('dsh_worker_result', { job_id: hubId });
   check(resDone.json?.status === 'done', 'C2 mock hub settles the job');
 
   const st = await srv.call('dsh_worker_status', {});
   const locks = (st.json ?? []).filter((x) => x?.kind === 'cwd-lock');
   check(locks.length === 0, 'C2 dsh_worker_status purged the settled hub job lock');
 
-  const again = await srv.call('dsh_spawn_worker', { task: 'third hub task', cwd: dirF });
-  check(again.json?.status === 'running', 'C2 same-cwd hub dispatch succeeds after the holder settled');
+  const again = await srv.call('dsh_swarm_worker', { task: 'third hub task', cwd: dirF });
+  check(again.json?.jobs?.[0]?.status === 'running', 'C2 same-cwd hub dispatch succeeds after the holder settled');
 
   srv.stop();
   mock.close();

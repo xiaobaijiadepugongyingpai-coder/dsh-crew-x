@@ -572,10 +572,11 @@ test('a hub job that settled while the local lock was still held is evicted on t
 
     // 1. The predecessor exceeds its deadline and stays running on the hub, so
     //    this session keeps its cwd lock (that is correct: the job is live).
-    const first = await mcp.callTool('dsh_run_worker', {
+    const first = await mcp.callTool('dsh_swarm_worker', {
       task: 'predecessor that outlives the call',
       cwd: workspace,
       timeout_seconds: 1,
+      wait: true,
     });
     assert.equal(first.isError, false, first.text);
     assert.equal(first.payload.id, 'hub-lock-1');
@@ -590,7 +591,7 @@ test('a hub job that settled while the local lock was still held is evicted on t
     assert.equal(locks[0].holder.jobId, 'hub-lock-1');
     assert.equal(locks[0].holder.mode, 'hub');
 
-    const refused = await mcp.callTool('dsh_run_worker', { task: 'too early', cwd: workspace });
+    const refused = await mcp.callTool('dsh_swarm_worker', { task: 'too early', cwd: workspace, wait: true });
     assert.equal(refused.payload.rejected_by, 'cwd-lock', `a live holder must still be honoured: ${refused.text}`);
     assert.equal(refused.payload.holder?.jobId, 'hub-lock-1');
     assert.equal(stub.state.spawns.length, 1, 'the refused dispatch spawned nothing');
@@ -602,7 +603,7 @@ test('a hub job that settled while the local lock was still held is evicted on t
 
     // 4. The next same-cwd writer must get through: the probe finds the job
     //    settled, the stale entry is evicted, and the acquire is retried.
-    const healed = await mcp.callTool('dsh_run_worker', { task: 'same cwd, after settle', cwd: workspace });
+    const healed = await mcp.callTool('dsh_swarm_worker', { task: 'same cwd, after settle', cwd: workspace, wait: true });
     assert.equal(healed.payload.rejected_by, undefined, `the stale lock must not refuse this dispatch: ${healed.text}`);
     assert.equal(healed.isError, false, healed.text);
     assert.equal(healed.payload.id, 'hub-done-2');
@@ -639,7 +640,7 @@ test('a hub.get network failure does not leave the cwd locked forever', async ()
 
     // 1. The dispatch fails: the hub accepted the spawn, then the connection for
     //    the wait was cut. (A thrown tool error is what an MCP caller sees.)
-    const broken = await mcp.callTool('dsh_run_worker', { task: 'wait on a dead hub', cwd: workspace, timeout_seconds: 1 });
+    const broken = await mcp.callTool('dsh_swarm_worker', { task: 'wait on a dead hub', cwd: workspace, timeout_seconds: 1, wait: true });
     assert.equal(broken.isError, true, `expected the transport failure to surface, got ${broken.text}`);
     assert.equal(stub.state.spawns.length, 1);
     // The failure was a READ failure: the spawn itself had answered.
@@ -654,7 +655,7 @@ test('a hub.get network failure does not leave the cwd locked forever', async ()
     //    probed hub-net-1, that probe would have failed, and the dispatch would
     //    have been refused with rejected_by: 'cwd-lock'.
     const probesAfterFailure = stub.state.gets.filter((g) => g.id === 'hub-net-1').length;
-    const next = await mcp.callTool('dsh_run_worker', { task: 'same cwd after the disconnect', cwd: workspace });
+    const next = await mcp.callTool('dsh_swarm_worker', { task: 'same cwd after the disconnect', cwd: workspace, wait: true });
     assert.equal(next.payload.rejected_by, undefined, `a freed cwd must accept the next dispatch: ${next.text}`);
     assert.equal(next.isError, false, next.text);
     assert.equal(next.payload.id, 'hub-net-2');
@@ -670,7 +671,7 @@ test('a hub.get network failure does not leave the cwd locked forever', async ()
 
     // 3. And the cwd is not pinned afterwards either: the settled follow-up
     //    released its own lock, so a third dispatch is admitted.
-    const third = await mcp.callTool('dsh_run_worker', { task: 'third dispatch', cwd: workspace });
+    const third = await mcp.callTool('dsh_swarm_worker', { task: 'third dispatch', cwd: workspace, wait: true });
     assert.equal(third.payload.rejected_by, undefined, `the cwd must stay usable: ${third.text}`);
     assert.equal(third.payload.status, 'done');
     assert.equal(stub.state.spawns.length, 3);
@@ -702,10 +703,11 @@ test('dsh_worker_status preserves hub cwd-locks when the hub is unreachable', as
     await mcp.callTool('dsh_worker_config', { mode: 'hub' });
 
     // 1. Spawn a job that remains running past timeout_seconds so the MCP server keeps its cwd-lock.
-    const first = await mcp.callTool('dsh_run_worker', {
+    const first = await mcp.callTool('dsh_swarm_worker', {
       task: 'long running writer',
       cwd: workspace,
       timeout_seconds: 1,
+      wait: true,
     });
     assert.equal(first.isError, false, first.text);
     assert.equal(first.payload.id, 'hub-down-1');

@@ -104,7 +104,8 @@ test('running MCP server picks up live config.json edits while preserving explic
   });
   const callTool = async (name, args) => {
     const res = await rpc('tools/call', { name, arguments: args });
-    return JSON.parse(res.content[0].text);
+    const raw = res.content[0].text;
+    return JSON.parse(raw);
   };
 
   try {
@@ -129,12 +130,12 @@ test('running MCP server picks up live config.json edits while preserving explic
     assert.equal(updatedCfg.preset_flash, 'default');
     assert.equal(updatedCfg.persistent_sessions, true);
 
-    await callTool('dsh_spawn_worker', { task: 'test flash dispatch', tier: 'flash', cwd: workDir });
+    await callTool('dsh_swarm_worker', { task: 'test flash dispatch', tier: 'flash', cwd: workDir });
     assert.equal(spawnedPayloads[0].preset, 'default');
 
     // Explicit session override wins over disk config until reset
     await callTool('dsh_worker_config', { preset_flash: 'custom-override' });
-    await callTool('dsh_spawn_worker', { task: 'test overridden dispatch', tier: 'flash', cwd: workDir, allow_concurrent_cwd: true, permission: 'read-only' });
+    await callTool('dsh_swarm_worker', { task: 'test overridden dispatch', tier: 'flash', cwd: workDir, allow_concurrent_cwd: true, permission: 'read-only' });
     assert.equal(spawnedPayloads[1].preset, 'custom-override');
 
     const afterReset = await callTool('dsh_worker_config', { reset: true });

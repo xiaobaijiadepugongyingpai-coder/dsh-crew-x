@@ -348,7 +348,7 @@ test('turn 1 creates and turn 2 reuses the SAME session, sending NO preset key',
   await withStack(async ({ hub, mcp }) => {
     await mcp.callTool('dsh_worker_config', { persistent_sessions: true, mode: 'hub' });
 
-    const first = await mcp.callTool('dsh_run_worker', {
+    const first = await mcp.callTool('dsh_swarm_worker', {
       task: 'turn one',
       cwd: ISOLATED_HOME,
       persistent: true,
@@ -367,7 +367,7 @@ test('turn 1 creates and turn 2 reuses the SAME session, sending NO preset key',
     assert.equal(spawnBody.cwd, spawnBody.cwd.trim());
 
     // Turn 2: switch tier, name NO preset -> must inherit, not overwrite.
-    const second = await mcp.callTool('dsh_run_worker', {
+    const second = await mcp.callTool('dsh_swarm_worker', {
       task: 'turn two',
       cwd: ISOLATED_HOME,
       session_id: sessionId,
@@ -403,7 +403,7 @@ test('a concurrent turn gets the real 409 SESSION_BUSY as MCP code, then the ses
 
     // Hold turn 1 open so a second turn finds the session `running`.
     const release = hub.fake.holdTurns();
-    const firstPromise = mcp.callTool('dsh_run_worker', {
+    const firstPromise = mcp.callTool('dsh_swarm_worker', {
       task: 'turn one (held)',
       cwd: ISOLATED_HOME,
       persistent: true,
@@ -429,7 +429,7 @@ test('a concurrent turn gets the real 409 SESSION_BUSY as MCP code, then the ses
     // surfacing as `code` on the MCP payload. `allow_concurrent_cwd` (read-only)
     // deliberately skips the MCP-side advisory cwd lock — that lock would refuse
     // first, and this test is about the HUB's 409, not the client-side guard.
-    const busy = await mcp.callTool('dsh_run_worker', {
+    const busy = await mcp.callTool('dsh_swarm_worker', {
       task: 'turn two (too early)',
       cwd: ISOLATED_HOME,
       session_id: sessionId,
@@ -448,7 +448,7 @@ test('a concurrent turn gets the real 409 SESSION_BUSY as MCP code, then the ses
 
     // The busy attempt must not have poisoned the record: one more turn works,
     // and it reuses the same handle.
-    const retried = await mcp.callTool('dsh_run_worker', {
+    const retried = await mcp.callTool('dsh_swarm_worker', {
       task: 'turn two (after settle)',
       cwd: ISOLATED_HOME,
       session_id: sessionId,
@@ -464,7 +464,7 @@ test('a concurrent turn gets the real 409 SESSION_BUSY as MCP code, then the ses
 test('an explicit differing preset is refused by the real hub as SESSION_PRESET_MISMATCH', async () => {
   await withStack(async ({ hub, mcp }) => {
     await mcp.callTool('dsh_worker_config', { persistent_sessions: true, mode: 'hub' });
-    const first = await mcp.callTool('dsh_run_worker', {
+    const first = await mcp.callTool('dsh_swarm_worker', {
       task: 'turn one',
       cwd: ISOLATED_HOME,
       persistent: true,
@@ -473,7 +473,7 @@ test('an explicit differing preset is refused by the real hub as SESSION_PRESET_
     assert.equal(first.isError, false, first.text);
     const sessionId = first.payload.session_id;
 
-    const conflict = await mcp.callTool('dsh_run_worker', {
+    const conflict = await mcp.callTool('dsh_swarm_worker', {
       task: 'turn two',
       cwd: ISOLATED_HOME,
       session_id: sessionId,
@@ -487,7 +487,7 @@ test('an explicit differing preset is refused by the real hub as SESSION_PRESET_
     assert.equal(turnRequest.body.preset, 'other-preset');
 
     // An explicit EQUAL preset is accepted: only a real difference is an error.
-    const same = await mcp.callTool('dsh_run_worker', {
+    const same = await mcp.callTool('dsh_swarm_worker', {
       task: 'turn two, same preset',
       cwd: ISOLATED_HOME,
       session_id: sessionId,
@@ -501,7 +501,7 @@ test('an explicit differing preset is refused by the real hub as SESSION_PRESET_
 test('a different cwd is refused by the real hub as SESSION_CWD_MISMATCH', async () => {
   await withStack(async ({ hub, mcp }) => {
     await mcp.callTool('dsh_worker_config', { persistent_sessions: true, mode: 'hub' });
-    const first = await mcp.callTool('dsh_run_worker', {
+    const first = await mcp.callTool('dsh_swarm_worker', {
       task: 'turn one',
       cwd: ISOLATED_HOME,
       persistent: true,
@@ -511,7 +511,7 @@ test('a different cwd is refused by the real hub as SESSION_CWD_MISMATCH', async
     // A different, real directory.
     const otherCwd = mkdtempSync(join(tmpdir(), 'dsh-crew-other-cwd-'));
     try {
-      const conflict = await mcp.callTool('dsh_run_worker', {
+      const conflict = await mcp.callTool('dsh_swarm_worker', {
         task: 'turn two',
         cwd: otherCwd,
         session_id: sessionId,
@@ -529,7 +529,7 @@ test('a different cwd is refused by the real hub as SESSION_CWD_MISMATCH', async
 test('dsh_session_close destroys the session, a later turn reports SESSION_CLOSED', async () => {
   await withStack(async ({ hub, mcp }) => {
     await mcp.callTool('dsh_worker_config', { persistent_sessions: true, mode: 'hub' });
-    const first = await mcp.callTool('dsh_run_worker', {
+    const first = await mcp.callTool('dsh_swarm_worker', {
       task: 'turn one',
       cwd: ISOLATED_HOME,
       persistent: true,
@@ -548,7 +548,7 @@ test('dsh_session_close destroys the session, a later turn reports SESSION_CLOSE
     assert.deepEqual(listed.sessions, []);
 
     // ...and the tombstone refuses a later turn instead of cold-starting.
-    const after = await mcp.callTool('dsh_run_worker', {
+    const after = await mcp.callTool('dsh_swarm_worker', {
       task: 'turn two',
       cwd: ISOLATED_HOME,
       session_id: sessionId,
@@ -600,7 +600,7 @@ test('timeout_seconds travels to the hub as the persistent turn watchdog budget'
     await mcp.callTool('dsh_worker_config', { persistent_sessions: true, mode: 'hub' });
 
     // 1. First turn (POST /jobs): a budget well above the old 30-minute cap.
-    const first = await mcp.callTool('dsh_run_worker', {
+    const first = await mcp.callTool('dsh_swarm_worker', {
       task: 'long turn', cwd: ISOLATED_HOME, persistent: true, timeout_seconds: 3600,
     });
     assert.equal(first.isError, false, first.text);
@@ -611,7 +611,7 @@ test('timeout_seconds travels to the hub as the persistent turn watchdog budget'
 
     // 2. Follow-up turn (POST /sessions/:id/turns): the budget follows the caller.
     const sessionId = first.payload.session_id;
-    const second = await mcp.callTool('dsh_run_worker', {
+    const second = await mcp.callTool('dsh_swarm_worker', {
       task: 'short turn', cwd: ISOLATED_HOME, session_id: sessionId, timeout_seconds: 60,
     });
     assert.equal(second.isError, false, second.text);
@@ -622,7 +622,7 @@ test('timeout_seconds travels to the hub as the persistent turn watchdog budget'
 
     // 3. An omitted timeout_seconds uses this session's default deadline, and the
     //    watchdog still gets a larger budget derived from it.
-    const third = await mcp.callTool('dsh_run_worker', { task: 'default budget', cwd: ISOLATED_HOME, session_id: sessionId });
+    const third = await mcp.callTool('dsh_swarm_worker', { task: 'default budget', cwd: ISOLATED_HOME, session_id: sessionId });
     assert.equal(third.isError, false, third.text);
     const thirdTurn = hub.received.filter((r) => /\/sessions\/[^/]+\/turns$/.test(r.path)).at(-1);
     const defaultTimeoutMs = 1800 * 1000; // GLOBAL_CONFIG_DEFAULTS.default_timeout_seconds
@@ -644,7 +644,7 @@ test('a timed-out persistent turn holds the cwd lock until dsh_worker_result obs
     await mcp.callTool('dsh_worker_config', { persistent_sessions: true, mode: 'hub' });
     const release = hub.fake.holdTurns();
 
-    const first = await mcp.callTool('dsh_run_worker', {
+    const first = await mcp.callTool('dsh_swarm_worker', {
       task: 'slow turn exceeding timeout',
       cwd: ISOLATED_HOME,
       persistent: true,
@@ -655,22 +655,28 @@ test('a timed-out persistent turn holds the cwd lock until dsh_worker_result obs
 
     // While the turn is still running on the hub, a second writer to the same
     // cwd must be refused by the advisory cwd lock.
-    const concurrentWrite = await mcp.callTool('dsh_run_worker', {
+    const concurrentWrite = await mcp.callTool('dsh_swarm_worker', {
       task: 'concurrent writer',
       cwd: ISOLATED_HOME,
     });
     assert.equal(concurrentWrite.payload.rejected_by, 'cwd-lock', `expected cwd-lock refusal, got ${concurrentWrite.text}`);
     assert.equal(concurrentWrite.payload.holder?.jobId, jobId);
 
-    // Let the turn finish and observe settlement through dsh_worker_result.
+    // Let the turn finish, then read its instantaneous settled state.
     release();
-    const settled = await mcp.callTool('dsh_worker_result', { job_id: jobId, wait_seconds: 10 });
+    let settled;
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      settled = await mcp.callTool('dsh_worker_result', { job_id: jobId });
+      if (settled.payload.status !== 'running') break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
     assert.equal(settled.payload.status, 'done', settled.text);
 
     // Once settled, the lock is released and another dispatch proceeds.
-    const next = await mcp.callTool('dsh_run_worker', {
+    const next = await mcp.callTool('dsh_swarm_worker', {
       task: 'after settle',
       cwd: ISOLATED_HOME,
+      wait: true,
     });
     assert.equal(next.payload.status, 'done', next.text);
   });
@@ -688,7 +694,7 @@ test('dsh_worker_cancel sends a JSON content-type and really cancels a running j
   // halves were each tested, and the wire between them was not.
   //
   // This test closes that gap for real: a hanging job is spawned through
-  // `dsh_spawn_worker`, then `dsh_worker_cancel` is called over stdio, and the
+  // `dsh_swarm_worker`, then `dsh_worker_cancel` is called over stdio, and the
   // assertions read the HTTP request the real hub actually received plus the
   // registry state it produced.
   await withStack(async ({ hub, mcp }) => {
@@ -696,7 +702,7 @@ test('dsh_worker_cancel sends a JSON content-type and really cancels a running j
 
     // Hold the turn open so the job is genuinely `running` when cancelled.
     const release = hub.fake.holdTurns();
-    const spawned = await mcp.callTool('dsh_spawn_worker', {
+    const spawned = await mcp.callTool('dsh_swarm_worker', {
       task: 'hang until cancelled',
       cwd: ISOLATED_HOME,
       permission: 'read-only',
@@ -704,7 +710,7 @@ test('dsh_worker_cancel sends a JSON content-type and really cancels a running j
     assert.equal(spawned.isError, false, spawned.text);
     const jobId = spawned.payload.id;
     assert.match(jobId, /^hub-/, `expected a hub job id, got ${spawned.text}`);
-    assert.equal(spawned.payload.status, 'running', 'the spawn worker returns a claim, not a result');
+    assert.equal(spawned.payload.job?.status, 'running', 'the swarm response contains a claim, not a result');
 
     try {
       const cancelled = await mcp.callTool('dsh_worker_cancel', { job_id: jobId });
@@ -768,16 +774,16 @@ test('every state-mutating POST the MCP layer sends declares a JSON content-type
     // (POST /sessions/:id/close), a one-shot spawn + cancel. `/worker-probe`
     // and `/proc-kill` need a live provider/process and are covered by their
     // own route tests; their client calls are asserted structurally below.
-    const first = await mcp.callTool('dsh_run_worker', { task: 'turn one', cwd: ISOLATED_HOME, persistent: true });
+    const first = await mcp.callTool('dsh_swarm_worker', { task: 'turn one', cwd: ISOLATED_HOME, persistent: true });
     assert.equal(first.isError, false, first.text);
     const sessionId = first.payload.session_id;
-    const second = await mcp.callTool('dsh_run_worker', { task: 'turn two', cwd: ISOLATED_HOME, session_id: sessionId });
+    const second = await mcp.callTool('dsh_swarm_worker', { task: 'turn two', cwd: ISOLATED_HOME, session_id: sessionId });
     assert.equal(second.isError, false, second.text);
     const closed = await mcp.callTool('dsh_session_close', { session_id: sessionId });
     assert.equal(closed.payload.closed, true, closed.text);
 
     const release = hub.fake.holdTurns();
-    const spawned = await mcp.callTool('dsh_spawn_worker', { task: 'cancel me', cwd: ISOLATED_HOME, permission: 'read-only' });
+    const spawned = await mcp.callTool('dsh_swarm_worker', { task: 'cancel me', cwd: ISOLATED_HOME, permission: 'read-only' });
     const cancelTarget = spawned.payload.id;
     try {
       await mcp.callTool('dsh_worker_cancel', { job_id: cancelTarget });

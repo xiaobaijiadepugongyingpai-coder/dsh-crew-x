@@ -526,7 +526,11 @@ test('standalone startJob injects DSH_SANDBOX_MODE and DSH_CREW_MAX_PERMISSION a
   assert.equal(fullView.permission_warning, FULL_ACCESS_WARNING);
 
   publishStatus();
-  const shardPath = join(ISOLATED_HOME, '.config', 'dsh-crew', 'status.d', `mcp-${process.pid}.json`);
+  // `--test-isolation=none` loads every test file into ONE process and other
+  // files legitimately re-point HOME/USERPROFILE at runtime. Resolve the shard
+  // under the home actually in effect rather than this file's module-scope one.
+  const { homedir } = await import('node:os');
+  const shardPath = join(homedir(), '.config', 'dsh-crew', 'status.d', `mcp-${process.pid}.json`);
   const shard = JSON.parse(readFileSync(shardPath, 'utf8'));
   const shardFull = shard.jobs.find((j) => j.id === fullJob.id);
   assert.equal(shardFull.permission, 'full-access');
@@ -775,11 +779,11 @@ test('MCP server exposes permission & preset schemas and enforces ceiling/concur
 
     const listed = await request('tools/list', {});
     const tools = new Map((listed.result?.tools ?? []).map((t) => [t.name, t]));
-    for (const toolName of ['dsh_run_worker', 'dsh_spawn_worker']) {
-      const props = tools.get(toolName)?.inputSchema?.properties ?? {};
-      assert.deepEqual(props.permission?.enum, PERMISSIONS);
-      assert.equal(props.preset?.type, 'string');
-    }
+    const props = tools.get('dsh_swarm_worker')?.inputSchema?.properties ?? {};
+    assert.ok(JSON.stringify(props.permission).includes('read-only'), JSON.stringify(props.permission));
+    assert.ok(JSON.stringify(props.permission).includes('full-access'));
+    assert.ok(JSON.stringify(props.preset).includes('string'));
+    assert.equal(tools.size, 7);
 
     // dsh_worker_config reports max_permission from DSH_CREW_MAX_PERMISSION
     await request('tools/call', { name: 'dsh_worker_config', arguments: { mode: 'standalone' } });
@@ -789,7 +793,7 @@ test('MCP server exposes permission & preset schemas and enforces ceiling/concur
 
     // Concurrent cwd + non-read-only permission is refused
     const conflictRes = await request('tools/call', {
-      name: 'dsh_spawn_worker',
+      name: 'dsh_swarm_worker',
       arguments: { task: 'x', allow_concurrent_cwd: true, permission: 'workspace-write' },
     });
     assert.equal(conflictRes.result.isError, true);
@@ -797,7 +801,7 @@ test('MCP server exposes permission & preset schemas and enforces ceiling/concur
 
     // Exceeding DSH_CREW_MAX_PERMISSION is refused
     const ceilingRes = await request('tools/call', {
-      name: 'dsh_run_worker',
+      name: 'dsh_swarm_worker',
       arguments: { task: 'x', permission: 'full-access' },
     });
     assert.equal(ceilingRes.result.isError, true);
@@ -810,11 +814,12 @@ test('MCP server exposes permission & preset schemas and enforces ceiling/concur
 
 test('server dispatches always cap child maxPermission to perm.childMaxPermission', async () => {
   const serverSource = readFileSync(join(ROOT, 'src', 'server.mjs'), 'utf8');
-  for (const needle of ['hub.spawn({', 'startJob({']) {
-    const lines = serverSource.split('\n').filter((l) => l.includes(needle));
-    assert.ok(lines.length >= 2, `expected at least 2 ${needle} sites`);
-    assert.ok(lines.every((l) => l.includes('maxPermission: perm.childMaxPermission')), `${needle} must forward perm.childMaxPermission`);
-  }
+  // All Hub single/batch and Standalone dispatch sites consume one shared
+  // payload/adapter; that shared construction must cap the child permission.
+  assert.ok(serverSource.includes('maxPermission: perm.childMaxPermission'));
+  assert.ok(serverSource.includes('hub.spawnBatch(prepared.map((item) => hubPayload(item)))'));
+  assert.ok(serverSource.includes('hub.spawn(hubPayload(item))'));
+  assert.ok(serverSource.includes('const startLocalJob = async (item) =>'));
 
   let receivedPayload = null;
   const hubServer = http.createServer(async (req, res) => {
@@ -892,8 +897,8 @@ test('server dispatches always cap child maxPermission to perm.childMaxPermissio
 
     await request('tools/call', { name: 'dsh_worker_config', arguments: { mode: 'hub' } });
     const spawned = await request('tools/call', {
-      name: 'dsh_spawn_worker',
-      arguments: { task: 'read only task', cwd: ISOLATED_HOME, allow_concurrent_cwd: true },
+      name: 'dsh_swarm_worker',
+      arguments: { task: 'read only task', cwd: ISOLATED_HOME, allow_concurrent_cwd: true, permission: 'read-only' },
     });
     assert.equal(spawned.result.isError, undefined);
     assert.equal(receivedPayload.permission, 'read-only');

@@ -21,10 +21,9 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const EXPECTED_TOOLS = [
-  'dsh_run_worker',
+  'dsh_swarm_worker',
   'dsh_worker_config',
   'dsh_worker_probe',
-  'dsh_spawn_worker',
   'dsh_worker_status',
   'dsh_worker_result',
   'dsh_worker_cancel',

@@ -213,14 +213,14 @@ function codeOf(payload) {
 
 // ---------- 1. tool surface ----------
 
-test('tools/list advertises dsh_session_close and the persistent args only on dsh_run_worker', async () => {
+test('tools/list advertises dsh_session_close and the persistent args only on dsh_swarm_worker', async () => {
   const { request, stop } = await startServer();
   try {
     const listed = await request('tools/list', {});
     const tools = new Map((listed.result?.tools ?? []).map((t) => [t.name, t]));
 
     assert.ok(tools.has('dsh_session_close'), 'dsh_session_close must be registered');
-    assert.equal(tools.size, 8, `expected 8 tools, got ${[...tools.keys()].join(', ')}`);
+    assert.equal(tools.size, 7, `expected 7 tools, got ${[...tools.keys()].join(', ')}`);
 
     const closeProps = tools.get('dsh_session_close').inputSchema.properties ?? {};
     assert.deepEqual(Object.keys(closeProps), ['session_id']);
@@ -230,14 +230,16 @@ test('tools/list advertises dsh_session_close and the persistent args only on ds
       'session_id must be required on dsh_session_close',
     );
 
-    const runProps = tools.get('dsh_run_worker').inputSchema.properties ?? {};
-    assert.equal(runProps.persistent?.type, 'boolean', 'dsh_run_worker must expose persistent');
-    assert.equal(runProps.session_id?.type, 'string', 'dsh_run_worker must expose session_id');
+    const runProps = tools.get('dsh_swarm_worker').inputSchema.properties ?? {};
+    assert.equal(runProps.persistent?.type, 'boolean', 'dsh_swarm_worker must expose persistent');
+    assert.equal(runProps.session_id?.type, 'string', 'dsh_swarm_worker must expose session_id');
 
-    // The async fan-out tool stays a pure one-shot surface: no persistent args.
-    const spawnProps = tools.get('dsh_spawn_worker').inputSchema.properties ?? {};
-    assert.equal(spawnProps.persistent, undefined, 'dsh_spawn_worker must NOT expose persistent');
-    assert.equal(spawnProps.session_id, undefined, 'dsh_spawn_worker must NOT expose session_id');
+    // The unified surface exposes both one-shot and persistent arguments.
+    const spawnProps = tools.get('dsh_swarm_worker').inputSchema.properties ?? {};
+    assert.equal(spawnProps.persistent?.type, 'boolean');
+    assert.equal(spawnProps.session_id?.type, 'string');
+    assert.ok(JSON.stringify(spawnProps.wait).includes('boolean'));
+    assert.ok(JSON.stringify(spawnProps.tasks).includes('array'));
 
     // dsh_worker_config gained the feature flag.
     const cfgProps = tools.get('dsh_worker_config').inputSchema.properties ?? {};
@@ -269,11 +271,11 @@ test('PERSISTENT_SESSIONS_DISABLED while the feature flag is off', async () => {
   try {
     // The flag is off by default, so the refusal must land before the hub is
     // even probed (there is no hub in this test at all).
-    const first = await callTool('dsh_run_worker', { task: 'x', persistent: true });
+    const first = await callTool('dsh_swarm_worker', { task: 'x', persistent: true });
     assert.equal(codeOf(first.payload), 'PERSISTENT_SESSIONS_DISABLED');
     assert.match(first.text, /persistent sessions are disabled/);
 
-    const followup = await callTool('dsh_run_worker', { task: 'x', session_id: 'session-abc' });
+    const followup = await callTool('dsh_swarm_worker', { task: 'x', session_id: 'session-abc' });
     assert.equal(codeOf(followup.payload), 'PERSISTENT_SESSIONS_DISABLED');
 
     const close = await callTool('dsh_session_close', { session_id: 'session-abc' });
@@ -287,7 +289,7 @@ test('INVALID_PERSISTENT_ARGS when both persistent:true and session_id are passe
   const { callTool, stop } = await startServer();
   try {
     await callTool('dsh_worker_config', { persistent_sessions: true });
-    const res = await callTool('dsh_run_worker', {
+    const res = await callTool('dsh_swarm_worker', {
       task: 'x',
       persistent: true,
       session_id: 'session-abc',
@@ -303,7 +305,7 @@ test('PERSISTENT_CLI_UNSUPPORTED for an external CLI worker', async () => {
   const { callTool, stop } = await startServer();
   try {
     await callTool('dsh_worker_config', { persistent_sessions: true });
-    const res = await callTool('dsh_run_worker', {
+    const res = await callTool('dsh_swarm_worker', {
       task: 'x',
       worker: 'agy',
       persistent: true,
@@ -311,7 +313,7 @@ test('PERSISTENT_CLI_UNSUPPORTED for an external CLI worker', async () => {
     assert.equal(codeOf(res.payload), 'PERSISTENT_CLI_UNSUPPORTED');
 
     // A follow-up turn on the CLI path is refused the same way.
-    const followup = await callTool('dsh_run_worker', { task: 'x', worker: 'agy', session_id: 'session-abc' });
+    const followup = await callTool('dsh_swarm_worker', { task: 'x', worker: 'agy', session_id: 'session-abc' });
     assert.equal(codeOf(followup.payload), 'PERSISTENT_CLI_UNSUPPORTED');
   } finally {
     await stop();
@@ -324,7 +326,7 @@ test('PERSISTENT_STANDALONE_UNSUPPORTED when the hub is unreachable', async () =
   const { callTool, stop } = await startServer({ stubPort: deadPort });
   try {
     await callTool('dsh_worker_config', { persistent_sessions: true, mode: 'auto' });
-    const res = await callTool('dsh_run_worker', { task: 'x', persistent: true });
+    const res = await callTool('dsh_swarm_worker', { task: 'x', persistent: true });
     assert.equal(codeOf(res.payload), 'PERSISTENT_STANDALONE_UNSUPPORTED');
     assert.match(res.text, /DSH hub/);
   } finally {
@@ -336,7 +338,7 @@ test('PERSISTENT_STANDALONE_UNSUPPORTED when mode is explicitly standalone', asy
   const { callTool, stop } = await startServer();
   try {
     await callTool('dsh_worker_config', { persistent_sessions: true, mode: 'standalone' });
-    const res = await callTool('dsh_run_worker', { task: 'x', persistent: true });
+    const res = await callTool('dsh_swarm_worker', { task: 'x', persistent: true });
     assert.equal(codeOf(res.payload), 'PERSISTENT_STANDALONE_UNSUPPORTED');
   } finally {
     await stop();
@@ -349,7 +351,7 @@ test('persistent:false alone is a one-shot dispatch, not a feature-flag error', 
   // (here: no hub and no local runtime), never PERSISTENT_SESSIONS_DISABLED.
   const { callTool, stop } = await startServer();
   try {
-    const res = await callTool('dsh_run_worker', { task: 'x', persistent: false });
+    const res = await callTool('dsh_swarm_worker', { task: 'x', persistent: false });
     assert.notEqual(codeOf(res.payload), 'PERSISTENT_SESSIONS_DISABLED');
   } finally {
     await stop();
@@ -362,7 +364,7 @@ test('an empty or blank session_id is an argument error, never a silent one-shot
     // 1. Flag OFF: an empty session_id is still a persistent-mode request, so the
     //    feature-flag refusal wins (it is checked before the argument shape).
     for (const blank of ['', '   ']) {
-      const off = await callTool('dsh_run_worker', { task: 'x', session_id: blank });
+      const off = await callTool('dsh_swarm_worker', { task: 'x', session_id: blank });
       assert.equal(codeOf(off.payload), 'PERSISTENT_SESSIONS_DISABLED', `session_id=${JSON.stringify(blank)} with the flag off`);
       const offClose = await callTool('dsh_session_close', { session_id: blank });
       assert.equal(codeOf(offClose.payload), 'PERSISTENT_SESSIONS_DISABLED', 'close checks the flag before the argument');
@@ -373,14 +375,14 @@ test('an empty or blank session_id is an argument error, never a silent one-shot
     //    believes it continued its session.
     await callTool('dsh_worker_config', { persistent_sessions: true, mode: 'hub' });
     for (const blank of ['', '   ']) {
-      const res = await callTool('dsh_run_worker', { task: 'x', session_id: blank });
+      const res = await callTool('dsh_swarm_worker', { task: 'x', session_id: blank });
       assert.equal(codeOf(res.payload), 'INVALID_PERSISTENT_ARGS', `session_id=${JSON.stringify(blank)} must be refused`);
       assert.equal(res.payload.status, undefined, 'a refusal is not a job view');
       assert.doesNotMatch(res.text, /"done"/, 'must never come back as a completed dispatch');
     }
 
     // 3. `persistent: true` plus a blank session_id is the same contradiction.
-    const both = await callTool('dsh_run_worker', { task: 'x', persistent: true, session_id: '' });
+    const both = await callTool('dsh_swarm_worker', { task: 'x', persistent: true, session_id: '' });
     assert.equal(codeOf(both.payload), 'INVALID_PERSISTENT_ARGS');
 
     // 4. A blank id on close, flag on, is an argument error (after the flag check).
@@ -401,7 +403,7 @@ test('first turn creates the session, returns session_id, and dsh_session_close 
   try {
     await callTool('dsh_worker_config', { persistent_sessions: true, mode: 'hub' });
 
-    const first = await callTool('dsh_run_worker', {
+    const first = await callTool('dsh_swarm_worker', {
       task: 'first turn',
       cwd: ISOLATED_HOME,
       persistent: true,
@@ -439,11 +441,11 @@ test('a follow-up turn with NO preset does not send a resolved default preset', 
       preset_pro: 'auditor-pro',
     });
 
-    const first = await callTool('dsh_run_worker', { task: 'turn one', cwd: ISOLATED_HOME, persistent: true });
+    const first = await callTool('dsh_swarm_worker', { task: 'turn one', cwd: ISOLATED_HOME, persistent: true });
     // The creating turn DOES lock a preset, so the default is expected there.
     assert.equal(state.spawns[0].preset, 'auditor-flash', 'the first turn locks the resolved default preset');
 
-    const second = await callTool('dsh_run_worker', {
+    const second = await callTool('dsh_swarm_worker', {
       task: 'turn two',
       cwd: ISOLATED_HOME,
       session_id: first.payload.session_id,
@@ -493,9 +495,9 @@ test('an explicit differing preset on a follow-up surfaces SESSION_PRESET_MISMAT
   const { callTool, stop } = await startServer({ stubPort: port });
   try {
     await callTool('dsh_worker_config', { persistent_sessions: true, mode: 'hub', preset_flash: 'auditor-flash' });
-    const first = await callTool('dsh_run_worker', { task: 'turn one', cwd: ISOLATED_HOME, persistent: true });
+    const first = await callTool('dsh_swarm_worker', { task: 'turn one', cwd: ISOLATED_HOME, persistent: true });
 
-    const conflict = await callTool('dsh_run_worker', {
+    const conflict = await callTool('dsh_swarm_worker', {
       task: 'turn two',
       cwd: ISOLATED_HOME,
       session_id: first.payload.session_id,
@@ -540,7 +542,7 @@ test('a failed persistent flash turn is NOT retried on pro', async () => {
       escalate_on_failure: true,
       tier_policy: 'auto',
     });
-    const res = await callTool('dsh_run_worker', {
+    const res = await callTool('dsh_swarm_worker', {
       task: 'will fail',
       cwd: ISOLATED_HOME,
       persistent: true,
@@ -597,11 +599,11 @@ test('src stays free of @deepseek-ai imports for the persistent-session modules'
   assert.ok(client.includes('MAX_POLL_SLICE_SECONDS = 60'));
 });
 
-// ---------- 4. dsh_spawn_worker REFUSES persistent arguments ----------
+// ---------- 4. dsh_swarm_worker REFUSES persistent arguments ----------
 
 // DEFECT (live Antigravity + DSH hub run, all suites green): the design assumed
 // zod would reject an undeclared `persistent`, but zod's default object
-// behaviour STRIPS unknown keys. `dsh_spawn_worker({ task, persistent: true })`
+// behaviour STRIPS unknown keys. `dsh_swarm_worker({ task, persistent: true })`
 // therefore ran a one-shot task with persistent: false and returned no error, so
 // a caller that believed it had opened a reusable session only found out turns
 // later. Async fan-out can never host a reusable session, so the honest answer
@@ -609,10 +611,10 @@ test('src stays free of @deepseek-ai imports for the persistent-session modules'
 //
 // These tests drive the real src/server.mjs over stdio, so they observe exactly
 // what an MCP caller observes.
-test('dsh_spawn_worker refuses persistent/session_id with PERSISTENT_ASYNC_UNSUPPORTED', async () => {
+test('dsh_swarm_worker refuses persistent/session_id with PERSISTENT_ASYNC_UNSUPPORTED', async () => {
   const { callTool, stop } = await startServer();
   try {
-    // Presence is the signal, matching how dsh_run_worker treats a supplied
+    // Presence is the signal, matching how dsh_swarm_worker treats a supplied
     // session_id: `persistent: false` and `session_id: ""` are still a caller
     // asking for something this tool cannot provide, and answering "fine, I
     // dropped it" is precisely the defect.
@@ -625,44 +627,47 @@ test('dsh_spawn_worker refuses persistent/session_id with PERSISTENT_ASYNC_UNSUP
       [{ persistent: false, session_id: '' }, 'both together, falsy'],
     ];
     for (const [extra, label] of cases) {
-      const r = await callTool('dsh_spawn_worker', { task: 'ok', ...extra });
+      const r = await callTool('dsh_swarm_worker', { task: 'ok', wait: false, ...extra });
       const code = r.payload.code ?? r.payload.error_code ?? null;
       assert.equal(code, 'PERSISTENT_ASYNC_UNSUPPORTED', `${label} must be refused with the stable code, got ${r.text}`);
       // An explicit refusal, not a generic MCP validation error, and never a
       // job view: a caller must not be able to mistake this for a dispatch.
       assert.equal(r.payload.id, undefined, `${label}: a refusal must not return a job id (${r.text})`);
       assert.equal(r.payload.status, undefined, `${label}: a refusal must not return a job status`);
-      assert.match(String(r.payload.error), /dsh_run_worker/, `${label}: the refusal names the tool that CAN do it`);
+      assert.match(String(r.payload.error), /dsh_swarm_worker/, `${label}: the refusal names the tool that CAN do it`);
     }
   } finally {
     await stop();
   }
 });
 
-test('tools/list still hides persistent/session_id on dsh_spawn_worker after the refusal change', async () => {
+test('tools/list exposes persistence only on the unified dispatch tool', async () => {
   const { request, stop } = await startServer();
   try {
     const listed = await request('tools/list', {});
-    const spawnProps = new Map((listed.result?.tools ?? []).map((t) => [t.name, t])).get('dsh_spawn_worker').inputSchema.properties ?? {};
-    assert.equal(spawnProps.persistent, undefined, 'dsh_spawn_worker must NOT advertise persistent');
-    assert.equal(spawnProps.session_id, undefined, 'dsh_spawn_worker must NOT advertise session_id');
-    // The declared one-shot arguments are untouched by the parse-behaviour swap.
-    for (const key of ['task', 'tier', 'effort', 'worker', 'cwd', 'allow_concurrent_cwd', 'permission', 'preset']) {
-      assert.ok(spawnProps[key] !== undefined, `dsh_spawn_worker must still advertise ${key}`);
+    const tools = new Map((listed.result?.tools ?? []).map((t) => [t.name, t]));
+    const props = tools.get('dsh_swarm_worker').inputSchema.properties ?? {};
+    assert.equal(props.persistent?.type, 'boolean');
+    assert.equal(props.session_id?.type, 'string');
+    assert.ok(JSON.stringify(props.wait).includes('boolean'));
+    for (const key of ['task', 'tasks', 'tier', 'effort', 'worker', 'cwd', 'allow_concurrent_cwd', 'permission', 'preset']) {
+      assert.ok(props[key] !== undefined, `dsh_swarm_worker must advertise ${key}`);
     }
+    const resultProps = tools.get('dsh_worker_result').inputSchema.properties ?? {};
+    assert.equal(resultProps.wait_seconds, undefined);
   } finally {
     await stop();
   }
 });
 
-test('a dsh_spawn_worker call with NEITHER persistent param still dispatches one-shot', async () => {
+test('a dsh_swarm_worker call with NEITHER persistent param still dispatches one-shot', async () => {
   const { server } = makeStubHub();
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
   const { callTool, stop } = await startServer({ stubPort: port });
   try {
     await callTool('dsh_worker_config', { mode: 'hub' });
-    const spawned = await callTool('dsh_spawn_worker', { task: 'ordinary fan-out', cwd: ISOLATED_HOME });
+    const spawned = await callTool('dsh_swarm_worker', { task: 'ordinary fan-out', cwd: ISOLATED_HOME });
     // The refusal must not have cost the ordinary path: no code, and a real job.
     assert.equal(spawned.payload.code, undefined, spawned.text);
     assert.equal(spawned.payload.id, 'hub-p1', spawned.text);

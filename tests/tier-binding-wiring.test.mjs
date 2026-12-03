@@ -18,18 +18,18 @@ const server = read('src/server.mjs');
 const hub = read('src/hub/index.mjs');
 const jobs = read('src/jobs.mjs');
 
-/** Every line that opens this call must also pass the binding. */
-function callSitesCarryBinding(source, needle) {
-  const lines = source.split('\n').filter((l) => l.includes(needle));
-  return lines.length > 0 && lines.every((l) => l.includes('bindingForTier'));
-}
-
-test('every hub dispatch carries the tier binding', () => {
-  assert.ok(callSitesCarryBinding(server, 'hub.spawn({'));
+test('the shared hub and batch payload carries the validated tier binding', () => {
+  assert.ok(server.includes('binding = bindingForTier(tier)'));
+  assert.ok(server.includes('isBindingAllowed(binding, globalConfig)'));
+  assert.ok(server.includes('...item.binding,'));
+  assert.ok(server.includes('hub.spawnBatch(prepared.map((item) => hubPayload(item)))'));
+  assert.ok(server.includes('hub.spawn(hubPayload(item))'));
 });
 
-test('every standalone dispatch carries the tier binding', () => {
-  assert.ok(callSitesCarryBinding(server, 'startJob({'));
+test('standalone dispatch carries the same validated binding', () => {
+  assert.ok(server.includes('startJob({'));
+  assert.ok(server.includes('...item.binding'));
+  assert.ok(server.includes('binding = bindingForTier(tier)'));
 });
 
 test('the hub no longer keeps its own tier -> model table', () => {

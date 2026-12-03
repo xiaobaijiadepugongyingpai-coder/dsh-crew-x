@@ -14,7 +14,14 @@ import { detectOrchestrator } from './process-info.mjs';
 import { procAlive } from './proc-kill.mjs';
 import { PERMISSIONS, resolveWorkerPermission, resolveEffectivePreset, readMaxPermission } from './permission-policy.mjs';
 import { appendSummaryContract } from './summary-parser.mjs';
-import { offloadWorkerResult } from './result-offload.mjs';
+import {
+  DEFAULT_INLINE_MAX_CHARS,
+  PARTIAL_RESULT_PREVIEW_LIMIT,
+  offloadWorkerResult,
+  resolveOffloadLimits,
+  shouldOffloadResult,
+} from './result-offload.mjs';
+import { fileURLToPath } from 'node:url';
 
 const server = new McpServer({ name: 'dsh-crew-x', version: '0.2.3' });
 
@@ -44,7 +51,14 @@ const inlineMaxCharsSchema = z.number().int().min(-1).optional().describe('Inlin
 // explicit per-session overrides from `dsh_worker_config` on top, so panel
 // edits take effect immediately without restarting the host IDE.
 import { readGlobalConfig } from './install/install.mjs';
-import { describeBindings, resolveTierBinding } from './tier-binding.mjs';
+import {
+  TIERS,
+  configuredBindings,
+  describeBindings,
+  formatAllowedBindings,
+  isBindingAllowed,
+  resolveTierBinding,
+} from './tier-binding.mjs';
 
 const sessionOverrides = Object.create(null);
 
@@ -143,6 +157,29 @@ function finalizeWorkerResult(view, { inline_limit, inline_max_chars, full_reply
     }
     now = new Date();
     settledReportTimestamps.set(dirKey, now);
+  }
+  // Hub settlement already parsed the summary and wrote the report. Reuse those
+  // exact artifacts: a second offload here would mint a second timestamped file.
+  if (typeof view.report_path === 'string' && view.report_path.trim() !== '') {
+    const out = { ...view };
+    const rawResult = typeof view.result === 'string' ? view.result : (view.result == null ? '' : String(view.result));
+    if (full_reply === true || effectiveInlineMaxChars === -1) return out;
+    if (view.status === 'done') {
+      if (shouldOffloadResult({ result: rawResult, tokens: view.tokens, inlineLimit: inline_limit, inlineMaxChars: effectiveInlineMaxChars, fullReply: full_reply })) {
+        delete out.result;
+      }
+      return out;
+    }
+    let positiveCharCap;
+    if (effectiveInlineMaxChars > 0) positiveCharCap = effectiveInlineMaxChars;
+    else if (effectiveInlineMaxChars === 0) positiveCharCap = DEFAULT_INLINE_MAX_CHARS;
+    else if (inline_limit !== undefined && inline_limit !== null) positiveCharCap = resolveOffloadLimits(inline_limit).charLimit;
+    else positiveCharCap = DEFAULT_INLINE_MAX_CHARS;
+    const previewCap = Math.min(positiveCharCap, PARTIAL_RESULT_PREVIEW_LIMIT);
+    if (typeof out.result === 'string' && out.result.length > previewCap) {
+      out.result = `${out.result.slice(0, previewCap)}… [truncated; see report_path / report_index]`;
+    }
+    return out;
   }
   return offloadWorkerResult(view, {
     inlineLimit: inline_limit,
@@ -316,12 +353,9 @@ const PERSISTENT_SESSIONS_DISABLED = 'persistent sessions are disabled: turn the
 const INVALID_PERSISTENT_ARGS = 'invalid persistent arguments: pass EITHER persistent: true for the first turn (which creates the session) OR a non-empty session_id for later turns, never both, and never an empty session_id — an empty id is a resumption request with nothing to resume, so it is refused instead of quietly running a cold one-shot task.';
 const PERSISTENT_CLI_UNSUPPORTED = 'persistent sessions are not supported for external CLI workers (worker=...): those run a one-shot CLI process with no DSH session to reuse. Omit worker= or leave persistent/session_id unset.';
 const PERSISTENT_STANDALONE_UNSUPPORTED = 'persistent sessions need the DSH hub, which is not reachable (this dispatch would fall back to standalone). Start DSH, set mode: "hub" via dsh_worker_config, or use a one-shot dispatch.';
-// dsh_spawn_worker is async fan-out and can never host a reusable session, so
-// these two arguments are REFUSED rather than stripped. Silently dropping them
-// (zod's default for undeclared keys) ran a one-shot job while the caller
-// believed it had opened a reusable session — a live Antigravity + DSH hub run
-// found exactly that. Use dsh_run_worker (blocking) when you need persistence.
-const PERSISTENT_ASYNC_UNSUPPORTED = 'persistent sessions are not supported on dsh_spawn_worker: that tool is async fan-out and always runs a one-shot task, so a requested session would be unusable. Pass neither persistent nor session_id here, or use dsh_run_worker (blocking) with persistent: true for a reusable session.';
+// Async fan-out cannot host a reusable session. Presence, not truthiness, is
+// checked so persistent:false / session_id:"" can never be silently discarded.
+const PERSISTENT_ASYNC_UNSUPPORTED = 'persistent sessions are not supported with wait:false: async fan-out always runs one-shot tasks, so a requested session would be unusable. Omit persistent/session_id, or use dsh_swarm_worker with wait:true and persistent:true for a reusable session.';
 
 /** A refusal that carries its machine-readable code next to the prose. */
 function codedRefusal(message, code) {
@@ -374,6 +408,45 @@ function checkPersistentArgs({ persistent, sessionIdArg, sessionId }) {
   return null;
 }
 
+const MAX_POLL_SLICE_SECONDS = 60;
+const WATCH_SCRIPT = fileURLToPath(new URL('../scripts/dsh-watch.mjs', import.meta.url));
+
+function modelNotAllowedRefusal(binding, globalConfig, extra = {}) {
+  const allowed = configuredBindings(globalConfig);
+  return {
+    error: `model route ${binding?.provider ?? '(none)'}/${binding?.model ?? '(none)'} is not configured for dsh-crew-x workers; allowed routes: ${formatAllowedBindings(globalConfig).join(', ') || '(none)'}`,
+    code: 'MODEL_NOT_ALLOWED',
+    requested: binding,
+    allowed_bindings: allowed,
+    ...extra,
+  };
+}
+
+function watchCommand(ids) {
+  const script = /[\s"]/u.test(WATCH_SCRIPT) ? `"${WATCH_SCRIPT.replaceAll('"', '\\"')}"` : WATCH_SCRIPT;
+  return `node ${script} --job ${ids.join(',')} --mode any --coalesce 0 --deadline 0`;
+}
+
+function isHubBusinessError(err) {
+  // Any HTTP response is the hub answering; only a transport failure means the
+  // hub itself is unreachable. A socket-level code such as ECONNREFUSED is NOT
+  // a business refusal even though it is an uppercase string.
+  return Number.isFinite(Number(err?.status));
+}
+
+function hubBusinessRefusal(err) {
+  return { error: err?.message ?? String(err), ...(err?.code ? { code: err.code } : {}) };
+}
+
+function hubUnreachable(err) {
+  return {
+    error: 'hub not reachable',
+    retryable: true,
+    cause: err?.message ?? String(err),
+    hub_url: redactHubUrl(getActiveHubUrl()),
+  };
+}
+
 async function resolveMode() {
   if (sessionConfig.mode === 'standalone') return 'standalone';
   const up = await hubAvailable();
@@ -381,286 +454,502 @@ async function resolveMode() {
   return up ? 'hub' : 'standalone';
 }
 
-server.registerTool('dsh_run_worker', {
-  title: 'Run DSH worker (blocking)',
-  description: 'Run one DSH (DeepSeek Harness) coding agent task and block until it finishes. Tier guidance: flash for mechanical, well-scoped work (single-file edits, lookups, formatting); pro for multi-file changes, debugging, and design judgment. The task string must be self-contained: the worker has zero conversation context, so include absolute paths, exact acceptance criteria, and constraints. Set permission ("read-only" | "workspace-write" | "auto" | "full-access") and optional preset per task; the server automatically appends a fixed summary-block contract (read-only: VERDICT + FINDINGS; implementation: CHANGED + VERIFIED + UNVERIFIED) and parses { summary, summary_missing } from the final output. Outputs exceeding inline_max_chars (default 20000 chars; 0 = always offload with heading report_index; -1 = never offload; legacy inline_limit also supported) or non-done jobs are offloaded to report_path (default <cwd>/.dsh-reports/ with .gitignore updated, or ~/.config/dsh-crew/reports fallback when unwritable) and omit the full result unless full_reply=true or inline_max_chars=-1. Set worker="agy" or "grok" only when the user explicitly asks for that CLI, never as a default. Guardrails refuse (never queue) worker→worker recursion beyond the origin-chain depth cap and a second writer on the same cwd; allow_concurrent_cwd: true only for read-only tasks. OPT-IN PERSISTENT SESSIONS (hub mode, requires persistent_sessions enabled): pass persistent: true to start a reusable DSH session and get its session_id back, then pass that session_id on later calls to append turns to the SAME session with its conversation history intact. Persistent turns keep their locked cwd and agent preset (omit preset after the first turn to inherit it), may switch tier/effort/permission per turn, and never auto-escalate flash -> pro. Close a session with dsh_session_close when done.',
-  inputSchema: {
-    task: z.string().describe('Full task description for the worker, self-contained'),
-    tier: tierSchema,
-    effort: effortSchema,
-    worker: workerSchema,
-    cwd: z.string().optional().describe('Workspace directory for the worker. Relative paths resolve against the caller\'s current workspace; "." or "current" mean the current workspace. Omit for the current workspace.'),
-    timeout_seconds: z.number().int().positive().max(7200).optional(),
-    allow_concurrent_cwd: allowConcurrentCwdSchema,
-    permission: permissionSchema,
-    preset: presetSchema,
-    inline_limit: inlineLimitSchema,
-    inline_max_chars: inlineMaxCharsSchema,
-    full_reply: fullReplySchema,
-    stall_timeout_sec: stallTimeoutSecSchema,
-    on_approval: onApprovalSchema,
-    max_steps: maxStepsSchema,
-    max_output_tokens: maxOutputTokensSchema,
-    persistent: z.boolean().optional().describe('Opt-in persistent sessions (hub mode only, requires persistent_sessions enabled). true starts a NEW reusable DSH session with this task as its first turn and returns session_id in the result. Later turns pass that session_id instead, so the worker keeps its full conversation context. Never combine with session_id. Ignored argument for external CLI workers (worker=...), which are refused.'),
-    session_id: z.string().optional().describe('Append this task as the NEXT turn on an existing persistent session (the session_id a previous persistent: true call returned). The session keeps its locked cwd and agent preset: pass the same cwd, and omit preset unless it is the identical one you created the session with. A busy session fails with SESSION_BUSY; a closed one with SESSION_CLOSED. Never combine with persistent: true.'),
-  },
-}, async ({ task, tier, effort, worker, cwd, timeout_seconds, allow_concurrent_cwd, permission, preset, inline_limit, inline_max_chars, full_reply, stall_timeout_sec, on_approval, max_steps, max_output_tokens, persistent, session_id }) => {
+const swarmSharedShape = {
+  tier: tierSchema,
+  effort: effortSchema,
+  worker: workerSchema,
+  cwd: z.string().optional().describe('Workspace directory for the worker. Relative paths resolve against the caller workspace; omit for the current workspace.'),
+  timeout_seconds: z.number().int().positive().max(7200).optional(),
+  allow_concurrent_cwd: allowConcurrentCwdSchema,
+  permission: permissionSchema,
+  preset: presetSchema,
+  inline_limit: inlineLimitSchema,
+  inline_max_chars: inlineMaxCharsSchema,
+  full_reply: fullReplySchema,
+  stall_timeout_sec: stallTimeoutSecSchema,
+  on_approval: onApprovalSchema,
+  max_steps: maxStepsSchema,
+  max_output_tokens: maxOutputTokensSchema,
+};
+
+// Passthrough is intentional: persistent/session_id on a child item must reach
+// the handler so it can be refused by PRESENCE rather than stripped by zod.
+const swarmTaskItemSchema = z.object({
+  task: z.string().min(1).describe('Self-contained task for this worker'),
+  ...swarmSharedShape,
+}).passthrough();
+
+const swarmWorkerShape = {
+  task: z.string().min(1).optional().describe('One self-contained task; mutually exclusive with tasks'),
+  wait: z.boolean().optional().describe('false = enqueue and return job ids (default); true = wait for settlement. Persistent turns default to true.'),
+  // Shared fields precede tasks so JSON Schema anchors reusable definitions at
+  // the top level; task items reference them instead of making top-level $refs.
+  ...swarmSharedShape,
+  tasks: z.array(swarmTaskItemSchema).optional().describe('Non-empty batch; each item may override the shared dispatch defaults'),
+  persistent: z.boolean().optional().describe('Single-task hub mode only: create a reusable persistent session. Requires wait:true (the default for this mode).'),
+  session_id: z.string().optional().describe('Single-task hub mode only: append the next turn to this persistent session. Requires wait:true (the default for this mode).'),
+};
+
+const swarmWorkerTool = server.registerTool('dsh_swarm_worker', {
+  title: 'Dispatch one DSH worker or a swarm',
+  description: 'Dispatch one self-contained task with task, or a batch with tasks[]. Each batch item may override tier, effort, worker, cwd, permission, preset, execution budgets and inline-result defaults. wait:false (default) enqueues and returns jobs, job_ids and a ready-to-run watch_cmd; wait:true waits in bounded slices and returns results. All items are validated and their cwd locks reserved before anything starts, so a bad item or a same-cwd double-write refuses the whole batch. worker= names an explicitly requested external CLI and bypasses model tiers; every DSH route must be in the globally configured allow list. persistent:true or session_id is single-task, hub-only and blocking (wait:true by default); persistent arguments on a batch or with explicit wait:false are refused. Persistent sessions never auto-escalate. Batch waits never auto-escalate individual flash failures to pro. A single failed blocking flash task may retry once on pro only when that route is allowed. Close finished persistent sessions with dsh_session_close.',
+  inputSchema: swarmWorkerShape,
+}, async (args) => {
+  const hasTask = args.task !== undefined;
+  const hasTasks = args.tasks !== undefined;
+  if (hasTask === hasTasks || (hasTasks && args.tasks.length === 0)) {
+    return codedRefusal('pass exactly one of task (a non-empty string) or tasks (a non-empty array)', 'INVALID_SWARM_ARGS');
+  }
+
+  const batch = hasTasks;
+  const hasPersistentFields = (value) => Object.hasOwn(value ?? {}, 'persistent') || Object.hasOwn(value ?? {}, 'session_id');
+  const topPersistentFields = hasPersistentFields(args);
+  if (batch && (topPersistentFields || args.tasks.some(hasPersistentFields))) {
+    return codedRefusal('persistent and session_id are only valid for one blocking task, never tasks[] or a task item', 'PERSISTENT_BATCH_UNSUPPORTED');
+  }
+  if (!batch && args.wait === false && topPersistentFields) {
+    return codedRefusal(PERSISTENT_ASYNC_UNSUPPORTED, 'PERSISTENT_ASYNC_UNSUPPORTED');
+  }
+
   syncSessionConfig();
   if (!sessionConfig.enabled) return dispatchDisabled();
-  const workDir = resolveWorkerCwd(cwd);
-  const e = effort ?? sessionConfig.default_effort;
-  const timeout = timeout_seconds ?? sessionConfig.default_timeout_seconds;
-  const depthLimit = depthLimitNow();
-  // `sessionIdArg` keeps the RAW value so "the caller supplied session_id" (
-  // including "") stays distinguishable from "the caller did not"; `sessionId`
-  // is the usable id or null.
-  const sessionIdArg = session_id;
-  const sessionId = sessionIdArgOf(session_id);
 
-  // Persistent-mode gatekeeping happens BEFORE any runtime, lock, or CLI
-  // process: an impossible request must cost nothing. Order matters and is
-  // fixed: feature flag -> contradictory/unusable args -> unsupported backend.
-  let persistentMode = false;
-  if (persistentRequested({ persistent, sessionIdArg })) {
-    const refused = checkPersistentArgs({ persistent, sessionIdArg, sessionId });
+  const wait = args.wait ?? (args.persistent === true || hasSessionIdArg(args.session_id));
+  const sessionIdArg = batch ? undefined : args.session_id;
+  const sessionId = sessionIdArgOf(sessionIdArg);
+  const hasWorker = (value) => typeof value === 'string' && value.trim() !== '';
+  const persistentMode = !batch && persistentRequested({ persistent: args.persistent, sessionIdArg });
+  if (persistentMode) {
+    const refused = checkPersistentArgs({ persistent: args.persistent, sessionIdArg, sessionId });
     if (refused) return refused;
-    if (worker) return codedRefusal(PERSISTENT_CLI_UNSUPPORTED, 'PERSISTENT_CLI_UNSUPPORTED');
-    // Standalone cannot host a session that outlives one turn. `mode: "standalone"`
-    // is a decision; an unreachable hub is discovered here, before the spawn.
-    if (sessionConfig.mode === 'standalone' || !(await hubAvailable())) {
-      return codedRefusal(PERSISTENT_STANDALONE_UNSUPPORTED, 'PERSISTENT_STANDALONE_UNSUPPORTED');
-    }
-    persistentMode = true;
+    if (hasWorker(args.worker)) return codedRefusal(PERSISTENT_CLI_UNSUPPORTED, 'PERSISTENT_CLI_UNSUPPORTED');
   }
 
-  // CLI profile dispatch: worker= names a profile and bypasses the
-  // hub/standalone tier logic entirely (no tier policy, no escalation — the
-  // profile pins backend×model×effort). Calls without worker= are untouched.
-  if (worker) {
-    const profile = resolveProfile(worker); // throws listing the available profile names
-    const cliTask = prepareCliDispatch({ worker, task, permission, allowConcurrentCwd: !!allow_concurrent_cwd });
-    const origin = extendOrigin({ inherited: INHERITED_ORIGIN, backend: profile.backend, cwd: workDir, source: ORCHESTRATOR, depthLimit });
-    if (!origin.ok) return originRefusal(origin);
-    let job;
-    try {
-      job = await startCliJob({ worker, task: cliTask, cwd: workDir, timeoutMs: timeout * 1000, source: ORCHESTRATOR, effort, origin: origin.origin, allowConcurrentCwd: !!allow_concurrent_cwd });
-    } catch (err) {
-      if (err instanceof CwdLockError) return text({ error: err.message, rejected_by: 'cwd-lock', holder: err.holder });
-      throw err;
-    }
-    await waitJob(job.id, timeout * 1000);
-    const view = jobView(job, { withResult: true });
-    if (view.status === 'running') return text({ ...view, note: `still running after ${timeout}s; poll with dsh_worker_result` });
-    return text(finalizeWorkerResult(view, { inline_limit, inline_max_chars, full_reply }));
+  const globalConfig = readGlobalConfig();
+  syncSessionConfig();
+  const rawItems = batch ? args.tasks : [{ ...args, tasks: undefined, wait: undefined, persistent: undefined, session_id: undefined }];
+  const needsDshMode = rawItems.some((item) => !hasWorker(item.worker !== undefined ? item.worker : args.worker));
+  const dispatchMode = needsDshMode ? await resolveMode() : 'cli';
+  if (persistentMode && dispatchMode !== 'hub') {
+    return codedRefusal(PERSISTENT_STANDALONE_UNSUPPORTED, 'PERSISTENT_STANDALONE_UNSUPPORTED');
   }
 
-  const perm = resolveWorkerPermission({ permission, allowConcurrentCwd: !!allow_concurrent_cwd });
-  const taskWithContract = appendSummaryContract(task, { permission: perm.permission });
-
-  // ---------- persistent dispatch (opt-in) ----------
-  // ONE reusable hub session spread over several blocking calls. The first turn
-  // CREATES it (`persistent: true` -> hub.spawn), every later turn appends to it
-  // (`session_id` -> hub.sessionTurn).
-  //
-  // Preset is the tolerant-inheritance rule and the subtle part: only a
-  // CALLER-SUPPLIED preset travels on a follow-up. Omitting it is exactly how a
-  // session keeps the preset it locked at creation (switching flash <-> pro on
-  // turn 2, or editing the panel's preset_flash, must not invalidate it), so
-  // resolving this tier's default here and sending THAT would turn a silent
-  // inheritance into a SESSION_PRESET_MISMATCH. An explicit preset still travels
-  // so the hub can compare it and refuse a real conflict.
-  const presetExplicit = typeof preset === 'string' && preset.trim() !== '' ? preset.trim() : null;
-
-  const runPersistent = async (t) => {
-    const origin = extendOrigin({ inherited: INHERITED_ORIGIN, backend: 'hub', cwd: workDir, source: ORCHESTRATOR, depthLimit });
-    if (!origin.ok) return { refusal: originRefusal(origin) };
-    let lock;
-    try {
-      lock = await acquireDispatchLock({ cwd: workDir, backend: 'hub', mode: 'hub', allowConcurrent: !!allow_concurrent_cwd });
-    } catch (err) {
-      if (err instanceof CwdLockError) return { refusal: text({ error: err.message, rejected_by: 'cwd-lock', holder: err.holder }) };
-      throw err;
+  const depthLimit = depthLimitNow();
+  const prepared = [];
+  const acquiredLocks = [];
+  try {
+    for (let index = 0; index < rawItems.length; index += 1) {
+      const source = rawItems[index];
+      if (batch && hasPersistentFields(source)) {
+        throw Object.assign(new Error('persistent batch'), { response: codedRefusal('persistent and session_id are not supported on task items', 'PERSISTENT_BATCH_UNSUPPORTED') });
+      }
+      const merged = Object.fromEntries(Object.keys(swarmSharedShape)
+        .filter((key) => (source[key] !== undefined || args[key] !== undefined))
+        .map((key) => [key, source[key] !== undefined ? source[key] : args[key]]));
+      const task = source.task ?? args.task;
+      if (typeof task !== 'string' || task.trim() === '') {
+        throw Object.assign(new Error('every task item requires a non-empty task string'), { response: codedRefusal('every task item requires a non-empty task string', 'INVALID_SWARM_ARGS') });
+      }
+      const workDir = resolveWorkerCwd(merged.cwd);
+      const allowConcurrent = !!merged.allow_concurrent_cwd;
+      const effort = merged.effort ?? sessionConfig.default_effort;
+      const timeout = merged.timeout_seconds ?? sessionConfig.default_timeout_seconds;
+      const worker = hasWorker(merged.worker) ? merged.worker.trim() : undefined;
+      let profile = null;
+      let perm = null;
+      let tier = null;
+      let binding = null;
+      let taskWithContract;
+      let backend;
+      let mode;
+      if (worker) {
+        profile = resolveProfile(worker);
+        taskWithContract = prepareCliDispatch({ worker, task, permission: merged.permission, allowConcurrentCwd: allowConcurrent });
+        backend = profile.backend;
+        mode = 'cli';
+      } else {
+        tier = applyTierPolicy(merged.tier);
+        perm = resolveWorkerPermission({ permission: merged.permission, allowConcurrentCwd: allowConcurrent });
+        taskWithContract = appendSummaryContract(task, { permission: perm.permission });
+        binding = bindingForTier(tier);
+        if (!isBindingAllowed(binding, globalConfig)) {
+          throw Object.assign(new Error('model route not allowed'), { response: text(modelNotAllowedRefusal(binding, globalConfig, { tier })) });
+        }
+        backend = dispatchMode;
+        mode = dispatchMode;
+      }
+      const origin = extendOrigin({ inherited: INHERITED_ORIGIN, backend, cwd: workDir, source: ORCHESTRATOR, depthLimit });
+      if (!origin.ok) throw Object.assign(new Error('origin guard refused dispatch'), { response: originRefusal(origin) });
+      const effectivePreset = worker ? null : presetForTier(tier, merged.preset);
+      const presetExplicit = typeof merged.preset === 'string' && merged.preset.trim() !== '' ? merged.preset.trim() : null;
+      const item = {
+        index, task, taskWithContract, workDir, allowConcurrent, effort, timeout,
+        worker, profile, perm, tier, binding, origin: origin.origin, effectivePreset,
+        presetExplicit, merged, backend, mode, lock: null,
+      };
+      // Every writer is reserved before any item starts. The lock table itself
+      // catches two writers in this batch that name the same canonical cwd.
+      item.lock = await acquireDispatchLock({ cwd: workDir, backend, mode, allowConcurrent });
+      acquiredLocks.push(item.lock);
+      prepared.push(item);
     }
-    // The lock covers this turn only and is released as soon as the turn
-    // settles — never held across idle turns, and never dropped early while a
-    // timed-out turn is still running on the hub.
+  } catch (err) {
+    for (const lock of acquiredLocks.reverse()) lock.release();
+    if (err?.response) return err.response;
+    if (err instanceof CwdLockError) return text({ error: err.message, rejected_by: 'cwd-lock', holder: err.holder });
+    throw err;
+  }
+
+  const releaseItemLock = (item) => item.lock?.release();
+  const releaseAllLocks = () => { for (const item of prepared) releaseItemLock(item); };
+
+  const hubPayload = (item, { persistent = false } = {}) => {
+    const { perm, merged } = item;
+    return {
+      task: item.taskWithContract,
+      tier: item.tier,
+      effort: item.effort,
+      cwd: item.workDir,
+      source: ORCHESTRATOR,
+      preset: item.effectivePreset,
+      permission: perm.permission,
+      allow_concurrent_cwd: item.allowConcurrent,
+      maxPermission: perm.childMaxPermission,
+      ...item.binding,
+      ...(persistent ? { persistent: true } : {}),
+      report_dir: sessionConfig.report_dir,
+      inline_max_chars: merged.inline_max_chars !== undefined ? merged.inline_max_chars : sessionConfig.inline_max_chars,
+      ...(merged.inline_limit === undefined ? {} : { inline_limit: merged.inline_limit }),
+      ...(merged.full_reply === undefined ? {} : { full_reply: merged.full_reply }),
+      stall_timeout_sec: merged.stall_timeout_sec ?? sessionConfig.stall_timeout_sec,
+      on_approval: merged.on_approval ?? sessionConfig.on_approval,
+      max_steps: merged.max_steps !== undefined ? merged.max_steps : sessionConfig.max_steps,
+      max_output_tokens: merged.max_output_tokens !== undefined ? merged.max_output_tokens : sessionConfig.max_output_tokens,
+      origin_chain: item.origin.chain,
+      origin_depth: item.origin.depth,
+    };
+  };
+
+  const registerHubJob = (item, view) => {
+    updateCwdLockHolder({ cwd: item.workDir, jobId: view.id });
+    hubOrigins.set(view.id, item.origin);
+    hubDispatchMeta.set(view.id, {
+      permission: item.perm.permission,
+      effective_sandbox_mode: item.perm.effective_sandbox_mode,
+      preset: item.effectivePreset,
+      ...(item.perm.permission_warning ? { permission_warning: item.perm.permission_warning } : {}),
+    });
+    return attachOrigin(view, view.id);
+  };
+
+  const resultOptions = (item) => ({
+    inline_limit: item.merged.inline_limit,
+    inline_max_chars: item.merged.inline_max_chars,
+    full_reply: item.merged.full_reply,
+  });
+
+  const runPersistent = async (item) => {
     let spawned;
     let turnSessionId = sessionId;
     let keepLockUntilSettled = false;
-    // The hub reclaims a wedged turn on this budget; it must be LARGER than this
-    // call's own deadline so a slow-but-healthy turn is never killed first.
-    const turnTimeoutMs = persistentTurnWatchdogMs(timeout);
+    const turnTimeoutMs = persistentTurnWatchdogMs(item.timeout);
     try {
+      const base = hubPayload(item, { persistent: sessionId === null });
       const dispatch = {
-        task: taskWithContract,
-        tier: t,
-        effort: e,
-        cwd: workDir,
-        source: ORCHESTRATOR,
-        permission: perm.permission,
-        allow_concurrent_cwd: !!allow_concurrent_cwd,
-        maxPermission: perm.childMaxPermission,
-        ...bindingForTier(t),
-        ...(presetExplicit !== null ? { preset: presetExplicit } : {}),
+        ...base,
+        ...(item.presetExplicit !== null ? { preset: item.presetExplicit } : (sessionId === null ? {} : { preset: undefined })),
         ...(turnTimeoutMs === undefined ? {} : { turnTimeoutMs }),
-        stall_timeout_sec: stall_timeout_sec ?? sessionConfig.stall_timeout_sec,
-        on_approval: on_approval ?? sessionConfig.on_approval,
-        max_steps: max_steps !== undefined ? max_steps : sessionConfig.max_steps,
-        max_output_tokens: max_output_tokens !== undefined ? max_output_tokens : sessionConfig.max_output_tokens,
-        origin_chain: origin.origin.chain,
-        origin_depth: origin.origin.depth,
       };
-      spawned = sessionId !== null
-        ? await hub.sessionTurn(sessionId, dispatch)
-        // First turn: the resolved default preset is correct here, because this
-        // call is the one that LOCKS it for the session's whole life.
-        : await hub.spawn({ task: taskWithContract, tier: t, effort: e, cwd: workDir, source: ORCHESTRATOR, preset: presetForTier(t, preset), permission: perm.permission, allow_concurrent_cwd: !!allow_concurrent_cwd, maxPermission: perm.childMaxPermission, ...bindingForTier(t), persistent: true, ...(turnTimeoutMs === undefined ? {} : { turnTimeoutMs }), stall_timeout_sec: stall_timeout_sec ?? sessionConfig.stall_timeout_sec, on_approval: on_approval ?? sessionConfig.on_approval, max_steps: max_steps !== undefined ? max_steps : sessionConfig.max_steps, max_output_tokens: max_output_tokens !== undefined ? max_output_tokens : sessionConfig.max_output_tokens, origin_chain: origin.origin.chain, origin_depth: origin.origin.depth });
+      // A follow-up that omitted preset must not send even the resolved default.
+      if (sessionId !== null && item.presetExplicit === null) delete dispatch.preset;
+      spawned = sessionId !== null ? await hub.sessionTurn(sessionId, dispatch) : await hub.spawn(dispatch);
       turnSessionId = spawned?.sessionId ?? spawned?.session_id ?? turnSessionId;
       if (!spawned?.id) {
         return { refusal: text({ error: 'the hub accepted the persistent dispatch but returned no job id', code: 'SESSION_RESUME_FAILED', session_id: turnSessionId }) };
       }
-      updateCwdLockHolder({ cwd: workDir, jobId: spawned.id });
-      hubOrigins.set(spawned.id, origin.origin);
-      hubDispatchMeta.set(spawned.id, { permission: perm.permission, effective_sandbox_mode: perm.effective_sandbox_mode, preset: presetExplicit ?? undefined, ...(perm.permission_warning ? { permission_warning: perm.permission_warning } : {}) });
-      const got = await hub.get(spawned.id, timeout);
+      registerHubJob(item, spawned);
+      const got = await hub.get(spawned.id, item.timeout);
       attachOrigin(got, spawned.id);
-      if (got.status === 'running') {
-        keepLockUntilSettled = true;
-      }
-      // The hub client slices this wait internally; a single request that waits
-      // minutes would be cut by undici's 300 s header timeout and reported as a
-      // bare "fetch failed" while the job kept running.
+      if (!Object.hasOwn(got, 'result') && Object.hasOwn(spawned, 'result')) got.result = spawned.result;
+      if (got.status === 'running') keepLockUntilSettled = true;
       return { view: got, sessionId: turnSessionId };
     } catch (err) {
-      // Session-level refusals are answers, not crashes: surface the hub's own
-      // stable code (SESSION_BUSY -> retry, SESSION_CLOSED -> start over) next to
-      // the prose so the MCP caller never has to match English.
-      const code = typeof err?.code === 'string' && /^(SESSION_|INVALID_PERSISTENT)/.test(err.code) ? err.code : null;
+      // A transport failure is not proof that the turn stopped. Confirm its
+      // state without waiting; only a non-running answer permits lock release.
+      if (spawned?.id) {
+        try {
+          if ((await hub.get(spawned.id, 0)).status === 'running') keepLockUntilSettled = true;
+        } catch { /* unknown state: conservatively keep this turn's lock */ keepLockUntilSettled = true; }
+      }
+      const code = typeof err?.code === 'string' && /^(SESSION_|INVALID_PERSISTENT|MODEL_NOT_ALLOWED)/.test(err.code) ? err.code : null;
       if (code !== null) return { refusal: text({ error: err.message, code, session_id: turnSessionId }) };
       throw err;
     } finally {
-      if (!keepLockUntilSettled) lock.release();
+      if (!keepLockUntilSettled) releaseItemLock(item);
     }
   };
 
-  const runOnce = async (t) => {
-    const effectivePreset = presetForTier(t, preset);
-    if ((await resolveMode()) === 'hub') {
-      const origin = extendOrigin({ inherited: INHERITED_ORIGIN, backend: 'hub', cwd: workDir, source: ORCHESTRATOR, depthLimit });
-      if (!origin.ok) return { refusal: originRefusal(origin) };
-      let lock;
-      try {
-        lock = await acquireDispatchLock({ cwd: workDir, backend: 'hub', mode: 'hub', allowConcurrent: !!allow_concurrent_cwd });
-      } catch (err) {
-        if (err instanceof CwdLockError) return { refusal: text({ error: err.message, rejected_by: 'cwd-lock', holder: err.holder }) };
-        throw err;
-      }
-      // The lock covers exactly this one job. It is released on every path that
-      // does not end with a confirmed "still running" job — including a throw
-      // from hub.get (network cut, timeout, unparseable body), because a lock
-      // that outlives this call with no job behind it deadlocks the cwd until
-      // someone notices. Mirrors runPersistent's keepLockUntilSettled pattern.
+  const startLocalJob = async (item) => {
+    const { perm } = item;
+    // Hand the reservation to the adapter in the SAME synchronous turn. Both
+    // adapters acquire before their first await, so no competing dispatch can
+    // slip between this release and their own correctly-permissioned acquire.
+    releaseItemLock(item);
+    return item.worker
+      ? startCliJob({ worker: item.worker, task: item.taskWithContract, cwd: item.workDir, timeoutMs: item.timeout * 1000, source: ORCHESTRATOR, effort: item.effort, origin: item.origin, allowConcurrentCwd: item.allowConcurrent })
+      : startJob({ task: item.taskWithContract, tier: item.tier, effort: item.effort, cwd: item.workDir, timeoutMs: item.timeout * 1000, source: ORCHESTRATOR, origin: item.origin, allowConcurrentCwd: item.allowConcurrent, permission: perm.permission, maxPermission: perm.childMaxPermission, preset: item.effectivePreset, ...item.binding });
+  };
+
+  const runOnce = async (item) => {
+    let keepLockUntilSettled = false;
+    if (item.backend === 'hub') {
       let spawned;
-      let keepLockUntilSettled = false;
       try {
-        spawned = await hub.spawn({ task: taskWithContract, tier: t, effort: e, cwd: workDir, source: ORCHESTRATOR, preset: effectivePreset, permission: perm.permission, allow_concurrent_cwd: !!allow_concurrent_cwd, maxPermission: perm.childMaxPermission, ...bindingForTier(t), stall_timeout_sec: stall_timeout_sec ?? sessionConfig.stall_timeout_sec, on_approval: on_approval ?? sessionConfig.on_approval, max_steps: max_steps !== undefined ? max_steps : sessionConfig.max_steps, max_output_tokens: max_output_tokens !== undefined ? max_output_tokens : sessionConfig.max_output_tokens, origin_chain: origin.origin.chain, origin_depth: origin.origin.depth });
-        // A spawn answer without an id cannot be waited on, polled or released
-        // by id — the lock would be stuck on a job this process cannot name.
-        // Release immediately and refuse, exactly like runPersistent (:425-427).
-        if (!spawned?.id) {
-          return { refusal: text({ error: 'the hub accepted the dispatch but returned no job id', code: 'DISPATCH_NO_JOB_ID' }) };
-        }
-        updateCwdLockHolder({ cwd: workDir, jobId: spawned.id });
-        hubOrigins.set(spawned.id, origin.origin);
-        hubDispatchMeta.set(spawned.id, { permission: perm.permission, effective_sandbox_mode: perm.effective_sandbox_mode, preset: effectivePreset, ...(perm.permission_warning ? { permission_warning: perm.permission_warning } : {}) });
-        // The hub client slices this wait internally; a single request that
-        // waits minutes would be cut by undici's 300 s header timeout and
-        // reported as a bare "fetch failed" while the job kept running.
-        const got = await hub.get(spawned.id, timeout);
+        spawned = await hub.spawn(hubPayload(item));
+        if (!spawned?.id) return { refusal: text({ error: 'the hub accepted the dispatch but returned no job id', code: 'DISPATCH_NO_JOB_ID' }) };
+        registerHubJob(item, spawned);
+        const got = await hub.get(spawned.id, item.timeout);
+        if (!Object.hasOwn(got, 'result') && Object.hasOwn(spawned, 'result')) got.result = spawned.result;
         attachOrigin(got, spawned.id);
-        // Only a confirmed running job keeps the lock; a settled one releases
-        // it right here so a follow-up dispatch to this cwd is not refused.
         if (got.status === 'running') keepLockUntilSettled = true;
         return { view: got };
       } catch (err) {
-        // The wait did not answer. Ask once more, cheaply and without waiting:
-        // a job the hub still reports as running is the one case where the lock
-        // MUST survive this call, so the cwd stays protected for it. Anything
-        // else — terminal, gone, or an unreachable hub that cannot confirm
-        // anything — falls through to the finally, which releases.
         if (spawned?.id) {
           try {
             if ((await hub.get(spawned.id, 0)).status === 'running') keepLockUntilSettled = true;
-          } catch { /* unknown state: do not hold the lock on a guess */ }
+          } catch { /* no confirmed running holder: release below */ }
         }
+        if (err?.code === 'MODEL_NOT_ALLOWED') return { refusal: text(modelNotAllowedRefusal(item.binding, readGlobalConfig(), { tier: item.tier })) };
         throw err;
       } finally {
-        if (!keepLockUntilSettled) lock.release();
+        if (!keepLockUntilSettled) releaseItemLock(item);
       }
     }
-    const origin = extendOrigin({ inherited: INHERITED_ORIGIN, backend: 'standalone', cwd: workDir, source: ORCHESTRATOR, depthLimit });
-    if (!origin.ok) return { refusal: originRefusal(origin) };
-    let job;
+
     try {
-      job = await startJob({ task: taskWithContract, tier: t, effort: e, cwd: workDir, timeoutMs: timeout * 1000, source: ORCHESTRATOR, origin: origin.origin, allowConcurrentCwd: !!allow_concurrent_cwd, permission: perm.permission, maxPermission: perm.childMaxPermission, preset: effectivePreset, ...bindingForTier(t) });
-    } catch (err) {
-      if (err instanceof CwdLockError) return { refusal: text({ error: err.message, rejected_by: 'cwd-lock', holder: err.holder }) };
-      throw err;
+      const job = await startLocalJob(item);
+      const view = jobView(job);
+      attachOrigin(view, job.id);
+      await waitJob(job.id, item.timeout * 1000);
+      const settled = jobView(job, { withResult: true });
+      if (settled.status === 'running') keepLockUntilSettled = true;
+      return { view: settled };
+    } finally {
+      if (!keepLockUntilSettled) releaseItemLock(item);
     }
-    await waitJob(job.id, timeout * 1000);
-    return { view: jobView(job, { withResult: true }) };
   };
 
-  const firstTier = applyTierPolicy(tier);
-
   if (persistentMode) {
-    // A persistent turn is final: no flash -> pro retry. Escalating on failure
-    // would abandon the failed turn's context in place and continue the SAME
-    // session on pro, poisoning every later turn with a broken step. The caller
-    // decides — retry on the same session, or start a new one.
-    const res = await runPersistent(firstTier);
+    const res = await runPersistent(prepared[0]);
     if (res.refusal) return res.refusal;
-    const { view, sessionId: turnSessionId } = res;
-    const withSession = { ...view, session_id: turnSessionId ?? null };
+    const withSession = { ...res.view, session_id: res.sessionId ?? null };
     if (withSession.status === 'running') {
-      return text({ ...withSession, note: `still running after ${timeout}s; poll with dsh_worker_result, then continue this session with session_id` });
+      return text({ ...withSession, note: `still running after ${prepared[0].timeout}s; fetch dsh_worker_result, then continue this session with session_id` });
     }
-    return text(finalizeWorkerResult(withSession, { inline_limit, inline_max_chars, full_reply }));
+    return text(finalizeWorkerResult(withSession, resultOptions(prepared[0])));
   }
 
-  let res = await runOnce(firstTier);
-  if (res.refusal) return res.refusal;
-  let job = res.view;
-  if (job.status === 'running') return text({ ...job, note: `still running after ${timeout}s; poll with dsh_worker_result` });
+  /** Start one task WITHOUT waiting for it. The lock stays reserved for the job. */
+  const enqueueSingle = async (item) => {
+    if (item.backend !== 'hub') {
+      const job = await startLocalJob(item);
+      return jobView(job);
+    }
+    const spawned = await hub.spawn(hubPayload(item));
+    if (!spawned?.id) {
+      releaseItemLock(item);
+      throw Object.assign(new Error('the hub accepted the dispatch but returned no job id'), { code: 'DISPATCH_NO_JOB_ID' });
+    }
+    return registerHubJob(item, spawned);
+  };
 
-  // Escalate on evidence, not prediction: a failed flash run retries once on
-  // pro — unless the policy pins the tier to flash.
-  if (job.status === 'failed' && sessionConfig.escalate_on_failure
-      && firstTier === 'flash' && sessionConfig.tier_policy !== 'flash-only') {
-    const firstError = job.error ?? job.stopReason ?? 'unknown failure';
-    res = await runOnce('pro');
+  if (!batch && !wait) {
+    let view;
+    try {
+      view = await enqueueSingle(prepared[0]);
+    } catch (err) {
+      releaseItemLock(prepared[0]);
+      if (err instanceof CwdLockError) return text({ error: err.message, rejected_by: 'cwd-lock', holder: err.holder });
+      return text({ error: err?.message ?? String(err), ...(err?.code ? { code: err.code } : {}) });
+    }
+    const ids = [view.id];
+    return text({ ok: true, jobs: [view], job_ids: ids, watch_cmd: watchCommand(ids), id: view.id, job: view });
+  }
+
+  if (!batch) {
+    const item = prepared[0];
+    let res = await runOnce(item);
     if (res.refusal) return res.refusal;
-    job = res.view;
-    if (job.status === 'running') return text({ ...job, escalated: true, note: `escalated to pro, still running after ${timeout}s; poll with dsh_worker_result` });
-    return text(finalizeWorkerResult({ ...job, escalated: true, flash_failure: String(firstError).slice(0, 200) }, { inline_limit, inline_max_chars, full_reply }));
+    let job = res.view;
+    if (job.status === 'running') return text({ ...job, note: `still running after ${item.timeout}s; fetch dsh_worker_result` });
+    if (job.status === 'failed' && sessionConfig.escalate_on_failure && !item.worker
+        && item.tier === 'flash' && sessionConfig.tier_policy !== 'flash-only') {
+      syncSessionConfig();
+      const latestGlobal = readGlobalConfig();
+      const proBinding = bindingForTier('pro');
+      if (!isBindingAllowed(proBinding, latestGlobal)) {
+        return text(modelNotAllowedRefusal(proBinding, latestGlobal, {
+          tier: 'pro',
+          escalation_suppressed: true,
+          first_result: finalizeWorkerResult(job, resultOptions(item)),
+        }));
+      }
+      const firstError = job.error ?? job.stopReason ?? 'unknown failure';
+      const proItem = {
+        ...item,
+        tier: 'pro',
+        binding: proBinding,
+        effectivePreset: presetForTier('pro', item.merged.preset),
+        lock: null,
+      };
+      try {
+        proItem.lock = await acquireDispatchLock({ cwd: item.workDir, backend: item.backend, mode: item.mode, allowConcurrent: item.allowConcurrent });
+      } catch (err) {
+        if (err instanceof CwdLockError) return text({ error: err.message, rejected_by: 'cwd-lock', holder: err.holder });
+        throw err;
+      }
+      res = await runOnce(proItem);
+      if (res.refusal) return res.refusal;
+      job = res.view;
+      if (job.status === 'running') return text({ ...job, escalated: true, note: `escalated to pro, still running after ${item.timeout}s; fetch dsh_worker_result` });
+      return text(finalizeWorkerResult({ ...job, escalated: true, flash_failure: String(firstError).slice(0, 200) }, resultOptions(proItem)));
+    }
+    return text(finalizeWorkerResult(job, resultOptions(item)));
   }
-  return text(finalizeWorkerResult(job, { inline_limit, inline_max_chars, full_reply }));
+
+  const allHub = prepared.every((item) => item.backend === 'hub');
+  let started;
+  if (allHub) {
+    try {
+      started = prepared.length === 1
+        ? [await hub.spawn(hubPayload(prepared[0]))]
+        : await hub.spawnBatch(prepared.map((item) => hubPayload(item)));
+      if (!Array.isArray(started) || started.length !== prepared.length || started.some((view) => !view?.id)) {
+        releaseAllLocks();
+        return text({ error: 'the hub accepted the batch but returned an incomplete job list', code: 'DISPATCH_NO_JOB_ID' });
+      }
+    } catch (err) {
+      releaseAllLocks();
+      if (err?.code) return text({ error: err.message, code: err.code });
+      throw err;
+    }
+    started = started.map((view, index) => registerHubJob(prepared[index], view));
+  } else {
+    // Mixed CLI / standalone / hub batches start only after the WHOLE batch has
+    // passed validation and lock reservation. Local adapters receive
+    // allowConcurrentCwd:true because their pre-reserved lock is owned here.
+    started = await Promise.all(prepared.map(async (item) => {
+      try {
+        if (item.backend === 'hub') return registerHubJob(item, await hub.spawn(hubPayload(item)));
+        const job = await startLocalJob(item);
+        return jobView(job);
+      } catch (err) {
+        releaseItemLock(item);
+        if (err instanceof CwdLockError) return { error: err.message, rejected_by: 'cwd-lock', holder: err.holder, cwd: item.workDir };
+        return { error: err?.message ?? String(err), ...(err?.code ? { code: err.code } : {}), cwd: item.workDir };
+      }
+    }));
+  }
+
+  const ids = started.map((view) => view?.id).filter((id) => typeof id === 'string' && id !== '');
+  if (!wait) {
+    return text({
+      ok: true,
+      jobs: started,
+      job_ids: ids,
+      watch_cmd: watchCommand(ids),
+      ...(started.length === 1 ? { id: started[0]?.id, job: started[0] } : {}),
+    });
+  }
+
+  if (allHub) {
+    const latest = new Map(started.map((view) => [view.id, view]));
+    const deadline = Date.now() + Math.max(...prepared.map((item) => item.timeout)) * 1000;
+    const releaseSettled = () => {
+      for (const item of prepared) {
+        const view = latest.get(started[item.index]?.id);
+        if (!view || view.status !== 'running') releaseItemLock(item);
+      }
+    };
+    try {
+      while ([...latest.values()].some((view) => view.status === 'running') && Date.now() < deadline) {
+        const remaining = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+        const sliceSec = Math.max(1, Math.min(MAX_POLL_SLICE_SECONDS, remaining));
+        const waited = await hub.waitJobs({ ids, mode: 'all', wait: sliceSec });
+        for (const view of waited?.settled ?? []) {
+          if (view?.id) latest.set(view.id, attachOrigin(view, view.id));
+        }
+        // /jobs/wait keeps running entries as full ID strings, not job views.
+        for (const id of waited?.running ?? []) {
+          latest.set(id, latest.get(id) ?? { id, status: 'running' });
+        }
+        for (const id of waited?.missing ?? []) latest.delete(id);
+        releaseSettled();
+      }
+    } catch (err) {
+      // Reconcile before releasing anything: network uncertainty must never
+      // unlock a writer that is still running on the hub.
+      const probed = await Promise.all(ids.map(async (id) => {
+        try { return await hub.get(id, 0); } catch { return latest.get(id) ?? { id, status: 'running' }; }
+      }));
+      for (const view of probed) if (view?.id) latest.set(view.id, attachOrigin(view, view.id));
+      releaseSettled();
+      throw err;
+    }
+    releaseSettled();
+    const results = prepared.map((item, index) => {
+      const view = latest.get(started[index].id) ?? { id: started[index].id, status: 'failed', error: 'job is no longer known to the hub' };
+      return view.status === 'running'
+        ? { ...view, note: `still running after the batch deadline; fetch dsh_worker_result` }
+        : finalizeWorkerResult(view, resultOptions(item));
+    });
+    return text({ ok: true, results, job_ids: ids });
+  }
+
+  const results = await Promise.all(prepared.map(async (item, index) => {
+    const view = started[index];
+    if (!view?.id) return view;
+    try {
+      const current = item.backend === 'hub'
+        ? await hub.get(view.id, item.timeout)
+        : (await waitJob(view.id, item.timeout * 1000), jobView(getJob(view.id), { withResult: true }));
+      if (current.status !== 'running') releaseItemLock(item);
+      return current.status === 'running'
+        ? { ...attachOrigin(current, view.id), note: `still running after ${item.timeout}s; fetch dsh_worker_result` }
+        : finalizeWorkerResult(attachOrigin(current, view.id), resultOptions(item));
+    } catch (err) {
+      return { ...view, error: err?.message ?? String(err), retryable: true };
+    }
+  }));
+  return text({ ok: true, results, job_ids: ids });
 });
+
+// Task items are passthrough for presence checks. The top-level schema stays a
+// normal object so its advertised JSON Schema keeps direct, readable types.
 
 server.registerTool('dsh_worker_probe', {
   title: 'Probe a configured worker model route',
-  description: 'Explicitly test one DSH-configured provider/model with a small no-op tool-call request. Requires the hub. Does not start a worker, touch files, or change bindings; it may consume one model request. A listed provider is not proof of agent/tool support. Results are observations at checked_at, not a permanent capability guarantee.',
+  description: 'Explicitly test one provider/model pair already configured in dsh-crew-x with a small no-op tool-call request. provider/model overrides are resolved together with the selected tier and must exactly match an allowed_bindings pair; unconfigured combinations are refused before any hub request. Requires the hub. Does not start a worker or change bindings; it may consume one model request.',
   inputSchema: { tier: z.enum(['flash', 'pro']).optional(), provider: z.string().optional(), model: z.string().optional() },
 }, async ({ tier, provider, model }) => {
   syncSessionConfig();
-  if (!(await hubAvailable())) return text({ status: 'hub_unavailable', tool_call_verified: false });
+  const globalConfig = readGlobalConfig();
   const bound = bindingForTier(tier ?? sessionConfig.default_tier);
-  return text(await hub.probe({ provider: provider?.trim() || bound.provider, model: model?.trim() || bound.model }));
+  const target = { provider: provider?.trim() || bound.provider, model: model?.trim() || bound.model };
+  // This gate intentionally precedes hubAvailable(): a denied route must cause
+  // zero hub traffic, including a probe used only to discover availability.
+  if (!isBindingAllowed(target, globalConfig)) {
+    return text(modelNotAllowedRefusal(target, globalConfig, { tool_call_verified: false }));
+  }
+  if (!(await hubAvailable())) return text({ status: 'hub_unavailable', tool_call_verified: false });
+  return text(await hub.probe(target));
 });
+
+const BINDING_OVERRIDE_KEYS = ['flash_provider', 'flash_model', 'pro_provider', 'pro_model'];
 
 server.registerTool('dsh_worker_config', {
   title: 'Session worker configuration',
-  description: 'Read or update session-level worker settings: enable/disable dispatch, default tier/effort/timeout, execution mode (auto = prefer hub, hub = require the DSH hub, standalone = never use it), tier policy, failure escalation, preset_flash/preset_pro, report_dir (directory for offloaded worker reports; empty string restores <cwd>/.dsh-reports), and which LLM route each tier dispatches to. Call with no arguments to read. To run workers on a local model (Ollama and the like), configure that provider ONCE in DSH and then name it here with flash_provider/flash_model or pro_provider/pro_model — this plugin never defines providers of its own. available_providers lists what the host has configured (hub mode only); bindings shows what each tier currently resolves to. The output includes worker_profiles — the external-CLI backends (agy, grok) usable via the worker= parameter of dsh_run_worker / dsh_spawn_worker — max_permission ceiling, and origin, the inherited worker→worker dispatch chain with its depth limit. Session-only.',
+  description: 'Read or update session-level worker settings: enable/disable dispatch, defaults, mode, tier policy, escalation, presets, report_dir, execution budgets and persistent sessions. flash/pro provider/model overrides must resolve to exact provider/model pairs in the current global allowed_bindings; they are validated atomically before session state changes. available_providers describes host routes but is NOT permission to use them. Call with no arguments to read. reset:true restores global defaults. Session-only.',
   inputSchema: {
     enabled: z.boolean().optional().describe('false = refuse all worker dispatch this session'),
     default_tier: z.enum(['flash', 'pro']).optional(),
@@ -668,182 +957,73 @@ server.registerTool('dsh_worker_config', {
     mode: z.enum(['auto', 'hub', 'standalone']).optional(),
     default_timeout_seconds: z.number().int().positive().max(7200).optional(),
     tier_policy: z.enum(['auto', 'flash-only', 'pro-only']).optional().describe('flash-only / pro-only clamp every dispatch to one tier'),
-    escalate_on_failure: z.boolean().optional().describe('retry a failed blocking flash run once on pro'),
+    escalate_on_failure: z.boolean().optional().describe('retry a failed blocking single flash run once on an allowed pro route'),
     preset_flash: z.string().optional().describe('hub-mode agent preset for flash workers (preset id, or "default")'),
     preset_pro: z.string().optional().describe('hub-mode agent preset for pro workers (preset id, or "default")'),
-    report_dir: z.string().optional().describe('Directory for offloaded worker reports (relative paths resolve against worker cwd; empty string "" restores default <cwd>/.dsh-reports).'),
-    flash_provider: z.string().optional().describe('LLM provider route the flash tier dispatches to. Must be a provider DSH already has configured — see available_providers in this tool\'s output. Empty string restores the built-in DeepSeek default. Configure the provider itself in DSH, not here.'),
-    flash_model: z.string().optional().describe('Model id for the flash tier, as that provider names it (e.g. a local Ollama model). Empty string restores the default.'),
-    pro_provider: z.string().optional().describe('LLM provider route the pro tier dispatches to. Same rules as flash_provider.'),
-    pro_model: z.string().optional().describe('Model id for the pro tier. Empty string restores the default.'),
-    origin_depth_limit: z.number().int().min(1).max(32).optional().describe('Max worker→worker origin-chain depth (default 3). Deeper dispatches are refused to stop recursive self-amplification; raise only for deliberate deep delegation.'),
+    report_dir: z.string().optional().describe('Directory for offloaded worker reports (relative paths resolve against worker cwd; empty string restores <cwd>/.dsh-reports).'),
+    flash_provider: z.string().optional().describe('Provider for flash. The final provider/model pair must match allowed_bindings; empty string clears this session override and is validated too.'),
+    flash_model: z.string().optional().describe('Model for flash. The final provider/model pair must match allowed_bindings; empty string clears this session override and is validated too.'),
+    pro_provider: z.string().optional().describe('Provider for pro. The final provider/model pair must match allowed_bindings; empty string clears this session override and is validated too.'),
+    pro_model: z.string().optional().describe('Model for pro. The final provider/model pair must match allowed_bindings; empty string clears this session override and is validated too.'),
+    origin_depth_limit: z.number().int().min(1).max(32).optional().describe('Max worker→worker origin-chain depth (default 3).'),
     stall_timeout_sec: stallTimeoutSecSchema,
     on_approval: onApprovalSchema,
     max_steps: maxStepsSchema,
     max_output_tokens: maxOutputTokensSchema,
     inline_max_chars: inlineMaxCharsSchema,
-    persistent_sessions: z.boolean().optional().describe('Enable opt-in persistent DSH sessions (default false; global config value otherwise). While off, passing persistent/session_id to dsh_run_worker or calling dsh_session_close fails with PERSISTENT_SESSIONS_DISABLED. Turning it on does NOT change existing dispatches: only calls that pass persistent or session_id use a persistent session.'),
-    reset: z.boolean().optional().describe('true = restore all defaults first'),
+    persistent_sessions: z.boolean().optional().describe('Enable opt-in persistent DSH sessions (default false; global config value otherwise).'),
+    reset: z.boolean().optional().describe('true = restore all global defaults first; the draft is validated before committing'),
   },
 }, async ({ reset, ...patch }) => {
-  if (reset) {
-    for (const k of Object.keys(sessionOverrides)) delete sessionOverrides[k];
+  syncSessionConfig();
+  const draftOverrides = reset ? {} : { ...sessionOverrides };
+  for (const [key, value] of Object.entries(patch)) if (value !== undefined) draftOverrides[key] = value;
+  const globalConfig = readGlobalConfig();
+  const candidateConfig = buildSessionConfig(globalConfig, draftOverrides);
+  const touchesBindings = reset === true || BINDING_OVERRIDE_KEYS.some((key) => Object.hasOwn(patch, key));
+  if (touchesBindings) {
+    const rejectedBindings = TIERS.map((tier) => ({ tier, ...resolveTierBinding(tier, candidateConfig) }))
+      .filter((binding) => !isBindingAllowed(binding, globalConfig));
+    if (rejectedBindings.length > 0) {
+      return text(modelNotAllowedRefusal(rejectedBindings[0], globalConfig, {
+        rejected_bindings: rejectedBindings,
+        bindings: describeBindings(sessionConfig),
+      }));
+    }
   }
-  for (const [k, v] of Object.entries(patch)) if (v !== undefined) sessionOverrides[k] = v;
+
+  if (reset) for (const key of Object.keys(sessionOverrides)) delete sessionOverrides[key];
+  Object.assign(sessionOverrides, draftOverrides);
   syncSessionConfig();
   const reachable = await hubAvailable();
   const activeHubUrl = reachable ? redactHubUrl(getActiveHubUrl()) : null;
-  // Only the hub can enumerate the host's LLM routes (this process has no
-  // ctx.llm), so in standalone mode the list is honestly absent rather than
-  // empty — "we cannot see them" is not "there are none".
+  // Null means the standalone process cannot enumerate host routes, not that
+  // none exist. The allow list above, not this catalog, authorizes a route.
   const available = reachable ? (await hub.providers()).providers : null;
   const bindings = describeBindings(sessionConfig);
-  const custom = Object.entries(bindings).filter(([, b]) => b.custom).map(([tier]) => tier);
-  const unknown = available === null
-    ? []
-    : custom.filter((tier) => !available.some((p) => p.id === bindings[tier].provider));
+  const custom = Object.entries(bindings).filter(([, binding]) => binding.custom).map(([tier]) => tier);
+  const unknown = available === null ? [] : custom.filter((tier) => !available.some((p) => p.id === bindings[tier].provider));
   return text({
     ...sessionConfig,
     hub_reachable: reachable,
     hub_url: activeHubUrl,
     bindings,
+    allowed_bindings: configuredBindings(globalConfig),
     available_providers: available,
     ...(available === null && custom.length > 0
-      ? { providers_note: 'The hub is not reachable, so the configured provider ids could not be checked against what DSH actually has. A route DSH does not know will fail at dispatch, not here.' }
+      ? { providers_note: 'The hub is not reachable, so configured provider ids could not be checked against DSH. A route DSH does not know will fail at dispatch, not here.' }
       : {}),
     ...(unknown.length > 0
       ? { providers_warning: `DSH has no provider route named ${unknown.map((t) => JSON.stringify(bindings[t].provider)).join(', ')} (bound to: ${unknown.join(', ')}). Configure it in DSH first, or these dispatches will fail.` }
       : {}),
     ...(custom.length > 0
-      ? { route_caveat: 'Appearing in available_providers only means an adapter is registered, NOT that it can run a worker. Measured: a route registered purely to re-route another provider fails a dispatch with "registration.adapter.prepareCall is not a function". Nor does DSH report tool-calling support anywhere, and a worker that cannot call tools returns prose and touches no files. A tier bound to a custom route is therefore UNVERIFIED until you call dsh_worker_probe for the configured route; the probe observes one request and is not a permanent capability guarantee.' }
+      ? { route_caveat: 'Appearing in available_providers only means an adapter is registered, NOT that it can run a worker. Measured: a route registered purely to re-route another provider fails a dispatch with "registration.adapter.prepareCall is not a function". Probe the configured route with dsh_worker_probe; a successful probe is one observation, not a permanent capability guarantee.' }
       : {}),
     worker_profiles: listProfiles(),
     max_permission: readMaxPermission() ?? null,
     origin: { chain: INHERITED_ORIGIN.chain, depth: INHERITED_ORIGIN.depth, depth_limit: depthLimitNow() },
   });
 });
-
-// `dsh_spawn_worker` is the ASYNC fan-out tool and is deliberately a pure
-// one-shot surface: persistent sessions need one long-lived hub agent that
-// several BLOCKING turns append to, which is exactly what an async spawn does
-// not provide.
-//
-// The original design assumed "zod will reject an unknown `persistent`", and
-// that assumption was wrong: zod's default object behaviour STRIPS undeclared
-// keys. A live Antigravity + DSH hub run proved it —
-// `dsh_spawn_worker({ task, persistent: true })` silently ran a one-shot task
-// with `persistent: false`, and the caller only discovered it turns later.
-//
-// Two shapes would fix it, and the choice matters:
-//   * `.strict()` rejects anything undeclared, but zod's rejection surfaces as a
-//     generic McpError "Invalid arguments ..." — no stable code to branch on,
-//     and it would also reject every OTHER undeclared key, a much wider
-//     behaviour change than this defect.
-//   * DECLARING them in `inputSchema` would make `tools/list` advertise
-//     `persistent` / `session_id` as usable arguments, contradicting the tool's
-//     contract (and the tool-surface test that pins it).
-// So: keep the advertised schema as the one-shot surface, register the tool with
-// `.passthrough()` (below) so undeclared keys survive parsing instead of being
-// dropped, and refuse the two known ones here with a dedicated code.
-const spawnWorkerShape = {
-  task: z.string().describe('Full task description for the worker, self-contained — the worker has no conversation context, so include absolute paths, acceptance criteria and constraints'),
-  tier: tierSchema,
-  effort: effortSchema,
-  worker: workerSchema,
-  cwd: z.string().optional().describe('Workspace directory for the worker. Relative paths resolve against the caller\'s current workspace; "." or "current" mean the current workspace. Omit for the current workspace.'),
-  allow_concurrent_cwd: allowConcurrentCwdSchema,
-  permission: permissionSchema,
-  preset: presetSchema,
-  // Execution primitives, same semantics as on dsh_run_worker. Deliberately
-  // NOT here: persistent / session_id — this tool is one-shot fan-out and
-  // declares exactly that surface (see the refusal below).
-  stall_timeout_sec: stallTimeoutSecSchema,
-  on_approval: onApprovalSchema,
-  max_steps: maxStepsSchema,
-  max_output_tokens: maxOutputTokensSchema,
-};
-
-// The registered tool's `inputSchema` is a ZodObject built from this shape by
-// the SDK. Its default behaviour strips undeclared keys BEFORE the callback
-// runs, which is what made the refusal below unreachable; `spawnWorkerTool`
-// swaps in the passthrough variant after registration (see below), so extra
-// keys survive parsing and the handler can refuse them by PRESENCE.
-const spawnWorkerTool = server.registerTool('dsh_spawn_worker', {
-  title: 'Spawn DSH worker (async)',
-  description: 'Start a DSH (DeepSeek Harness) coding agent in the background and return immediately with a job id — use it to fan out several workers in parallel. The spawn response carries claims, not results: always fetch each job\'s final result later with dsh_worker_result (which parses { summary, summary_missing } and offloads large or failed outputs to report_path unless full_reply=true). Same tier guidance as dsh_run_worker: flash for mechanical, well-scoped work, pro for multi-file changes and debugging. Set permission ("read-only" | "workspace-write" | "auto" | "full-access") and optional preset per task; the server automatically appends the summary-block contract (read-only: VERDICT + FINDINGS; implementation: CHANGED + VERIFIED + UNVERIFIED). The task string must be self-contained (absolute paths, acceptance criteria, constraints) — the worker sees nothing of your conversation. worker="agy" or "grok" only when the user explicitly asks for that CLI, never a default. Guardrails refuse (never queue) origin-chain recursion and a second writer on the same cwd; allow_concurrent_cwd: true only for read-only fan-out. This tool is ALWAYS one-shot: persistent sessions are only available on dsh_run_worker, and passing persistent or session_id here is refused with PERSISTENT_ASYNC_UNSUPPORTED, never silently ignored.',
-  inputSchema: spawnWorkerShape,
-}, async ({ task, tier, effort, worker, cwd, allow_concurrent_cwd, permission, preset, stall_timeout_sec, on_approval, max_steps, max_output_tokens, ...undeclared }) => {
-  // Presence, not value: `persistent: false` and `session_id: ""` are still a
-  // caller asking for async persistence, and silently degrading that to a cold
-  // one-shot job is the defect. An omitted key is absent from `undeclared`
-  // entirely, which is what keeps an ordinary fan-out dispatch unaffected.
-  if ('persistent' in undeclared || 'session_id' in undeclared) {
-    return codedRefusal(PERSISTENT_ASYNC_UNSUPPORTED, 'PERSISTENT_ASYNC_UNSUPPORTED');
-  }
-  syncSessionConfig();
-  if (!sessionConfig.enabled) return dispatchDisabled();
-  const workDir = resolveWorkerCwd(cwd);
-  const depthLimit = depthLimitNow();
-  if (worker) {
-    // CLI profile dispatch; no hub/standalone involvement, no tier policy.
-    const profile = resolveProfile(worker);
-    const cliTask = prepareCliDispatch({ worker, task, permission, allowConcurrentCwd: !!allow_concurrent_cwd });
-    const origin = extendOrigin({ inherited: INHERITED_ORIGIN, backend: profile.backend, cwd: workDir, source: ORCHESTRATOR, depthLimit });
-    if (!origin.ok) return originRefusal(origin);
-    try {
-      const job = await startCliJob({ worker, task: cliTask, cwd: workDir, source: ORCHESTRATOR, effort, origin: origin.origin, allowConcurrentCwd: !!allow_concurrent_cwd });
-      return text(jobView(job));
-    } catch (err) {
-      if (err instanceof CwdLockError) return text({ error: err.message, rejected_by: 'cwd-lock', holder: err.holder });
-      throw err;
-    }
-  }
-  const perm = resolveWorkerPermission({ permission, allowConcurrentCwd: !!allow_concurrent_cwd });
-  const taskWithContract = appendSummaryContract(task, { permission: perm.permission });
-  const t = applyTierPolicy(tier);
-  const e = effort ?? sessionConfig.default_effort;
-  const effectivePreset = presetForTier(t, preset);
-  if ((await resolveMode()) === 'hub') {
-    const origin = extendOrigin({ inherited: INHERITED_ORIGIN, backend: 'hub', cwd: workDir, source: ORCHESTRATOR, depthLimit });
-    if (!origin.ok) return originRefusal(origin);
-    let lock;
-    try {
-      lock = await acquireDispatchLock({ cwd: workDir, backend: 'hub', mode: 'hub', allowConcurrent: !!allow_concurrent_cwd });
-    } catch (err) {
-      if (err instanceof CwdLockError) return text({ error: err.message, rejected_by: 'cwd-lock', holder: err.holder });
-      throw err;
-    }
-    let spawned;
-    try {
-      spawned = await hub.spawn({ task: taskWithContract, tier: t, effort: e, cwd: workDir, source: ORCHESTRATOR, preset: effectivePreset, permission: perm.permission, allow_concurrent_cwd: !!allow_concurrent_cwd, maxPermission: perm.childMaxPermission, ...bindingForTier(t), stall_timeout_sec: stall_timeout_sec ?? sessionConfig.stall_timeout_sec, on_approval: on_approval ?? sessionConfig.on_approval, max_steps: max_steps !== undefined ? max_steps : sessionConfig.max_steps, max_output_tokens: max_output_tokens !== undefined ? max_output_tokens : sessionConfig.max_output_tokens, origin_chain: origin.origin.chain, origin_depth: origin.origin.depth });
-      updateCwdLockHolder({ cwd: workDir, jobId: spawned.id });
-      hubOrigins.set(spawned.id, origin.origin);
-      hubDispatchMeta.set(spawned.id, { permission: perm.permission, effective_sandbox_mode: perm.effective_sandbox_mode, preset: effectivePreset, ...(perm.permission_warning ? { permission_warning: perm.permission_warning } : {}) });
-    } catch (err) {
-      lock.release();
-      throw err;
-    }
-    attachOrigin(spawned, spawned.id);
-    return text(spawned);
-  }
-  const origin = extendOrigin({ inherited: INHERITED_ORIGIN, backend: 'standalone', cwd: workDir, source: ORCHESTRATOR, depthLimit });
-  if (!origin.ok) return originRefusal(origin);
-  try {
-    const job = await startJob({ task: taskWithContract, tier: t, effort: e, cwd: workDir, source: ORCHESTRATOR, origin: origin.origin, allowConcurrentCwd: !!allow_concurrent_cwd, permission: perm.permission, maxPermission: perm.childMaxPermission, preset: effectivePreset, ...bindingForTier(t) });
-    return text(jobView(job));
-  } catch (err) {
-    if (err instanceof CwdLockError) return text({ error: err.message, rejected_by: 'cwd-lock', holder: err.holder });
-    throw err;
-  }
-});
-
-// Post-registration swap, deliberately narrow: only the PARSE behaviour changes,
-// so undeclared keys reach the callback instead of being stripped. `tools/list`
-// is unaffected because `zodToJsonSchema` reads `properties`, and the advertised
-// contract stays exactly `spawnWorkerShape` — the tool still does not offer
-// persistent/session_id as usable arguments (tests/persistent-sessions-mcp
-// pins that, and it must stay true).
-spawnWorkerTool.inputSchema = z.object(spawnWorkerShape).passthrough();
 
 server.registerTool('dsh_worker_status', {
   title: 'DSH worker status',
@@ -888,30 +1068,30 @@ server.registerTool('dsh_worker_status', {
 
 server.registerTool('dsh_worker_result', {
   title: 'DSH worker result',
-  description: 'Fetch the final result of a worker job, optionally waiting up to wait_seconds. Always call this for spawned jobs: the dsh_spawn_worker response returns only the job id and status claims, never the result. Settled jobs return parsed { summary, summary_missing } from the leading summary block; outputs exceeding inline_max_chars (default 20000 chars; 0 = always offload with heading report_index; -1 = never offload; legacy inline_limit also supported) or non-done jobs are written to report_path (default <cwd>/.dsh-reports/ with .gitignore updated, or ~/.config/dsh-crew/reports fallback when unwritable) and omit full result unless full_reply=true or inline_max_chars=-1. If a result seems missing or stale (for example after a hub restart orphaned the job), verify against the working tree and dsh_worker_status instead of trusting the summary.',
+  description: 'Read the current result of a worker job immediately; this endpoint never waits or polls. Use dsh-watch.mjs (the watch_cmd returned by dsh_swarm_worker) for event-driven completion notification. Settled jobs reuse the Hub settlement summary and report without writing a second report. full_reply=true or inline_max_chars=-1 returns the complete in-memory body; otherwise large done results omit result and non-done results return a bounded preview. If a result seems missing or stale (for example after a hub restart orphaned the job), verify against the working tree and dsh_worker_status.',
   inputSchema: {
     job_id: z.string(),
-    wait_seconds: z.number().int().min(0).max(7200).default(0).describe('0 = return current state immediately'),
     inline_limit: inlineLimitSchema,
     inline_max_chars: inlineMaxCharsSchema,
     full_reply: fullReplySchema,
   },
-}, async ({ job_id, wait_seconds, inline_limit, inline_max_chars, full_reply }) => {
+}, async ({ job_id, inline_limit, inline_max_chars, full_reply }) => {
   syncSessionConfig();
   if (job_id.startsWith('hub-')) {
-    if (!(await hubAvailable())) return text({ error: 'hub not reachable' });
-    const view = await hub.get(job_id, wait_seconds).catch((e) => ({ error: e.message }));
-    if (view && view.id) {
-      attachOrigin(view, view.id);
-      if (view.status !== 'running') {
-        releaseCwdLockByJobId(job_id);
-        return text(finalizeWorkerResult(view, { inline_limit, inline_max_chars, full_reply }));
-      }
+    let view;
+    try {
+      view = await hub.get(job_id, 0);
+    } catch (err) {
+      return text(isHubBusinessError(err) ? hubBusinessRefusal(err) : hubUnreachable(err));
     }
-    return text(view);
+    attachOrigin(view, view.id);
+    if (view.status === 'running') return text(view);
+    releaseCwdLockByJobId(job_id);
+    if (!Object.hasOwn(view, 'result')) return text(view);
+    return text(finalizeWorkerResult(view, { inline_limit, inline_max_chars, full_reply }));
   }
-  if (!getJob(job_id)) return text({ error: `no such job: ${job_id}` });
-  const job = await waitJob(job_id, wait_seconds > 0 ? wait_seconds * 1000 : 1);
+  const job = getJob(job_id);
+  if (!job) return text({ error: `no such job: ${job_id}` });
   const view = jobView(job, { withResult: true });
   if (view.status === 'running') return text(view);
   return text(finalizeWorkerResult(view, { inline_limit, inline_max_chars, full_reply }));
@@ -923,12 +1103,14 @@ server.registerTool('dsh_worker_cancel', {
   inputSchema: { job_id: z.string() },
 }, async ({ job_id }) => {
   if (job_id.startsWith('hub-')) {
-    if (!(await hubAvailable())) return text({ error: 'hub not reachable' });
-    const view = await hub.cancel(job_id).catch((e) => ({ error: e.message }));
-    if (view && view.id) {
-      attachOrigin(view, view.id);
-      releaseCwdLockByJobId(job_id); // cancelled = holder being disposed
+    let view;
+    try {
+      view = await hub.cancel(job_id);
+    } catch (err) {
+      return text(isHubBusinessError(err) ? hubBusinessRefusal(err) : hubUnreachable(err));
     }
+    attachOrigin(view, view.id);
+    releaseCwdLockByJobId(job_id); // cancelled = holder being disposed
     return text(view);
   }
   if (!getJob(job_id)) return text({ error: `no such job: ${job_id}` });
