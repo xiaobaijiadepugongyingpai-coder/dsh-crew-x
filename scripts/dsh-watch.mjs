@@ -1,25 +1,37 @@
 #!/usr/bin/env node
 // dsh-watch — wait quietly for one or more DSH Hub jobs (hub-*) to reach a
-// terminal state, then print exactly ONE compact JSON line on stdout.
+// terminal state, then print exactly ONE JSON line on stdout.
 //
-//   node scripts/dsh-watch.mjs --job <id1[,id2...]> [--deadline <sec>] [--poll <sec>] [--mode any|all]
+//   node scripts/dsh-watch.mjs --job <id1[,id2...]> [--mode all|any] [--coalesce <sec>]
+//                               [--deadline <sec>] [--poll <sec>]
 //
 // Zero third-party dependencies: node: builtins plus ../src/hub-client.mjs.
-// Nothing is printed while polling — stdout receives the final line and
-// nothing else — so an orchestrator can pipe/parse it without noise. Every
-// emitted line is guaranteed shorter than 150 characters (formatCompactLine
-// degrades the record array to a statistical summary before that can break).
+// Nothing is printed while watching — stdout receives the final line and
+// nothing else — so an orchestrator can pipe/parse it without noise. The line
+// is compact but NEVER at the price of a job id: every id is always printed in
+// full (see formatCompactLine's three-level ladder).
 //
-// Exit codes: 0 = settled, 2 = deadline (still running / not all settled),
-// 1 = bad CLI arguments or the hub stayed unreachable (4 consecutive rounds).
+// Transport (v0.3.0): the watcher is EVENT-DRIVEN. It consumes the hub's
+// multi-job long-poll `GET /_dsh/dsh-crew/jobs/wait` in ≤60 s slices, so the
+// hub answers the moment a job settles instead of on a poll cadence. A hub
+// too old to serve that route answers 404, and the watcher latches a fallback
+// to per-job `GET /jobs/:id?wait=0` polling at the `--poll` cadence.
 //
-// The hub client (`hub.get(id, 0)`) is the same one the MCP server uses; a
-// 404 or an error mentioning "no such job" means the job is gone from a live
-// hub's registry, which is reported as the terminal pseudo-state "missing"
-// rather than folding into "unreachable" (a vanished job must not look like a
-// dead hub, or every typo'd id would trip the unreachable circuit breaker).
+// `--deadline 0` (the default) means NO wall-clock deadline: the watcher waits
+// until the jobs really settle (a stuck worker is the hub's stall_timeout_sec
+// business, not this process's). A positive deadline bounds the wait by the
+// clock and exits 2 with the current snapshot and a ready-to-run
+// `next_watch_cmd` when it expires.
+//
+// Exit codes: 0 = settled (or partially settled + missing), 2 = deadline,
+// 1 = bad CLI arguments / every requested id missing / hub unreachable.
+//
+// The hub client (`hub.waitJobs` / `hub.get(id, 0)`) is the same one the MCP
+// server uses. A 404 from `/jobs/wait` means "old hub" and latches the legacy
+// fallback; a 404 from `/jobs/:id` means "no such job", reported as the
+// terminal pseudo-state "missing".
 
-import { pathToFileURL } from 'node:url';
+import { pathToFileURL, fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { hub } from '../src/hub-client.mjs';
@@ -27,18 +39,24 @@ import { hub } from '../src/hub-client.mjs';
 /** Exit-code contract, exported so tests and callers share one source. */
 export const EXIT_CODES = Object.freeze({ settled: 0, unreachable: 1, badArgs: 1, deadline: 2 });
 
-/** Hard ceiling for one emitted line (spec: strictly < 150 characters). */
-export const MAX_LINE_CHARS = 150;
+/** Longest single `/jobs/wait` slice (the hub clamps to the same ceiling). */
+export const MAX_WAIT_SLICE_SEC = 60;
 
-const DEFAULT_DEADLINE_SEC = 900;
+/** Consecutive whole-slice transport failures before "unreachable". */
+export const MAX_UNREACHABLE_STREAK = 5;
+
+/** Floor of the adaptive one-line budget: `max(8192, jobs * 512)`. */
+export const MIN_LINE_CHARS = 8192;
+const LINE_CHARS_PER_JOB = 512;
+
+const DEFAULT_DEADLINE_SEC = 0;
 const DEFAULT_POLL_SEC = 4;
 const MIN_POLL_SEC = 1;
 const MAX_POLL_SEC = 30;
-// "整轮不可达" must persist across rounds before giving up: one flaky probe
-// (a hub restart, a transient ECONNREFUSED) should not abort a long watch.
-const MAX_UNREACHABLE_ROUNDS = 3;
+const MIN_COALESCE_SEC = 0;
+const MAX_COALESCE_SEC = 30;
 const POLL_ENV = 'DSH_WATCH_POLL_MS';
-const DEFAULT_MAX_LEN = 148;
+const ERROR_CLIP_CHARS = 120;
 
 // ---------------------------------------------------------------------------
 // argv parsing
@@ -49,20 +67,22 @@ const DEFAULT_MAX_LEN = 148;
  *
  * @param {string[]} argv  arguments WITHOUT the node/script prefix
  * @param {Record<string,string|undefined>} [env]  defaults to process.env
- * @returns {{ok:true,jobs:string[],mode:'any'|'all',deadlineSec:number,pollSec:number,pollMs:number}
- *          |{ok:false,error:string,jobs:string[],mode:'any'|'all',deadlineSec:number,pollSec:number,pollMs:number}}
+ * @returns {{ok:true,jobs:string[],mode:'any'|'all',coalesceSec:number,coalesceMs:number,
+ *            deadlineSec:number,pollSec:number,pollMs:number,scriptPath:string}
+ *          |{ok:false,error:string,r:'bad_args',jobs:string[],mode:'any'|'all',coalesceSec:number,
+ *            coalesceMs:number,deadlineSec:number,pollSec:number,pollMs:number,scriptPath:string}}
  *
  * `--job` accepts a comma-separated list and may repeat; ids are trimmed,
- * de-duplicated (order preserved) and empty entries dropped. `--poll` is
- * clamped to 1..30 s. `DSH_WATCH_POLL_MS` (positive integer milliseconds)
- * overrides the interval so unit tests can run a whole watch in tens of ms.
+ * de-duplicated (order preserved) and empty entries dropped.
+ * `--deadline` accepts `n >= 0` and DEFAULTS TO 0 (no deadline); `--coalesce`
+ * accepts `0 <= sec <= 30`; `--poll` is clamped to 1..30 s. `DSH_WATCH_POLL_MS`
+ * (positive integer milliseconds) overrides the interval so unit tests can run
+ * a whole watch in tens of ms.
  */
 export function parseWatchArgs(argv = [], env = process.env) {
   const list = Array.isArray(argv) ? argv : [];
   const rawJobs = [];
-  let deadlineRaw;
-  let pollRaw;
-  let modeRaw;
+  const values = new Map(); // option name -> raw string
   let error = null;
   const setError = (message) => { if (error === null) error = message; };
 
@@ -73,8 +93,21 @@ export function parseWatchArgs(argv = [], env = process.env) {
     const eq = token.indexOf('=');
     const name = eq === -1 ? token : token.slice(0, eq);
     let value = eq === -1 ? undefined : token.slice(eq + 1);
-    if (name !== '--job' && name !== '--deadline' && name !== '--poll' && name !== '--mode') {
+    if (!KNOWN_OPTIONS.has(name)) {
       setError(`unknown option ${name}`);
+      continue;
+    }
+    if (name === '--job') {
+      if (value === undefined) {
+        const next = list[i + 1];
+        if (next === undefined || (typeof next === 'string' && next.startsWith('--'))) {
+          setError(`missing value for ${name}`);
+          continue;
+        }
+        value = next;
+        i += 1;
+      }
+      rawJobs.push(value);
       continue;
     }
     if (value === undefined) {
@@ -86,10 +119,7 @@ export function parseWatchArgs(argv = [], env = process.env) {
       value = next;
       i += 1;
     }
-    if (name === '--job') rawJobs.push(value);
-    else if (name === '--deadline') deadlineRaw = value;
-    else if (name === '--poll') pollRaw = value;
-    else modeRaw = value;
+    values.set(name, value);
   }
 
   const jobs = dedupe(
@@ -100,25 +130,36 @@ export function parseWatchArgs(argv = [], env = process.env) {
   );
 
   let deadlineSec = DEFAULT_DEADLINE_SEC;
-  if (deadlineRaw !== undefined) {
-    const text = String(deadlineRaw).trim();
+  if (values.has('--deadline')) {
+    const text = String(values.get('--deadline')).trim();
     const n = Number(text);
-    if (text === '' || !Number.isFinite(n) || n <= 0) setError('invalid --deadline');
+    if (text === '' || !Number.isFinite(n) || n < 0) setError('invalid --deadline');
     else deadlineSec = n;
   }
 
+  let coalesceSec = MIN_COALESCE_SEC;
+  if (values.has('--coalesce')) {
+    const text = String(values.get('--coalesce')).trim();
+    const n = Number(text);
+    if (text === '' || !Number.isFinite(n) || n < MIN_COALESCE_SEC || n > MAX_COALESCE_SEC) {
+      setError('invalid --coalesce');
+    } else {
+      coalesceSec = n;
+    }
+  }
+
   let pollSec = DEFAULT_POLL_SEC;
-  if (pollRaw !== undefined) {
+  if (values.has('--poll')) {
     // `--poll` has no invalid form by design: the spec calls for a clamp, so a
     // value outside 1..30 s (or one that is not a number at all) is pulled back
     // into range rather than rejected — a bad cadence must never abort a watch.
-    const n = Number(String(pollRaw).trim());
+    const n = Number(String(values.get('--poll')).trim());
     if (Number.isFinite(n)) pollSec = clamp(n, MIN_POLL_SEC, MAX_POLL_SEC);
   }
 
   let mode = 'all';
-  if (modeRaw !== undefined) {
-    const text = String(modeRaw).trim().toLowerCase();
+  if (values.has('--mode')) {
+    const text = String(values.get('--mode')).trim().toLowerCase();
     if (text === 'any' || text === 'all') mode = text;
     else setError('invalid --mode');
   }
@@ -139,9 +180,37 @@ export function parseWatchArgs(argv = [], env = process.env) {
 
   if (jobs.length === 0) setError('missing --job');
 
-  const base = { jobs, mode, deadlineSec, pollSec, pollMs };
+  const base = {
+    jobs,
+    mode,
+    coalesceSec,
+    coalesceMs: Math.round(coalesceSec * 1000),
+    deadlineSec,
+    pollSec,
+    pollMs,
+    scriptPath: scriptPathForCli(),
+  };
   if (error !== null) return withAliases({ ok: false, r: 'bad_args', error, ...base });
   return withAliases({ ok: true, ...base });
+}
+
+const KNOWN_OPTIONS = new Set(['--job', '--deadline', '--poll', '--mode', '--coalesce']);
+
+/** The absolute path of THIS script, as `node <path>` would re-invoke it. */
+function scriptPathForCli() {
+  const own = fileURLToPath(import.meta.url);
+  const entry = process.argv[1];
+  if (typeof entry !== 'string' || entry === '') return own;
+  try {
+    if (pathToFileURL(resolve(entry)).href === import.meta.url) return resolve(entry);
+    if (process.platform === 'win32'
+      && pathToFileURL(resolve(entry)).href.toLowerCase() === import.meta.url.toLowerCase()) {
+      return resolve(entry);
+    }
+  } catch {
+    // fall through to the module's own path
+  }
+  return own;
 }
 
 // ---------------------------------------------------------------------------
@@ -149,13 +218,15 @@ export function parseWatchArgs(argv = [], env = process.env) {
 // ---------------------------------------------------------------------------
 
 /**
- * Poll the hub until the settle condition (mode any/all) or a stop condition
- * (deadline, hub unreachable) holds. Never writes to stdout.
+ * Wait until the settle condition (mode any/all) or a stop condition (deadline,
+ * every id missing, hub unreachable) holds. Never writes to stdout.
  *
- * Injected for tests: `hub` (any `{ get }`, or a full `createHubClient()`
- * result), `sleep(ms)`, `now()`, `pollMs`, `deadlineMs`.
+ * Injected for tests: `hub` (an object exposing `waitJobs` and/or `get`), `sleep`,
+ * `now`, `pollMs`, `coalesceMs`, `deadlineMs`, `scriptPath`.
  *
- * @returns {Promise<{ok:boolean,r:'settled'|'deadline'|'hub_unreachable'|'bad_args',j?:object[],e?:string}>}
+ * @returns {Promise<{ok:boolean,
+ *   r:'settled'|'deadline'|'missing'|'unreachable'|'bad_args',
+ *   settled?:object[], run?:string[], missing?:string[], next_watch_cmd?:string, e?:string}>}
  */
 export async function runWatch(options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
@@ -172,12 +243,24 @@ export async function runWatch(options = {}) {
   const sleep = typeof opts.sleep === 'function' ? opts.sleep : (ms) => delay(ms);
   const now = typeof opts.now === 'function' ? opts.now : () => Date.now();
   const deadlineMs = resolveDeadlineMs(opts);
-  const intervalMs = resolveIntervalMs(opts);
-  // A frozen/injected clock must never turn this into an unbounded loop, so the
-  // deadline is ALSO enforced as a round budget derived from the same two
-  // numbers. The floor of 8 rounds keeps a tiny/degenerate interval from
-  // cutting a legitimately slow-settling job short.
-  const roundCap = Math.max(8, Math.ceil(deadlineMs / Math.max(1, intervalMs)) + 4);
+  const coalesceMs = resolveCoalesceMs(opts);
+  const pollMs = resolveIntervalMs(opts);
+  const scriptPath = typeof opts.scriptPath === 'string' && opts.scriptPath !== ''
+    ? opts.scriptPath
+    : fileURLToPath(import.meta.url);
+
+  // The wall clock only bounds the wait when the caller asked for one. With
+  // `--deadline 0` there is no outer deadline at all and no round cap either,
+  // so a legitimately slow job is never cut short (the hub's stall_timeout_sec
+  // is the only backstop).
+  const startedAt = now();
+  const deadlineReached = () => Number.isFinite(deadlineMs) && now() - startedAt >= deadlineMs;
+  const remainingMs = () => (Number.isFinite(deadlineMs) ? Math.max(0, deadlineMs - (now() - startedAt)) : Infinity);
+
+  let unreachableStreak = 0;
+  let legacyFallback = false;
+  // Legacy-fallback coalescing window (absolute `now()` timestamp or null).
+  let coalesceUntil = null;
 
   // Every watched id owns one record for the whole run: a job that settles
   // keeps its last known state instead of being re-queried, which is what
@@ -185,53 +268,160 @@ export async function runWatch(options = {}) {
   const records = new Map();
   for (const id of ids) records.set(id, { id, st: 'running', sr: null, s: 0 });
   const settledIds = new Set();
+  const missingIds = new Set();
 
-  const startedAt = now();
-  let unreachableStreak = 0;
-  let round = 0;
+  const snapshotResult = (ok, r) => {
+    const settled = ids.filter((id) => settledIds.has(id)).map((id) => records.get(id));
+    const run = ids.filter((id) => !settledIds.has(id) && !missingIds.has(id));
+    const missing = ids.filter((id) => missingIds.has(id));
+    const out = { ok, r, settled, run };
+    if (missing.length > 0) out.missing = missing;
+    if (run.length > 0) {
+      // `Infinity` (no deadline) is spelled `0` on the command line, exactly
+      // like the argument that produced it.
+      out.next_watch_cmd = buildNextWatchCmd({
+        ids: run,
+        mode,
+        coalesceSec: coalesceMs / 1000,
+        deadlineSec: Number.isFinite(deadlineMs) ? deadlineMs / 1000 : 0,
+        scriptPath,
+      });
+    }
+    return out;
+  };
 
   for (;;) {
-    round += 1;
-    const pending = ids.filter((id) => !settledIds.has(id));
-    if (pending.length > 0) {
-      const outcomes = await Promise.all(pending.map((id) => queryOne(client, id)));
-      let answeredHits = 0;
-      let unreachableHits = 0;
-      for (const outcome of outcomes) {
-        if (outcome.kind === 'ok' || outcome.kind === 'missing') {
-          answeredHits += 1;
-          // Key by the id we ASKED for, not by whatever id the hub echoed, so
-          // the final snapshot always covers every requested job in order.
-          records.set(outcome.key, outcome.rec);
-          if (outcome.terminal) settledIds.add(outcome.key);
-        } else if (outcome.kind === 'error') {
-          // The hub answered with a 4xx for that id: it is alive, the job is
-          // simply not readable yet. Counts as reachable, never as terminal.
-          answeredHits += 1;
-        } else {
-          unreachableHits += 1;
-        }
+    const pending = ids.filter((id) => !settledIds.has(id) && !missingIds.has(id));
+    if (coalesceUntil !== null) {
+      // Legacy coalescing window is open: it overrides the `any` early exit
+      // until it expires (or the outer deadline cuts it short, since at least
+      // one job has already settled) — or everything settles early.
+      if (pending.length === 0 || now() >= coalesceUntil || deadlineReached()) {
+        return snapshotResult(true, 'settled');
       }
-      // One answered request proves the hub is up again, so the streak resets;
-      // only a round where EVERY query failed to connect keeps counting.
-      if (answeredHits > 0) unreachableStreak = 0;
-      else if (unreachableHits > 0 && unreachableHits === outcomes.length) unreachableStreak += 1;
+    } else {
+      // Initial condition (and the condition after every wake): does the
+      // tracked set already satisfy `mode`? Only the still-running, known ids
+      // are re-asked; a settled or missing id is never queried again.
+      if (pending.length === 0 || satisfiesMode(mode, settledIds.size, ids.length, missingIds.size)) {
+        return verdict(ids, settledIds, missingIds, snapshotResult);
+      }
+      if (deadlineReached()) return snapshotResult(false, 'deadline');
     }
 
-    const snapshot = ids.map((id) => records.get(id));
-    const settledEnough = mode === 'any' ? settledIds.size > 0 : settledIds.size === ids.length;
-    if (settledEnough) return { ok: true, r: 'settled', j: snapshot };
-    const deadlineReached = now() - startedAt >= deadlineMs || round >= roundCap;
-    // An unreachable hub is reported AS unreachable, not as a deadline: at the
-    // deadline the `deadline` verdict would claim we merely ran out of time
-    // while every single query was actually failing to connect. So the
-    // unreachable verdict wins over the clock (and over the round cap).
-    if (unreachableStreak > MAX_UNREACHABLE_ROUNDS || (deadlineReached && unreachableStreak > 0)) {
-      return { ok: false, r: 'hub_unreachable', j: snapshot };
+    let snap;
+    try {
+      snap = legacyFallback
+        ? await pollLegacy(client, pending)
+        : await waitSlice(client, { ids: pending, mode, coalesceMs, waitSec: sliceSeconds(remainingMs()) });
+    } catch (err) {
+      if (!legacyFallback && statusOf(err) === 404) {
+        // An old hub has no `/jobs/wait` route: its `GET /jobs/:id` wildcard
+        // answered "no such job" for the id "wait". Latch the fallback and
+        // keep going on the per-job polling path from now on.
+        legacyFallback = true;
+        unreachableStreak = 0;
+        continue;
+      }
+      unreachableStreak += 1;
+      // A positive deadline that expires during an outage is reported as the
+      // deadline (with the snapshot); only a streak of whole failures with no
+      // end in sight is "unreachable".
+      if (deadlineReached()) return snapshotResult(false, 'deadline');
+      if (unreachableStreak >= MAX_UNREACHABLE_STREAK) {
+        return { ...snapshotResult(false, 'unreachable'), e: clipError(err) };
+      }
+      const backoffMs = Math.min(pollMs, remainingMs());
+      if (backoffMs > 0) await sleep(backoffMs);
+      continue;
     }
-    if (deadlineReached) return { ok: false, r: 'deadline', j: snapshot };
-    await sleep(intervalMs);
+    unreachableStreak = 0;
+    const before = settledIds.size;
+    applySnapshot(snap, { records, settledIds, missingIds, ids });
+
+    // Legacy fallback has no hub-side coalescing, so the FIXED window is
+    // emulated here: the first `any`-mode settlement that still leaves jobs
+    // running opens a window of exactly `coalesceMs` (never slides); the
+    // watcher keeps polling until it expires or everything settles.
+    if (legacyFallback && mode === 'any' && coalesceMs > 0 && coalesceUntil === null) {
+      const stillRunning = ids.some((id) => !settledIds.has(id) && !missingIds.has(id));
+      if (settledIds.size > before && stillRunning) coalesceUntil = now() + coalesceMs;
+    }
+    if (legacyFallback) {
+      const nextPending = ids.filter((id) => !settledIds.has(id) && !missingIds.has(id));
+      const willContinue = coalesceUntil !== null
+        ? (nextPending.length > 0 && now() < coalesceUntil && !deadlineReached())
+        : (nextPending.length > 0 && !satisfiesMode(mode, settledIds.size, ids.length, missingIds.size) && !deadlineReached());
+      if (willContinue) {
+        const coalesceRem = coalesceUntil !== null ? Math.max(0, coalesceUntil - now()) : Infinity;
+        const pauseMs = Math.min(pollMs, remainingMs(), coalesceRem);
+        if (pauseMs > 0) await sleep(pauseMs);
+      }
+    }
   }
+}
+
+/** Decide the terminal verdict for the current tracked state. */
+function verdict(ids, settledIds, missingIds, snapshotResult) {
+  if (missingIds.size > 0 && settledIds.size === 0 && missingIds.size === ids.length) {
+    return snapshotResult(false, 'missing');
+  }
+  return snapshotResult(true, 'settled');
+}
+
+/** `mode any` stops at the first settlement; `mode all` when nothing runs. */
+function satisfiesMode(mode, settledCount, total, missingCount) {
+  if (mode === 'any') return settledCount + missingCount > 0;
+  return settledCount + missingCount === total;
+}
+
+/**
+ * One `/jobs/wait` slice. The slice length follows the remaining budget so
+ * a positive deadline is never overshot by more than the request margin;
+ * without a deadline it is the full 60 s ceiling.
+ */
+function sliceSeconds(remainingMs) {
+  if (!Number.isFinite(remainingMs)) return MAX_WAIT_SLICE_SEC;
+  return Math.min(MAX_WAIT_SLICE_SEC, Math.max(1, Math.ceil(remainingMs / 1000)));
+}
+
+async function waitSlice(client, { ids, mode, coalesceMs, waitSec }) {
+  if (typeof client.waitJobs !== 'function') {
+    const err = new Error('hub client has no waitJobs');
+    err.status = 404;
+    throw err;
+  }
+  return client.waitJobs({ ids, mode, wait: waitSec, coalesceMs });
+}
+
+/**
+ * Legacy fallback: one `GET /jobs/:id?wait=0` per pending id, then a pause.
+ * Returns a `{ settled, running, missing }` shape so the caller applies it
+ * exactly like a `/jobs/wait` answer.
+ */
+async function pollLegacy(client, pending) {
+  const outcomes = await Promise.all(pending.map((id) => queryOne(client, id)));
+  const settled = [];
+  const running = [];
+  const missing = [];
+  for (const outcome of outcomes) {
+    if (outcome.kind === 'missing') {
+      missing.push(outcome.key);
+      continue;
+    }
+    if (outcome.kind === 'ok') {
+      (outcome.terminal ? settled : running).push(outcome.view);
+      continue;
+    }
+    if (outcome.kind === 'error') {
+      // The hub answered with a 4xx for that id: it is alive, the job is
+      // simply not readable yet. Treated as still running for this round.
+      running.push(outcome.key);
+      continue;
+    }
+    throw outcome.error;
+  }
+  return { ok: true, settled, running, missing };
 }
 
 /** Query one job; classify the answer instead of throwing at the caller. */
@@ -239,162 +429,169 @@ async function queryOne(client, key) {
   try {
     const job = await client.get(key, 0);
     if (!job || typeof job !== 'object') {
-      return { kind: 'missing', key, rec: missingRecord(key), terminal: true };
+      return { kind: 'missing', key, view: { id: String(key), st: 'missing' } };
     }
-    return { kind: 'ok', key, rec: recordFromJob(key, job), terminal: job.status !== 'running' };
+    const terminal = job.status !== 'running';
+    // The raw job body is passed through: `applySnapshot` → `recordFromView`
+    // reads `status` / `stopReason` / `step` / `summary` / `report_path` from
+    // it exactly as it does from a `/jobs/wait` settled view.
+    return { kind: 'ok', key, terminal, view: job };
   } catch (err) {
-    if (isMissingJobError(err)) return { kind: 'missing', key, rec: missingRecord(key), terminal: true };
+    if (isMissingJobError(err)) return { kind: 'missing', key, view: { id: String(key), st: 'missing' } };
     // Any HTTP status means the hub ANSWERED: a refusal is not an outage.
     if (hasHttpStatus(err)) return { kind: 'error', key, error: err };
     return { kind: 'unreachable', key, error: err };
   }
 }
 
-/** 404 / "no such job" ⇒ the hub is alive but the id is gone. */
-function isMissingJobError(err) {
-  if (!err) return false;
-  const status = statusOf(err);
-  if (status === 404) return true;
-  return /no such job/i.test(String(err?.message ?? err));
+/** Fold one hub answer (`settled` / `running` / `missing`) into the records. */
+function applySnapshot(snap, ctx) {
+  for (const view of Array.isArray(snap?.settled) ? snap.settled : []) {
+    const key = keyForId(view?.id, ctx);
+    if (key === null) continue;
+    ctx.records.set(key, recordFromView(key, view));
+    ctx.settledIds.add(key);
+  }
+  for (const id of Array.isArray(snap?.running) ? snap.running : []) {
+    const key = keyForId(id, ctx);
+    if (key === null || ctx.settledIds.has(key)) continue;
+    const prev = ctx.records.get(key);
+    ctx.records.set(key, { id: key, st: 'running', sr: prev?.sr ?? null, s: prev?.s ?? 0 });
+    ctx.missingIds.delete(key);
+  }
+  for (const id of Array.isArray(snap?.missing) ? snap.missing : []) {
+    const key = keyForId(id, ctx);
+    if (key === null || ctx.settledIds.has(key)) continue;
+    ctx.missingIds.add(key);
+    ctx.records.set(key, { id: key, st: 'missing', sr: 'not_found', s: 0 });
+  }
 }
 
 /**
- * Any HTTP status means the hub responded and only the request failed. A
- * network failure (ECONNREFUSED, DNS, abort) carries no status and is the only
- * shape that counts toward the unreachable streak.
+ * Map an id echoed by the hub back to the id we ASKED for, so the final
+ * snapshot always covers every requested job in its original spelling.
  */
-function hasHttpStatus(err) {
-  return Number.isFinite(statusOf(err));
+function keyForId(value, ctx) {
+  if (typeof value !== 'string' || value === '') return null;
+  if (ctx.records.has(value)) return value;
+  return null;
 }
 
-function statusOf(err) {
-  const raw = err?.status ?? err?.statusCode ?? err?.response?.status;
-  return raw === undefined || raw === null ? NaN : Number(raw);
-}
-
-function recordFromJob(id, job) {
+/** Shape a settled job view for the output (`sr`, `s`, summary, report, error). */
+function recordFromView(id, view) {
   const rec = {
-    id: String(job.id ?? id),
-    st: typeof job.status === 'string' && job.status !== '' ? job.status : 'unknown',
-    sr: job.stopReason ?? null,
-    s: toStep(job.step),
+    id,
+    st: typeof view.status === 'string' && view.status !== '' ? view.status : 'unknown',
+    sr: view.stopReason ?? view.sr ?? null,
+    s: toStep(view.step ?? view.s),
   };
-  if (job.dispose_timed_out === true) rec.dto = 1;
+  if (typeof view.summary === 'string' && view.summary !== '') rec.summary = view.summary;
+  if (typeof view.report_path === 'string' && view.report_path !== '') rec.report_path = view.report_path;
+  if (view.report_index !== undefined && view.report_index !== null) rec.report_index = view.report_index;
+  if (view.dispose_timed_out === true) rec.dto = 1;
+  const errText = errorTextOf(view);
+  if (errText) rec.error = errText;
   return rec;
 }
 
-function missingRecord(id) {
-  return { id: String(id), st: 'missing', sr: 'not_found', s: 0 };
+function errorTextOf(view) {
+  const raw = view.error ?? view.err;
+  if (raw === undefined || raw === null || raw === '') return null;
+  const text = typeof raw === 'string' ? raw : (raw.message ? String(raw.message) : JSON.stringify(raw));
+  return text === '' ? null : text;
 }
 
 // ---------------------------------------------------------------------------
-// one-line compact output
+// one-line output
 // ---------------------------------------------------------------------------
 
 /**
- * Render the payload as ONE line, guaranteed shorter than `maxLen` (default
- * 148, so the line is strictly under 150 characters).
- *
- * Degradation ladder:
- *   1. full records        {"ok":true,"r":"settled","j":[{"id","st","sr","s"}]}
- *   2. full ids, `sr` dropped
- *   3. ids cut to 12 chars, `sr` dropped
- *   4. statistical summary {"ok","r","done","fail","run","first"}
- *   5. extreme fallback (still valid JSON, still under the cap)
+ * Adaptive budget for one emitted line: at least 8192 chars, growing with the
+ * number of tracked jobs so a normal run never needs to degrade at all.
  */
-export function formatCompactLine(payload, maxLen = DEFAULT_MAX_LEN) {
+export function resolveMaxLineChars(totalJobs, injected) {
+  if (Number.isFinite(injected) && injected > 0) return Math.floor(injected);
+  return Math.max(MIN_LINE_CHARS, Math.max(0, Number(totalJobs) || 0) * LINE_CHARS_PER_JOB);
+}
+
+/**
+ * Render the payload as ONE line of valid JSON. Job ids are NEVER truncated.
+ *
+ * Degradation ladder (each level only when the previous one exceeds the budget):
+ *   1. full   { ok, r, settled:[{id,st,sr,s,summary?,report_path?,report_index?,err?}], run, missing?, next_watch_cmd? }
+ *   2. lean   settled stripped to { id, st, sr?, report_path? } (no summary / index / err)
+ *   3. buckets { ok, r, done:[ids], fail:[ids], run:[ids], missing?, next_watch_cmd? }
+ *              — emitted as is even if it exceeds the budget; an id is never cut.
+ *
+ * @param {object} payload  `{ ok, r, settled, run, missing?, next_watch_cmd?, e? }`
+ * @param {number} [maxLen]  budget override (tests); defaults to the adaptive value
+ */
+export function formatCompactLine(payload, maxLen) {
   const p = payload && typeof payload === 'object' ? payload : {};
   const ok = p.ok === true;
   const reason = typeof p.r === 'string' && p.r !== '' ? p.r : (ok ? 'settled' : 'deadline');
-  const records = Array.isArray(p.j) ? p.j.filter((rec) => rec && typeof rec === 'object') : [];
+  const settled = Array.isArray(p.settled) ? p.settled.filter((rec) => rec && typeof rec === 'object') : [];
+  const run = stringList(p.run);
+  const missing = stringList(p.missing);
   const extra = typeof p.e === 'string' && p.e !== '' ? { e: p.e } : null;
-  const limit = Number.isFinite(maxLen) && maxLen > 0
-    ? Math.min(Math.floor(maxLen), MAX_LINE_CHARS - 1)
-    : DEFAULT_MAX_LEN;
+  const next = typeof p.next_watch_cmd === 'string' && p.next_watch_cmd !== '' ? p.next_watch_cmd : null;
+  const limit = resolveMaxLineChars(settled.length + run.length + missing.length, maxLen);
 
-  const full = buildLine(ok, reason, records, { extra });
-  if (full.length < limit) return full;
+  const base = { ok, r: reason, ...(extra ?? {}) };
+  const tail = {
+    ...(missing.length > 0 ? { missing } : {}),
+    ...(next ? { next_watch_cmd: next } : {}),
+  };
 
-  // Drop stopReason first while preserving full job IDs so callers can pass
-  // every returned id directly to dsh_worker_result without 404s.
-  const noSr = buildLine(ok, reason, records, { idLen: 0, withSr: false, extra });
-  if (noSr.length < limit) return noSr;
+  const full = JSON.stringify({ ...base, settled: settled.map(fullRecord), ...(run.length > 0 ? { run } : {}), ...tail });
+  if (full.length <= limit) return full;
 
-  const short = buildLine(ok, reason, records, { idLen: 12, withSr: false, extra });
-  if (short.length < limit) return short;
+  const lean = JSON.stringify({ ...base, settled: settled.map(leanRecord), ...(run.length > 0 ? { run } : {}), ...tail });
+  if (lean.length <= limit) return lean;
 
-  const summary = summarize(ok, reason, records);
-  const summaryLine = JSON.stringify(summary);
-  if (summaryLine.length < limit) return summaryLine;
-
-  return extremeLine(summary, limit);
+  const done = [];
+  const fail = [];
+  for (const rec of settled) {
+    (rec.st === 'done' ? done : fail).push(String(rec.id ?? ''));
+  }
+  return JSON.stringify({ ...base, done, fail, ...(run.length > 0 ? { run } : {}), ...tail });
 }
 
-function buildLine(ok, reason, records, { idLen = 0, withSr = true, extra = null } = {}) {
-  const out = { ok: !!ok, r: String(reason) };
-  if (extra) {
-    for (const [key, value] of Object.entries(extra)) {
-      if (value !== undefined) out[key] = value;
-    }
-  }
-  // An argument-error line carries only the message: an empty `"j":[]` there
-  // would spend bytes on a run that never started.
-  if (records.length > 0 || out.e === undefined) {
-    out.j = records.map((rec) => compactRecord(rec, idLen, withSr));
-  }
-  return JSON.stringify(out);
-}
-
-function compactRecord(rec, idLen, withSr) {
-  const id = String(rec.id ?? '');
-  const out = { id: idLen > 0 ? id.slice(0, idLen) : id, st: String(rec.st ?? 'unknown') };
-  if (withSr && rec.sr !== null && rec.sr !== undefined && rec.sr !== '') out.sr = rec.sr;
-  out.s = toStep(rec.s);
+function fullRecord(rec) {
+  const out = { id: String(rec.id ?? ''), st: String(rec.st ?? 'unknown'), sr: rec.sr ?? null, s: toStep(rec.s) };
+  if (typeof rec.summary === 'string' && rec.summary !== '') out.summary = rec.summary;
+  if (typeof rec.report_path === 'string' && rec.report_path !== '') out.report_path = rec.report_path;
+  if (rec.report_index !== undefined && rec.report_index !== null) out.report_index = rec.report_index;
   if (rec.dto === 1 || rec.dto === true) out.dto = 1;
+  const err = errorTextOf(rec);
+  if (err) out.err = clipError(err);
   return out;
 }
 
-function summarize(ok, reason, records) {
-  let done = 0;
-  let fail = 0;
-  let run = 0;
-  for (const rec of records) {
-    const st = String(rec?.st ?? 'running');
-    if (st === 'done') done += 1;
-    else if (st === 'running') run += 1;
-    else fail += 1; // failed / cancelled / missing / needs_input: not done, not running
-  }
-  return {
-    ok: !!ok,
-    r: String(reason),
-    done,
-    fail,
-    run,
-    first: records.length > 0 ? String(records[0].id ?? '').slice(0, 16) : '',
-  };
+function leanRecord(rec) {
+  const out = { id: String(rec.id ?? ''), st: String(rec.st ?? 'unknown') };
+  if (rec.sr !== null && rec.sr !== undefined && rec.sr !== '') out.sr = rec.sr;
+  if (typeof rec.report_path === 'string' && rec.report_path !== '') out.report_path = rec.report_path;
+  return out;
 }
 
-function extremeLine(summary, limit) {
-  const ladder = [
-    { ok: summary.ok, r: summary.r, done: summary.done, fail: summary.fail, run: summary.run, first: summary.first.slice(0, 8) },
-    { ok: summary.ok, r: summary.r, done: summary.done, fail: summary.fail, run: summary.run },
-    { ok: summary.ok, r: summary.r },
-  ].map((candidate) => JSON.stringify(candidate));
-  for (const line of ladder) {
-    if (line.length < limit) return line;
-  }
-  // Still too long: shrink the reason one character at a time. This only runs
-  // when the caller asked for a very small budget; the reason degrades, the
-  // JSON never stops being parseable.
-  const minimal = { ok: summary.ok, r: String(summary.r) };
-  let line = JSON.stringify(minimal);
-  while (line.length >= limit && minimal.r.length > 0) {
-    minimal.r = minimal.r.slice(0, -1);
-    line = JSON.stringify(minimal);
-  }
-  if (line.length < MAX_LINE_CHARS) return line;
-  // Absolute floor: `{"ok":true}` / `{"ok":false}` — valid JSON, 11–12 chars.
-  return JSON.stringify({ ok: summary.ok });
+/** The ready-to-run command that continues watching exactly `ids`. */
+function buildNextWatchCmd({ ids, mode, coalesceSec, deadlineSec, scriptPath }) {
+  const parts = [
+    'node',
+    quoteForShell(scriptPath),
+    '--job', ids.join(','),
+    '--mode', mode,
+    '--coalesce', String(coalesceSec),
+    '--deadline', String(deadlineSec),
+  ];
+  return parts.join(' ');
+}
+
+/** Double-quote a path when it contains spaces (safe for cmd, pwsh and bash). */
+function quoteForShell(text) {
+  const value = String(text ?? '');
+  return /\s/.test(value) ? `"${value.replace(/"/g, '\\"')}"` : value;
 }
 
 // ---------------------------------------------------------------------------
@@ -406,15 +603,17 @@ async function main() {
   if (!parsed.ok) {
     // One line on stdout even for a usage error, so a caller that only parses
     // stdout still gets a well-formed verdict next to the exit code.
-    await writeLine(formatCompactLine({ ok: false, r: parsed.r ?? 'bad_args', e: clipText(parsed.error, 60) }));
+    await writeLine(formatCompactLine({ ok: false, r: parsed.r ?? 'bad_args', e: clipText(parsed.error, 120) }));
     process.exit(EXIT_CODES.badArgs);
   }
 
   const payload = await runWatch({
     jobs: parsed.jobs,
     mode: parsed.mode,
+    coalesceMs: parsed.coalesceMs,
     deadlineSec: parsed.deadlineSec,
     pollMs: parsed.pollMs,
+    scriptPath: parsed.scriptPath,
   });
 
   await writeLine(formatCompactLine(payload));
@@ -434,14 +633,20 @@ function clipText(value, max) {
   return text.length > max ? text.slice(0, max) : text;
 }
 
+function clipError(value) {
+  const text = typeof value === 'string' ? value : (value?.message ? String(value.message) : String(value ?? ''));
+  const flat = text.replace(/\s+/g, ' ').trim();
+  return flat.length > ERROR_CLIP_CHARS ? `${flat.slice(0, ERROR_CLIP_CHARS)}…` : flat;
+}
+
 /**
  * True only when this file is the process entry point:
- * `process.argv[1] && import.meta.url === pathToFileURL(resolve(argv[1])).href`.
+ * `import.meta.url === pathToFileURL(resolve(process.argv[1])).href`.
  * `import`ing the pure helpers from tests must never reach `main()`/`process.exit`.
  *
  * Windows fallback: `node d:\dir\x.mjs` and the URL Node synthesizes for
- * `import.meta.url` can disagree on the drive-letter case (`d:` vs `D:`), which
- * would silently skip `main()`. The comparison is therefore repeated
+ * `import.meta.url` can disagree on the drive-letter case (`d:` vs `D:`),
+ * which would silently skip `main()`. The comparison is therefore repeated
  * case-insensitively on win32 only.
  */
 function isMainModule() {
@@ -463,7 +668,7 @@ if (isMainModule()) {
   main().catch(async (err) => {
     const message = err && err.message ? err.message : String(err);
     try {
-      await writeLine(formatCompactLine({ ok: false, r: 'error', e: clipText(message, 60) }));
+      await writeLine(formatCompactLine({ ok: false, r: 'error', e: clipText(message, 120) }));
     } catch {
       // stdout is gone; the exit code is the only remaining signal
     }
@@ -474,6 +679,32 @@ if (isMainModule()) {
 // ---------------------------------------------------------------------------
 // small helpers
 // ---------------------------------------------------------------------------
+
+/** 404 / "no such job" ⇒ the hub is alive but the id is gone. */
+function isMissingJobError(err) {
+  if (!err) return false;
+  if (statusOf(err) === 404) return true;
+  return /no such job/i.test(String(err?.message ?? err));
+}
+
+/**
+ * Any HTTP status means the hub responded and only the request failed. A
+ * network failure (ECONNREFUSED, DNS, abort) carries no status and is the only
+ * shape that counts toward the unreachable streak.
+ */
+function hasHttpStatus(err) {
+  return Number.isFinite(statusOf(err));
+}
+
+function statusOf(err) {
+  const raw = err?.status ?? err?.statusCode ?? err?.response?.status;
+  return raw === undefined || raw === null ? NaN : Number(raw);
+}
+
+function stringList(value) {
+  if (!Array.isArray(value)) return [];
+  return value.filter((id) => typeof id === 'string' && id !== '');
+}
 
 function clamp(value, min, max) {
   return Math.min(max, Math.max(min, value));
@@ -507,19 +738,30 @@ function normalizeMode(mode) {
 
 function resolveClient(injected) {
   if (!injected) return hub;
-  if (typeof injected.get === 'function') return injected;
-  if (injected.hub && typeof injected.hub.get === 'function') return injected.hub;
+  if (typeof injected.get === 'function' || typeof injected.waitJobs === 'function') return injected;
+  if (injected.hub && (typeof injected.hub.get === 'function' || typeof injected.hub.waitJobs === 'function')) return injected.hub;
   return hub;
 }
 
 function resolveDeadlineMs(opts) {
+  // `deadlineMs: 0` / `deadlineSec: 0` mean NO deadline: mapped to Infinity
+  // so neither the clock check nor a round cap can fire on the first round.
   if (typeof opts.deadlineMs === 'number' && Number.isFinite(opts.deadlineMs) && opts.deadlineMs >= 0) {
-    return opts.deadlineMs;
+    return opts.deadlineMs === 0 ? Infinity : opts.deadlineMs;
   }
+  if (opts.deadlineMs === Infinity) return Infinity;
   const raw = opts.deadlineSec ?? opts.deadline;
+  if (raw === undefined) return Infinity;
   const sec = Number(raw);
-  if (raw !== undefined && Number.isFinite(sec) && sec >= 0) return sec * 1000;
-  return DEFAULT_DEADLINE_SEC * 1000;
+  if (Number.isNaN(sec) || sec < 0) return Infinity;
+  return sec === 0 ? Infinity : sec * 1000;
+}
+
+function resolveCoalesceMs(opts) {
+  const raw = opts.coalesceMs ?? (opts.coalesceSec !== undefined ? Number(opts.coalesceSec) * 1000 : undefined);
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) return 0;
+  return Math.round(Math.min(n, MAX_COALESCE_SEC * 1000));
 }
 
 function resolveIntervalMs(opts) {
@@ -531,10 +773,11 @@ function resolveIntervalMs(opts) {
   return Math.floor(n);
 }
 
-/** Non-enumerable aliases (`deadline`, `poll`, `jobIds`) for caller comfort. */
+/** Non-enumerable aliases (`deadline`, `poll`, `jobIds`, `coalesce`) for caller comfort. */
 function withAliases(result) {
   Object.defineProperty(result, 'deadline', { value: result.deadlineSec, enumerable: false });
   Object.defineProperty(result, 'poll', { value: result.pollSec, enumerable: false });
   Object.defineProperty(result, 'jobIds', { value: result.jobs, enumerable: false });
+  Object.defineProperty(result, 'coalesce', { value: result.coalesceSec, enumerable: false });
   return result;
 }
