@@ -61,3 +61,61 @@ export function describeBindings(config = {}) {
   }
   return out;
 }
+
+// ---------- the configured-binding allow list (issue #1) ----------
+//
+// The ONLY routes a worker may dispatch to are the ones this plugin's own
+// config resolves: `<tier>_provider` / `<tier>_model` for flash and pro. A host
+// may expose dozens of other models (it is a general-purpose DSH instance), and
+// an MCP client must not be able to route a worker onto one of them by passing
+// an explicit `provider`/`model`, by probing it, or by rewriting the binding.
+//
+// These three helpers are the whole policy. They are pure, they never mutate
+// `config`, and they deliberately sit BESIDE resolveTierBinding — that resolver
+// is a CRITICAL, heavily-depended-on symbol and its contract is unchanged.
+
+/** `provider\0model` — one exact pair, the unit of the allow list. */
+function bindingKey(binding) {
+  return `${binding.provider}\u0000${binding.model}`;
+}
+
+/**
+ * Every `{provider, model}` this config configures, deduplicated.
+ *
+ * Both tiers that resolve to the same route collapse into ONE entry (the
+ * common "flash and pro both point at deepseek-v4.1-flash" setup), so an error
+ * message lists one allowed route rather than two identical ones.
+ */
+export function configuredBindings(config = {}) {
+  const seen = new Set();
+  const out = [];
+  for (const tier of TIERS) {
+    const binding = resolveTierBinding(tier, config);
+    const key = bindingKey(binding);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ provider: binding.provider, model: binding.model });
+  }
+  return out;
+}
+
+/**
+ * True only for an EXACT `(provider, model)` pair this config configures.
+ *
+ * The pair is matched as a pair on purpose: checking "provider is configured"
+ * and "model is configured" separately would accept the cross-product, i.e. it
+ * would let a caller staple flash's provider onto pro's model and dispatch to a
+ * route nobody ever configured. Blank/whitespace values are not a request.
+ */
+export function isBindingAllowed(binding, config = {}) {
+  const provider = typeof binding?.provider === 'string' ? binding.provider.trim() : '';
+  const model = typeof binding?.model === 'string' ? binding.model.trim() : '';
+  if (provider === '' || model === '') return false;
+  const wanted = bindingKey({ provider, model });
+  return configuredBindings(config).some((allowed) => bindingKey(allowed) === wanted);
+}
+
+/** `["provider/model", ...]` for an operator-facing refusal message. */
+export function formatAllowedBindings(config = {}) {
+  return configuredBindings(config).map((binding) => `${binding.provider}/${binding.model}`);
+}

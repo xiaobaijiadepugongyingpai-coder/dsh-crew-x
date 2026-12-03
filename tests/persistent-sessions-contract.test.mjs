@@ -154,6 +154,15 @@ function makeCtx() {
  * reimplementation, and not a proxy.
  */
 async function startRealHub({ config = {}, fake = makeCtx() } = {}) {
+  // `node --test --test-isolation=none` imports EVERY test file before running
+  // any test, and each one points HOME at its own temp dir at module scope. The
+  // last file loaded therefore wins for the whole process, and a simple
+  // `process.env.HOME = …` at the top of this file is silently undone by the
+  // time these tests execute. Re-assert it here, where the value is actually
+  // used: the real hub reads the config file from the CURRENT home, and the MCP
+  // child inherits it.
+  process.env.HOME = ISOLATED_HOME;
+  process.env.USERPROFILE = ISOLATED_HOME;
   const routes = [];
   // Cordis disposes an `inject` scope through the function its callback returns;
   // the hub registers a `process.once('exit')` cleanup inside that scope, so the

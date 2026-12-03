@@ -269,6 +269,11 @@ export function recordModifiedPaths(modifiedSet, { pendingPath = null, metaPaths
  *
  * `registry` is the owning WorkerRegistry (for `publish`, `stillOwnsTurn` and
  * timer helpers); it may be `null` for a pure unit test of the state machine.
+ *
+ * `registry.onJobSettled?.(job)` runs AFTER the terminal state is written and
+ * BEFORE `publish()` and the waiters are woken, so a job released into a
+ * caller's hands already carries its summary/report. It is contained: an
+ * offload that throws must never strand a caller blocked in `wait()`.
  */
 export function settleJob(registry, job, { status, stopReason, error, result, rec } = {}) {
   if (!job || job.settled === true) return false;
@@ -314,6 +319,7 @@ export function settleJob(registry, job, { status, stopReason, error, result, re
     }
   }
 
+  try { registry?.onJobSettled?.(job); } catch { /* offload failure must never block waiter wakeup */ }
   try { registry?.publish?.(); } catch { /* shard writer unavailable */ }
   // A caller blocked in `wait()` must be released by whoever ends the job.
   if (Array.isArray(job.waiters)) {

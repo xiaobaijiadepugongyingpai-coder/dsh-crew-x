@@ -4,6 +4,7 @@
 // and serves the one-click installer endpoints for the settings page.
 
 import { randomUUID } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { isAbsoluteCwd, canonicalCwd } from '../paths.mjs';
@@ -48,6 +49,13 @@ import {
   resolveStallTimeoutSec,
   settleJob,
 } from './job-guards.mjs';
+import { formatAllowedBindings, isBindingAllowed } from '../tier-binding.mjs';
+import { parseWorkerSummary } from '../summary-parser.mjs';
+import {
+  buildReportIndex,
+  formatReportMarkdown,
+  writeReportWithFallback,
+} from '../result-offload.mjs';
 
 // The lifecycle guards are pure and single-purpose, so they live beside the hub
 // and are re-exported here: callers (and tests) keep one entry point.
@@ -135,6 +143,58 @@ function resolveTurnTimeoutMs(candidates) {
 /** True when `value` is a non-blank string. */
 function nonBlank(value) {
   return typeof value === 'string' && value.trim() !== '' ? value.trim() : null;
+}
+
+/**
+ * Refuse a route this plugin was never configured to use (issue #1).
+ *
+ * The MCP layer checks the same thing, and that is the user-facing gate. This is
+ * the hub-side one: `/jobs`, `/sessions/:id/turns` and `/worker-probe` are
+ * loopback HTTP routes, so anything that can reach the port can name a provider
+ * and model directly. A host DSH instance usually has far more models
+ * configured than this plugin does, and dispatching a worker onto one of them is
+ * a real (billable, permission-relevant) action nobody asked for.
+ *
+ * Matching is on the exact `(provider, model)` PAIR: see isBindingAllowed.
+ * `status: 403 / MODEL_NOT_ALLOWED` is what the routes surface verbatim.
+ */
+function assertBindingAllowed(binding, cfg) {
+  if (isBindingAllowed(binding, cfg)) return;
+  const allowed = formatAllowedBindings(cfg);
+  throw new HubRequestError(
+    `model route ${JSON.stringify(`${binding?.provider ?? ''}/${binding?.model ?? ''}`)} is not configured in dsh-crew-x `
+    + `(allowed: ${allowed.length > 0 ? allowed.join(', ') : 'none configured'}). `
+    + 'Bind it in the dsh-crew-x settings panel (flash/pro provider + model) before dispatching workers onto it.',
+    { status: 403, code: 'MODEL_NOT_ALLOWED' },
+  );
+}
+
+/**
+ * The caller's `inline_max_chars` policy as stored on the job, or `undefined`.
+ *
+ * Validated rather than coerced: an out-of-contract value (`-2`, a fraction, a
+ * string) must not silently become some other policy. An invalid value is
+ * ignored (the hub simply applies its default) because this arrives alongside a
+ * dispatch that was already accepted — refusing the whole dispatch over an
+ * offload preference would be the wrong trade.
+ */
+function resolveOffloadInlineMaxChars(camel, snake) {
+  for (const value of [camel, snake]) {
+    if (value === undefined || value === null) continue;
+    if (!Number.isInteger(value) || value < -1) continue;
+    return value;
+  }
+  return undefined;
+}
+
+/** Same contract for the legacy token/char `inline_limit`. */
+function resolveOffloadInlineLimit(camel, snake) {
+  for (const value of [camel, snake]) {
+    if (value === undefined || value === null) continue;
+    if (!Number.isInteger(value) || value <= 0) continue;
+    return value;
+  }
+  return undefined;
 }
 
 // ---------- reasoning effort: ONE resolver for every entry point ----------
@@ -396,6 +456,14 @@ export class WorkerRegistry {
     const configuredReaper = options.reaperIntervalMs ?? this.reaperIntervalMs;
     this.reaperIntervalMs = configuredReaper === undefined ? DEFAULT_REAPER_INTERVAL_MS : Number(configuredReaper);
     this.reaperTimer = null;
+    // Settlement bookkeeping for "offload at the moment of settlement".
+    // `settleSeq` is a monotonic counter handed out in settlement order, so a
+    // watcher can tell which of several settled jobs is the newest without
+    // parsing timestamps that share a millisecond.
+    this.settleSeq = 0;
+    // Setting this to `false` disables the hub-side report write entirely
+    // (a test, or an operator who only wants the MCP-layer offload).
+    this.offloadReports = options.offloadReports ?? true;
     if (Number.isFinite(this.reaperIntervalMs) && this.reaperIntervalMs > 0) {
       this.reaperTimer = setInterval(() => {
         if (!(this.reaperIntervalMs > 0)) return;
@@ -442,16 +510,143 @@ export class WorkerRegistry {
       reasoning_tokens: job.tokens?.reasoning ?? 0,
       ...(job.blockedAction ? { blockedAction: job.blockedAction } : {}),
       ...(job.dispose_warning ? { dispose_warning: job.dispose_warning } : {}),
+      // Settlement-indexed facts. Present on a settled job and on a live one
+      // whose summary was already extracted; `undefined` never reaches the
+      // wire because a spread of `{}` adds nothing.
+      ...(job.settleSeq === undefined ? {} : { settleSeq: job.settleSeq }),
+      ...(job.report_path === undefined ? {} : { report_path: job.report_path }),
+      ...(job.summary === undefined ? {} : { summary: job.summary }),
+      ...(job.summary_missing === undefined ? {} : { summary_missing: job.summary_missing }),
+      ...(job.tail_summary === undefined ? {} : { tail_summary: job.tail_summary }),
     };
     if (withResult) {
       v.result = job.result; v.error = job.error; v.stopReason = job.stopReason;
       v.reasonDetail = job.reasonDetail;
+      // The navigation index is potentially large (up to 60 headings), so it
+      // rides only on the full view: a list endpoint must stay cheap.
+      if (job.report_index !== undefined) v.report_index = job.report_index;
     }
     return v;
   }
 
   publish() {
+    // A batch enqueue suppresses the individual publishes and fires one at the
+    // end: `spawnBatch` sets this depth while it starts its items.
+    if ((this._suppressPublish ?? 0) > 0) {
+      this._publishDeferred = true;
+      return;
+    }
+    this._publishDeferred = false;
     this.shard.publish([...this.jobs.values()].map((j) => this.view(j)));
+  }
+
+  // ---------- settlement-time offload ("write it down as it ends") ----------
+  //
+  // The MCP layer used to be the only place a report was written, which meant a
+  // caller that never got that far (the MCP process died, the orchestrator moved
+  // on, the result was read twice) lost the body. Writing at settlement — the one
+  // moment every terminal path funnels through — makes the report a property of
+  // the JOB rather than of whoever happens to read it later.
+  //
+  // This runs inside `settleJob` BEFORE the waiters are woken, so a caller
+  // released by the settle already sees `summary` / `report_path`. It must
+  // therefore never throw and never block: the guard in job-guards.mjs contains
+  // a throw, and everything here is synchronous I/O on a bounded payload.
+  //
+  // `job.result` is NEVER deleted or truncated. Truncating it would defeat the
+  // whole point: `dsh_worker_result({ full_reply: true })` has to be able to
+  // read the body back. Only the DISK copy carries the whole thing too.
+
+  /**
+   * Is `dir` a real, writable workspace we may write a report into?
+   *
+   * The virtual paths the unit tests use (`/fixture`, `/w/a`) must never make
+   * the hub create `/fixture/.dsh-reports` on the disk root, so existence is
+   * required, not assumed. A `report_dir` the caller named explicitly skips the
+   * existence check: it is their workspace to name, and the write itself falls
+   * back to the per-workspace report root when it is not writable.
+   *
+   * The combination that matters is a nonexistent `cwd` PLUS a real
+   * `report_dir`. The report writer resolves a relative `report_dir` against
+   * `cwd`, so handing it the virtual path would make it create
+   * `D:\fixture\.dsh-reports` or `/.dsh-reports` — a stray directory at the
+   * filesystem root, which is exactly what a dispatch with
+   * `cwd: "/fixture"` must not be able to do. The explicit directory is the
+   * only real path in that case, so it becomes BOTH the workspace and the
+   * target: everything lands inside the directory the caller named.
+   */
+  reportWorkspaceFor(job) {
+    const explicit = typeof job?.report_dir === 'string' ? job.report_dir.trim() : '';
+    const cwd = typeof job?.cwd === 'string' ? job.cwd : '';
+    if (explicit !== '') {
+      if (cwd !== '' && existsSync(cwd)) return { cwd, reportDir: explicit };
+      // No real workspace to fall back to: only the explicit directory exists.
+      // It is used as the workspace too, so no relative path can be resolved
+      // against a cwd that does not exist on this disk. A RELATIVE `report_dir`
+      // cannot be honoured here (its base is the workspace we just proved is
+      // virtual), so the report is skipped rather than guessed into some
+      // process-relative directory.
+      if (isAbsoluteCwd(explicit) && existsSync(explicit)) return { cwd: explicit, reportDir: explicit };
+      return null;
+    }
+    if (cwd === '' || !existsSync(cwd)) return null;
+    return { cwd, reportDir: undefined };
+  }
+
+  /**
+   * Extract the summary contract and (when there is a workspace) write the full
+   * report to disk, recording both on the job.
+   *
+   * Called by `settleJob` through `registry.onJobSettled`. Returns the job.
+   */
+  onJobSettled(job) {
+    if (job === null || job === undefined) return job;
+    job.settleSeq = ++this.settleSeq;
+
+    const text = typeof job.result === 'string'
+      ? job.result
+      : (job.result == null ? '' : String(job.result));
+    try {
+      const { summary, summary_missing } = parseWorkerSummary(text, { permission: job.permission });
+      job.summary = summary;
+      job.summary_missing = summary_missing;
+    } catch {
+      // A malformed transcript must not cost the caller the report: the summary
+      // is an enhancement, the body is the product.
+      job.summary = null;
+      job.summary_missing = true;
+    }
+
+    // `dsh_worker_result({ full_reply: true })` and `inline_max_chars: -1`
+    // still have to be able to read the body back, so the in-memory result is
+    // never dropped here — only mirrored to disk.
+    if (this.offloadReports === false) return job;
+    if (job.report_path !== undefined) return job; // already written; never write twice
+
+    const workspace = this.reportWorkspaceFor(job);
+    if (workspace === null) return job;
+
+    try {
+      const markdown = formatReportMarkdown(
+        { ...job, cwd: workspace.cwd, result: text },
+        { summaryMissing: Boolean(job.summary_missing) },
+      );
+      const { reportPath } = writeReportWithFallback({
+        job: { ...job, cwd: workspace.cwd },
+        markdown,
+        reportDir: workspace.reportDir,
+        fallbackRoot: this.reportsFallbackRoot,
+      });
+      const reportIndex = buildReportIndex(markdown, reportPath);
+      job.report_path = reportPath;
+      job.report_index = reportIndex;
+      job.tail_summary = reportIndex.tail_summary;
+    } catch {
+      // A read-only workspace, a vanished directory, a full disk: the job is
+      // already settled and its body is still in memory. Losing the disk copy
+      // must never turn into a failed settlement.
+    }
+    return job;
   }
 
   /**
@@ -491,6 +686,11 @@ export class WorkerRegistry {
     maxSteps,
     max_output_tokens,
     maxOutputTokens,
+    report_dir,
+    inline_max_chars,
+    inlineMaxChars,
+    inline_limit,
+    inlineLimit,
   }) {
     if (!TIERS.includes(tier)) throw new Error(`unknown tier "${tier}"`);
     // An explicit {provider, model} from the caller wins (the MCP process owns
@@ -500,6 +700,11 @@ export class WorkerRegistry {
     const bound = resolveTierBinding(tier, cfg);
     const resolvedProvider = typeof provider === 'string' && provider.trim() !== '' ? provider.trim() : bound.provider;
     const resolvedModel = typeof model === 'string' && model.trim() !== '' ? model.trim() : bound.model;
+    // Issue #1 defence in depth: a caller that reaches this loopback API
+    // directly (skipping the MCP layer's own gate) still may not route a worker
+    // onto a model this plugin was never configured for. Checked BEFORE any
+    // runtime, session, job or lock is created, so a refusal costs nothing.
+    assertBindingAllowed({ provider: resolvedProvider, model: resolvedModel }, cfg);
     // Effort: one shared resolver. An explicit but invalid effort is a 400,
     // otherwise spec -> cfg.default_effort -> 'max' (see resolveDefaultEffort).
     const resolvedEffort = resolveDefaultEffort(effort, cfg);
@@ -584,6 +789,12 @@ export class WorkerRegistry {
       onApproval: resolvedOnApproval,
       maxSteps: resolvedMaxSteps,
       maxOutputTokens: resolvedMaxOutputTokens,
+      // Settlement-time offload knobs. `inline_*` travel so the hub can honour
+      // the caller's inline policy when it decides what the report holds;
+      // `report_dir` names a workspace-relative (or absolute) location.
+      report_dir: nonBlank(report_dir),
+      inline_max_chars: resolveOffloadInlineMaxChars(inline_max_chars, inlineMaxChars),
+      inline_limit: resolveOffloadInlineLimit(inline_limit, inlineLimit),
       _disposers: [],
     };
     this.jobs.set(id, job);
@@ -855,6 +1066,359 @@ export class WorkerRegistry {
       if (timer !== null) clearTimeout(timer);
     }
     return job;
+  }
+
+  // ---------- event-driven multi-job wait (`GET /jobs/wait`) ----------
+
+  /**
+   * Wait until a condition holds across SEVERAL jobs, or the window closes.
+   *
+   * ONE request fans a single wake-up callback onto every live job's `waiters`
+   * array, so the answer arrives the moment the hub SETTLES a job — not on a
+   * poll interval. That is the whole point of the route: a watcher used to fork
+   * once per job and re-ask every few seconds, paying a full HTTP round trip for
+   * every empty answer.
+   *
+   * Contract (pinned by tests/hub-v030-foundation.test.mjs):
+   *
+   *   { ok: true, settled: View[], running: string[], missing: string[],
+   *     maxSettleSeq: number }
+   *
+   * - `running` holds FULL job id strings, never objects and never truncated:
+   *   the caller hands them straight back as `?ids=` for the next round, and a
+   *   reshaped or shortened id is how a watcher loses a task.
+   * - `settled` carries what a watcher needs to finish WITHOUT a second fetch:
+   *   id / status / stopReason / summary / summary_missing / report_path /
+   *   report_index / tail_summary / error / startedAt / endedAt.
+   * - `missing` is every id this hub does not know.
+   *
+   * `mode: 'all'` finishes when nothing is still running; `mode: 'any'` finishes
+   * on the first settlement (or first unknown id). With `coalesceMs > 0` an
+   * `any` wait that already has something to report but still has jobs running
+   * keeps collecting for a FIXED window, so a burst of near-simultaneous
+   * settlements comes back together. The window never slides: a job settling
+   * inside it does not extend it, so a steady trickle cannot hold the caller.
+   *
+   * Every callback this method installs is removed again in `finally`, so a
+   * normal return, a timeout and an abort all leave `job.waiters` exactly as it
+   * was found. Without that, each abandoned wait would leak one entry per job
+   * and every later `settleJob` would wake dead callbacks.
+   */
+  async waitMany({ ids, mode = 'all', timeoutMs = 0, coalesceMs = 0, signal } = {}) {
+    const wanted = [];
+    const seen = new Set();
+    for (const id of Array.isArray(ids) ? ids : []) {
+      if (typeof id !== 'string' || id === '' || seen.has(id)) continue;
+      seen.add(id);
+      wanted.push(id);
+    }
+
+    /**
+     * One settled job, shaped for a zero-fetch consumer.
+     *
+     * `result` is dropped: a multi-job wait is a short slice and the body can be
+     * megabytes. Everything actionable about the ending — status, stop reason,
+     * summary, report path/index — stays. A caller that needs the body asks
+     * `dsh_worker_result`, which reads the in-memory job.
+     */
+    const settledView = (job) => {
+      const view = this.view(job, true);
+      delete view.result;
+      return view;
+    };
+
+    const snapshot = () => {
+      const settled = [];
+      const running = [];
+      const missing = [];
+      for (const id of wanted) {
+        const job = this.jobs.get(id);
+        if (job === undefined) {
+          missing.push(id);
+          continue;
+        }
+        if (job.status === 'running') running.push(id);
+        else settled.push(settledView(job));
+      }
+      const maxSettleSeq = settled.reduce(
+        (max, view) => (typeof view.settleSeq === 'number' && view.settleSeq > max ? view.settleSeq : max),
+        0,
+      );
+      return { settled, running, missing, maxSettleSeq };
+    };
+
+    const coalesceUntil = { at: null };
+    const deadline = Date.now() + Math.max(0, timeoutMs);
+
+    /**
+     * Decide whether the wait is over.
+     *
+     * `woken` is what keeps the coalescing window honest. The window exists to
+     * group settlements that arrive WHILE the caller waits; before the first
+     * wait there is nothing to group, so an `any` wait that ALREADY has a
+     * settled job must answer immediately rather than park for a window that no
+     * settlement opened. Getting this wrong cost every such caller a full
+     * `coalesce_ms` of dead time on a condition that was already true.
+     *
+     * Side effect on purpose: the FIRST wake-up that sees something to report
+     * while jobs are still running opens the fixed window (once).
+     */
+    const evaluate = (woken) => {
+      const snap = snapshot();
+      const now = Date.now();
+      if (snap.running.length === 0) return { done: true, snap };
+      if (mode === 'any' && (snap.settled.length > 0 || snap.missing.length > 0)) {
+        if (!woken || coalesceMs <= 0) return { done: true, snap };
+        if (coalesceUntil.at === null) coalesceUntil.at = now + coalesceMs;
+      }
+      const windowEnd = coalesceUntil.at === null ? deadline : Math.min(deadline, coalesceUntil.at);
+      if (now >= windowEnd) return { done: true, snap };
+      return { done: false, snap, budgetMs: windowEnd - now };
+    };
+
+    // Any initial condition that already holds returns at once — including an
+    // `any` wait that starts with a settled job, which must not park for its
+    // coalescing window.
+    const opening = evaluate(false);
+    if (opening.done || !(timeoutMs > 0) || signal?.aborted) {
+      return { ok: true, ...opening.snap };
+    }
+
+    /**
+     * THE one wake-up callback this whole wait ever mounts on a job.
+     *
+     * `waitOnce` runs in a LOOP (a coalescing window closes, a job settles but
+     * others are still running, the budget is re-armed…), and the obvious
+     * implementation — build a fresh `finish` per round and use it as the
+     * waiter — leaks one function per completed round. Every round's closure
+     * stays on the still-running jobs' `waiters` arrays, and `detach()` only
+     * ever knows about the newest one, so an abandoned wait left the earlier
+     * rounds behind for the rest of the process's life: each of them woken by
+     * every later `settleJob`, each retaining its own promise and timer.
+     *
+     * So the callback identity is FIXED for the lifetime of this call. It
+     * forwards to whichever round is currently parked (`currentFinish`), which
+     * is what lets one identity survive a re-armed budget. `includes` in
+     * `attach` then makes re-attaching a no-op, and `detach` removes every
+     * occurrence — so `finally` really does return `job.waiters` to the state
+     * it was found in.
+     */
+    let currentFinish = null;
+    const wake = () => { if (currentFinish !== null) currentFinish(); };
+
+    let aborted = false;
+    const onAbort = () => {
+      aborted = true;
+      wake();
+    };
+    if (signal !== undefined) signal.addEventListener('abort', onAbort, { once: true });
+
+    /**
+     * Mount `wake` on every currently-running job. An id that comes BACK to
+     * running (a retry, a new turn) is picked up by the next round's attach.
+     */
+    const attach = () => {
+      for (const id of snapshot().running) {
+        const job = this.jobs.get(id);
+        if (job === undefined || !Array.isArray(job.waiters)) continue;
+        if (!job.waiters.includes(wake)) job.waiters.push(wake);
+      }
+    };
+
+    /** Remove this wait's callback from every id it could possibly be on. */
+    const detach = () => {
+      for (const id of wanted) {
+        const job = this.jobs.get(id);
+        if (job === undefined || !Array.isArray(job.waiters)) continue;
+        for (let at = job.waiters.indexOf(wake); at !== -1; at = job.waiters.indexOf(wake)) {
+          job.waiters.splice(at, 1);
+        }
+      }
+    };
+
+    const waitOnce = (budgetMs) => new Promise((resolve) => {
+      let done = false;
+      let timer = null;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        resolve();
+      };
+      currentFinish = finish;
+      timer = setTimeout(finish, Math.max(0, budgetMs));
+      timer.unref?.();
+      attach();
+      // Close the attach/check race synchronously: the executor runs before any
+      // timer or settle can interleave, so a state that already satisfies the
+      // condition cannot be missed and then waited out for the full budget.
+      // This round was entered because the condition did NOT hold, so opening a
+      // coalescing window here is correct — `woken` is what the caller saw.
+      if (evaluate(true).done) finish();
+    });
+
+    try {
+      for (;;) {
+        if (aborted) return { ok: true, ...snapshot() };
+        const verdict = evaluate(true);
+        if (verdict.done) return { ok: true, ...verdict.snap };
+        await waitOnce(verdict.budgetMs);
+      }
+    } finally {
+      if (signal !== undefined) {
+        try { signal.removeEventListener('abort', onAbort); } catch {}
+      }
+      detach();
+      currentFinish = null;
+    }
+  }
+
+  // ---------- batch enqueue (`POST /jobs/batch`) ----------
+
+  /**
+   * Enqueue a whole batch — all or nothing.
+   *
+   * TWO PHASES, and the order is the whole design. Phase one runs every
+   * synchronous/pre-flight check the single-dispatch paths share (`tier`,
+   * `effort`, permission + ceiling, cwd, the issue-#1 model route, preset
+   * resolution) and starts NOTHING. One invalid item refuses the batch while
+   * zero workers exist to clean up. Phase two creates and starts them.
+   *
+   * The alternative — validating and starting item by item — leaves an
+   * orchestrator holding running workers it never received ids for when item 3
+   * turns out to be invalid, which is strictly worse than a clean refusal.
+   *
+   * `persistent` / `sessionId` are refused before anything else: a persisted
+   * session accepts one turn at a time by design, so batching them is
+   * meaningless (and PERSISTENT_BATCH_UNSUPPORTED is the documented answer).
+   *
+   * Publishing is suppressed across phase two and fired ONCE afterwards: the
+   * status mirror is a debounced write, and a fan-out of ten must not queue ten
+   * separate ones.
+   */
+  async spawnBatch(specs = []) {
+    if (!Array.isArray(specs) || specs.length === 0) {
+      throw new HubRequestError(
+        'jobs must be a non-empty array',
+        { status: 400, code: 'INVALID_BATCH_ARGS' },
+      );
+    }
+
+    const cfg = this.getConfig?.() ?? {};
+    const presets = this.ctx.get('agentPresets');
+    // The normalised specs phase one vouched for. Phase two runs THESE, never
+    // the caller's raw objects: anything phase one accepted must reach
+    // `spawnOneShot` in exactly the shape it validated.
+    const prepared = [];
+
+    // ---- PHASE 1: validate everything, start nothing ----
+    for (const [index, spec] of specs.entries()) {
+      const fail = (message, code = 'INVALID_BATCH_ARGS') => new HubRequestError(
+        `jobs[${index}]: ${message}`,
+        { status: 400, code },
+      );
+
+      if (spec === null || typeof spec !== 'object' || Array.isArray(spec)) {
+        throw fail('must be an object');
+      }
+      // A session turn is serial by contract; there is no valid batched form.
+      if (spec.persistent === true || nonBlank(spec.sessionId) !== null || nonBlank(spec.session_id) !== null) {
+        throw new HubRequestError(
+          `jobs[${index}]: persistent sessions cannot be batched (a session turn is serial); dispatch it separately`,
+          { status: 400, code: 'PERSISTENT_BATCH_UNSUPPORTED' },
+        );
+      }
+
+      // The brief is the one field a dispatch cannot work without, and it is
+      // also the field `view()` clips: a missing or non-string task used to pass
+      // pre-flight and then blow up in phase two (after the earlier items had
+      // started) on `clipTask(undefined)`. Refuse it here with everything else.
+      if (typeof spec.task !== 'string' || spec.task.trim() === '') {
+        throw fail('task must be a non-empty string');
+      }
+
+      const tier = nonBlank(spec.tier) ?? 'flash';
+      if (!TIERS.includes(tier)) throw fail(`unknown tier ${JSON.stringify(tier)}`, 'INVALID_TIER');
+      // An EXPLICIT tier that is present but blank (`''`, `null`, '   ') is a
+      // caller mistake, not "use the default": silently reinterpreting it would
+      // mean the batch validated one route and dispatched another. Absent
+      // (`undefined`) still means the default, as everywhere else.
+      if (spec.tier !== undefined && nonBlank(spec.tier) === null) {
+        throw fail(`tier must be a non-empty string (got ${JSON.stringify(spec.tier)})`, 'INVALID_TIER');
+      }
+
+      // Issue #1, phase 1: an unconfigured route must refuse the WHOLE batch
+      // before a single runtime exists.
+      const bound = resolveTierBinding(tier, cfg);
+      const resolvedProvider = nonBlank(spec.provider) ?? bound.provider;
+      const resolvedModel = nonBlank(spec.model) ?? bound.model;
+      if (!isBindingAllowed({ provider: resolvedProvider, model: resolvedModel }, cfg)) {
+        const allowed = formatAllowedBindings(cfg);
+        throw new HubRequestError(
+          `jobs[${index}]: model route ${JSON.stringify(`${resolvedProvider}/${resolvedModel}`)} is not configured in dsh-crew-x `
+          + `(allowed: ${allowed.length > 0 ? allowed.join(', ') : 'none configured'})`,
+          { status: 403, code: 'MODEL_NOT_ALLOWED' },
+        );
+      }
+
+      // Same effort resolver every dispatch path uses; an explicit invalid
+      // value is a 400, not a silent default. Re-thrown with the item index so a
+      // batch refusal always says WHICH brief was bad.
+      try {
+        resolveDefaultEffort(spec.effort, cfg);
+      } catch (err) {
+        throw new HubRequestError(
+          `jobs[${index}]: ${err?.message ?? String(err)}`,
+          { status: err?.status ?? 400, code: err?.code ?? 'INVALID_EFFORT' },
+        );
+      }
+
+      try {
+        resolveWorkerPermission({
+          permission: spec.permission,
+          allowConcurrentCwd: Boolean(spec.allowConcurrentCwd ?? spec.allow_concurrent_cwd),
+          maxPermission: spec.maxPermission ?? spec.max_permission,
+        });
+      } catch (err) {
+        throw fail(err?.message ?? String(err), err?.code ?? 'INVALID_PERMISSION');
+      }
+      if (!isAbsoluteCwd(spec.cwd)) throw fail('cwd must be an absolute path', 'INVALID_CWD');
+
+      // Preset resolution is async and reaches the host service, so it belongs
+      // to the pre-flight pass: a bad preset must refuse the batch, not strand
+      // the items ahead of it.
+      if (presets !== undefined) {
+        const wanted = resolveEffectivePreset({ preset: spec.preset, tier, config: cfg });
+        await presets.resolve(!wanted || wanted === 'default' ? undefined : wanted);
+      }
+
+      // Phase two gets the NORMALISED tier: the value phase one resolved and
+      // validated. A `null` tier would otherwise reach `spawnOneShot`, whose
+      // destructuring default only covers `undefined`; the brief itself is
+      // passed through verbatim (only its non-emptiness was checked).
+      prepared.push({ ...spec, tier });
+    }
+
+    // ---- PHASE 2: nothing above threw, so every item may start ----
+    this._suppressPublish = (this._suppressPublish ?? 0) + 1;
+    const spawned = [];
+    try {
+      for (const spec of prepared) spawned.push(await this.spawnOneShot(spec));
+    } finally {
+      this._suppressPublish -= 1;
+      // Publishing happens HERE, not after the block, so a phase-2 failure is
+      // covered too: the items already started had their `publish()` swallowed
+      // by the suppression depth, and nothing else would ever flush them. The
+      // panel and every shard reader would then show a batch that does not
+      // exist. One write on success, one write on a partial failure — never
+      // one per item. `publish()` re-checks the depth, so a nested batch still
+      // defers correctly.
+      this.publish();
+    }
+    return spawned;
   }
 
   // ---------- bounded teardown ----------
@@ -1282,6 +1846,8 @@ export class WorkerRegistry {
     const bound = resolveTierBinding(tier, cfg);
     const provider = nonBlank(spec.provider) ?? bound.provider;
     const model = nonBlank(spec.model) ?? bound.model;
+    // Issue #1, before `rec` is mutated or any runtime is touched.
+    assertBindingAllowed({ provider, model }, cfg);
     const effort = resolveDefaultEffort(spec.effort, cfg, rec.selectionRef?.current?.reasoningEffort);
     const perm = resolveWorkerPermission({
       permission: nonBlank(spec.permission) ?? rec.permission,
@@ -1365,6 +1931,10 @@ export class WorkerRegistry {
       onApproval: resolvedOnApproval,
       maxSteps: resolvedMaxSteps,
       maxOutputTokens: resolvedMaxOutputTokens,
+      // Same settlement-time offload knobs as a one-shot job.
+      report_dir: nonBlank(spec.report_dir),
+      inline_max_chars: resolveOffloadInlineMaxChars(spec.inline_max_chars, spec.inlineMaxChars),
+      inline_limit: resolveOffloadInlineLimit(spec.inline_limit, spec.inlineLimit),
       _disposers: [],
     };
     this.jobs.set(job.id, job);
@@ -1622,6 +2192,9 @@ export class WorkerRegistry {
     const bound = resolveTierBinding(tier, cfg);
     const provider = nonBlank(spec.provider) ?? bound.provider;
     const model = nonBlank(spec.model) ?? bound.model;
+    // Issue #1: checked BEFORE the session record is inserted below, so a
+    // refused route leaves no half-created session behind.
+    assertBindingAllowed({ provider, model }, cfg);
     await this.ctx.get('loader')?.await();
     const presets = this.ctx.get('agentPresets');
     const wanted = resolveEffectivePreset({ preset: spec.preset, tier, config: cfg });
@@ -1763,6 +2336,10 @@ export class WorkerRegistry {
     const bound = resolveTierBinding(tier, cfg);
     const provider = nonBlank(spec.provider) ?? bound.provider;
     const model = nonBlank(spec.model) ?? bound.model;
+    // Issue #1: the resume path is reachable straight from HTTP, and resuming a
+    // persisted log onto a route this plugin never configured is exactly the
+    // bypass the guard exists for. Runs before `agents.resume()`.
+    assertBindingAllowed({ provider, model }, cfg);
     const rec = createPersistentSessionRecord({
       sessionId,
       cwd: cwdPath,
@@ -2117,6 +2694,20 @@ export function parseWaitSeconds(value) {
   return n;
 }
 
+/** A `0..max` integer millisecond/second knob; absent means 0, garbage is null. */
+function parseBoundedInt(value, max) {
+  if (value === undefined || value === null || value === '') return 0;
+  if (!/^\d+$/.test(String(value))) return null;
+  const n = Number(value);
+  if (!Number.isSafeInteger(n)) return null;
+  return Math.min(n, max);
+}
+
+/** Longest a single `/jobs/wait` slice may block (undici drops late headers). */
+const MAX_JOBS_WAIT_SECONDS = 60;
+/** Longest coalescing window an `any` wait may collect for. */
+const MAX_JOBS_WAIT_COALESCE_MS = 30_000;
+
 async function readBody(req, limit = 64 * 1024) {
   let body = '';
   for await (const chunk of req) {
@@ -2140,13 +2731,57 @@ async function readJsonBody(req, { limit } = {}) {
 
 // ---------- plugin entry ----------
 
+/**
+ * The plugin's global config, read fresh from the CURRENT home on every call.
+ *
+ * `readGlobalConfig()` is the authority on the config FORMAT (defaults,
+ * coercion) and stays untouched — it is a CRITICAL symbol with a dozen
+ * dependants. What it cannot do is notice a `homedir()` that changed after it
+ * was first imported: it resolves `~/.config/dsh-crew` once, at module scope. In
+ * a long-lived host that is invisible, but the same process also runs this hub
+ * under `node --test` with several isolated homes, and then a stale path
+ * silently reads another workspace's config — which is how a perfectly valid
+ * model route starts being refused by the issue-#1 guard.
+ *
+ * So: take the DEFAULTS from that module (static data, no path dependency, and
+ * captured once) and layer the current home's file over them, synchronously
+ * (dispatch paths call `getConfig()` synchronously in a dozen places). Any read
+ * problem degrades to the defaults rather than throwing inside a dispatch.
+ */
+let hubConfigDefaults = null;
+
+async function primeHubConfigDefaults() {
+  try {
+    const { GLOBAL_CONFIG_DEFAULTS } = await import('../install/install.mjs');
+    if (GLOBAL_CONFIG_DEFAULTS && typeof GLOBAL_CONFIG_DEFAULTS === 'object') {
+      hubConfigDefaults = { ...GLOBAL_CONFIG_DEFAULTS };
+    }
+  } catch {
+    // No install module means no defaults: an empty object still answers every
+    // caller safely (resolveTierBinding then falls back to its own defaults).
+  }
+  if (hubConfigDefaults === null) hubConfigDefaults = {};
+  return hubConfigDefaults;
+}
+
+/** Synchronous config read against the home that is in effect RIGHT NOW. */
+function readHubConfigSync() {
+  const defaults = hubConfigDefaults ?? {};
+  try {
+    const file = join(homedir(), '.config', 'dsh-crew', 'config.json');
+    const parsed = JSON.parse(readFileSync(file, 'utf8'));
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return { ...defaults };
+    return { ...defaults, ...parsed };
+  } catch {
+    return { ...defaults };
+  }
+}
+
 export async function apply(ctx) {
   seedLangFromHost(ctx);
   const hub = new WorkerRegistry(ctx);
-  try {
-    const { readGlobalConfig } = await import('../install/install.mjs');
-    hub.getConfig = () => readGlobalConfig();
-  } catch {}
+  await primeHubConfigDefaults();
+  hub.getConfig = () => readHubConfigSync();
   const disposers = [];
 
   // Multimodal bridge: register describe_image / generate_image for the DS
@@ -2234,7 +2869,23 @@ export async function apply(ctx) {
         try {
           const body = await readBody(req);
           if (typeof body.provider !== 'string' || body.provider.trim() === '' || typeof body.model !== 'string' || body.model.trim() === '') return sendJson(res, 400, { ok: false, error: 'provider and model required' });
-          const result = await probeProvider(ctx.llm, { provider: body.provider.trim(), model: body.model.trim() });
+          // Issue #1, hub side: probing is a REAL model call. A client naming a
+          // route this plugin was never configured for must be refused HERE,
+          // before `probeProvider` reaches the host's llm at all — otherwise the
+          // loopback API is a way to spend tokens and touch models the user
+          // never opted into.
+          const probeTarget = { provider: body.provider.trim(), model: body.model.trim() };
+          const probeCfg = hub.getConfig?.() ?? {};
+          if (!isBindingAllowed(probeTarget, probeCfg)) {
+            const allowed = formatAllowedBindings(probeCfg);
+            return sendJson(res, 403, {
+              ok: false,
+              error: `model route ${JSON.stringify(`${probeTarget.provider}/${probeTarget.model}`)} is not configured in dsh-crew-x `
+                + `(allowed: ${allowed.length > 0 ? allowed.join(', ') : 'none configured'})`,
+              code: 'MODEL_NOT_ALLOWED',
+            });
+          }
+          const result = await probeProvider(ctx.llm, probeTarget);
           return sendJson(res, 200, { ok: true, result });
         } catch { return sendJson(res, 400, { ok: false, error: 'invalid probe request' }); }
       },
@@ -2312,12 +2963,73 @@ export async function apply(ctx) {
             const foreign = readMergedStatus({ excludeWriter: hub.shard.writer });
             return sendJson(res, 200, { ok: true, jobs: [...own, ...foreign] });
           }
+          // `/jobs/wait` MUST be matched before the `:id` wildcard below, or a
+          // request for the multi-job wait would be answered as "job id 'wait'".
+          if (req.method === 'GET' && parts.length === 1 && parts[0] === 'wait') {
+            const idsParam = url.searchParams.get('ids');
+            const ids = typeof idsParam === 'string'
+              ? idsParam.split(',').map((id) => id.trim()).filter((id) => id !== '' && id !== 'undefined' && id !== 'null')
+              : [];
+            if (ids.length === 0) {
+              return sendJson(res, 400, { ok: false, error: 'ids must be a non-empty comma-separated list of job ids' });
+            }
+            const modeParam = url.searchParams.get('mode');
+            const mode = modeParam === null || modeParam === '' ? 'all' : modeParam;
+            if (mode !== 'any' && mode !== 'all') {
+              return sendJson(res, 400, { ok: false, error: 'mode must be "any" or "all"' });
+            }
+            // `wait` is CLAMPED to the ceiling (a caller asking for 600 s gets
+            // the largest slice the transport survives); only a non-integer is
+            // a 400.
+            const waitRaw = url.searchParams.get('wait');
+            if (waitRaw !== null && waitRaw !== '' && !/^\d+$/.test(waitRaw)) {
+              return sendJson(res, 400, { ok: false, error: 'wait must be a non-negative integer number of seconds' });
+            }
+            const wait = Math.min(parseWaitSeconds(waitRaw) ?? 0, MAX_JOBS_WAIT_SECONDS);
+            const coalesceMs = parseBoundedInt(url.searchParams.get('coalesce_ms'), MAX_JOBS_WAIT_COALESCE_MS);
+            if (coalesceMs === null) {
+              return sendJson(res, 400, { ok: false, error: 'coalesce_ms must be a non-negative integer number of milliseconds' });
+            }
+            // A client that hangs up mid-wait must release its waiters NOW. The
+            // signal alone is not enough: without a listener on the response,
+            // an abandoned wait holds one callback per running job until its
+            // timer expires (60 s of leaked wake-ups, per abandoned watcher).
+            const ac = new AbortController();
+            const onClose = () => {
+              if (!res.writableEnded) ac.abort();
+            };
+            res.on('close', onClose);
+            try {
+              const result = await hub.waitMany({
+                ids,
+                mode,
+                timeoutMs: wait * 1000,
+                coalesceMs,
+                signal: ac.signal,
+              });
+              if (ac.signal.aborted && !res.writableEnded) return undefined;
+              return sendJson(res, 200, result);
+            } finally {
+              try { res.removeListener('close', onClose); } catch {}
+            }
+          }
           if (req.method === 'GET' && parts.length === 1) {
             const wait = parseWaitSeconds(url.searchParams.get('wait'));
             if (wait === null) return sendJson(res, 400, { ok: false, error: 'wait must be a non-negative integer number of seconds' });
             const job = await hub.wait(parts[0], Math.min(wait, 600) * 1000);
             if (!job) return sendJson(res, 404, { ok: false, error: 'no such job' });
             return sendJson(res, 200, { ok: true, job: hub.view(job, true) });
+          }
+          if (req.method === 'POST' && parts.length === 1 && parts[0] === 'batch') {
+            if (requireJsonContentType(res, req)) return undefined;
+            // 1 MB rather than the 64 KB default: a fan-out of 8–10 self-contained
+            // briefs routinely exceeds 64 KB, and the route must not fail on
+            // exactly the workload it exists for.
+            const payload = await readBody(req, 1024 * 1024);
+            adoptLang(payload?.lang);
+            const jobs = payload?.jobs;
+            const spawned = await hub.spawnBatch(Array.isArray(jobs) ? jobs : []);
+            return sendJson(res, 200, { ok: true, jobs: spawned.map((j) => hub.view(j)) });
           }
           if (req.method === 'POST' && parts.length === 0) {
             if (requireJsonContentType(res, req)) return undefined;
@@ -2344,6 +3056,21 @@ export async function apply(ctx) {
           }
           return sendJson(res, 404, { ok: false, error: 'unknown jobs endpoint' });
         } catch (err) {
+          // A refusal carries its own status and stable code
+          // (MODEL_NOT_ALLOWED 403 / PERSISTENT_BATCH_UNSUPPORTED 400 /
+          // INVALID_CWD / INVALID_TIER / INVALID_EFFORT ...), so the caller can
+          // branch on the reason instead of matching English. Same rule the
+          // sessions route already follows.
+          if (err instanceof HubRequestError) {
+            return sendJson(res, err.status, {
+              ok: false,
+              error: err.message,
+              ...(err.code ? { code: err.code } : {}),
+            });
+          }
+          if (err?.name === 'PermissionError') {
+            return sendJson(res, 400, { ok: false, error: err.message, code: err.code ?? 'INVALID_PERMISSION' });
+          }
           return sendJson(res, 400, { ok: false, error: err?.message ?? String(err) });
         }
       },

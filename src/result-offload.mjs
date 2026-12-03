@@ -355,7 +355,15 @@ export function formatReportMarkdown(job, { summaryMissing } = {}) {
   return lines.join('\n');
 }
 
-function writeReportWithFallback({
+/**
+ * Write `markdown` as a report for `job`, falling back to the per-workspace
+ * report root when the primary directory is not writable.
+ *
+ * Exported because the HUB now writes a report at settlement time, and it must
+ * use the exact same path/fallback/.gitignore rules as the MCP-layer offload —
+ * two implementations of "where does a report live" would drift.
+ */
+export function writeReportWithFallback({
   job,
   markdown,
   reportDir,

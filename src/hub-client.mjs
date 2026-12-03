@@ -7,7 +7,22 @@ import { pluginEnv } from './plugin-env.mjs';
 import { isPidAlive, normalizeLoopbackHubUrl, readHubDiscovery } from './hub-discovery.mjs';
 
 const POSITIVE_PROBE_TTL_MS = 10_000;
-const NEGATIVE_PROBE_TTL_MS = 2_000;
+// A negative probe is only trusted for a moment. The hub can appear at any time
+// (Desktop opens, the user installs the plugin, a restart moves the port), and a
+// long negative cache turns "the hub is up now" into a dispatch that silently
+// falls back to standalone for the rest of the TTL window.
+const NEGATIVE_PROBE_TTL_MS = 1_000;
+
+// `ping` budget. 800ms was shorter than a Windows loopback SYN round trip under
+// load, which produced phantom "hub unavailable" verdicts; 2s covers it without
+// making a genuinely absent hub feel slow (a closed port answers at once).
+const PING_TIMEOUT_MS = 2_000;
+const PING_RETRY_DELAY_MS = 250;
+
+// Bounded backoff for an IDEMPOTENT GET that hit a transient transport error.
+const GET_RETRY_DELAYS_MS = [250, 750, 1_500];
+
+const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
 
 function stripTrailingSlash(url) {
   return typeof url === 'string' ? url.trim().replace(/\/+$/, '') : '';
@@ -38,6 +53,57 @@ function isConnRefused(err) {
   if (err.code === 'ECONNREFUSED' || err.cause?.code === 'ECONNREFUSED') return true;
   const agg = err.cause?.errors;
   return Array.isArray(agg) && agg.length > 0 && agg.every((e) => e?.code === 'ECONNREFUSED');
+}
+
+/**
+ * True for an error that says "the connection blipped", not "the hub is gone".
+ *
+ * These are the errors a busy or momentarily-restarted hub produces: a timeout
+ * (undici's TimeoutError), a reset socket, a closed stream mid-response. They
+ * are worth retrying because the SAME base is very likely to answer a moment
+ * later. `ECONNREFUSED` is deliberately NOT transient in the same sense — the
+ * port is closed, so retrying the same base only burns the caller's deadline —
+ * and is handled by the re-discovery path instead.
+ */
+function isTransientTransportError(err) {
+  if (!err) return false;
+  const codes = new Set();
+  if (typeof err.code === 'string') codes.add(err.code);
+  if (typeof err.cause?.code === 'string') codes.add(err.cause.code);
+  if (err.cause?.name === 'TimeoutError' || err.name === 'TimeoutError') codes.add('TimeoutError');
+  if (Array.isArray(err.cause?.errors)) {
+    for (const inner of err.cause.errors) {
+      if (typeof inner?.code === 'string') codes.add(inner.code);
+      if (inner?.name === 'TimeoutError') codes.add('TimeoutError');
+    }
+  }
+  return codes.has('TimeoutError')
+    || codes.has('ECONNRESET')
+    || codes.has('UND_ERR_SOCKET')
+    || codes.has('EPIPE');
+}
+
+/**
+ * True when an aborted request was aborted by our OWN `AbortSignal.timeout`
+ * rather than by the caller's signal.
+ *
+ * The distinction matters: a per-request timeout is retryable (the hub may
+ * simply be slow this once), while a caller that aborted wants out NOW and must
+ * not be held for another backoff ladder.
+ */
+function isOwnTimeoutAbort(err, callerSignal) {
+  if (!err) return false;
+  if (callerSignal?.aborted) return false;
+  if (err.name === 'AbortError' || err.code === 'ABORT_ERR') return true;
+  if (err.cause?.name === 'AbortError' || err.cause?.code === 'ABORT_ERR') return true;
+  // undici wraps a timeout abort in its own TimeoutError type.
+  return err.name === 'TimeoutError' || err.cause?.name === 'TimeoutError';
+}
+
+/** Idempotent verbs may be retried; a POST may not (it may already have landed). */
+function isIdempotentMethod(method) {
+  if (method === undefined || method === null) return true; // fetch defaults to GET
+  return String(method).toUpperCase() === 'GET';
 }
 
 /**
@@ -114,12 +180,26 @@ export function createHubClient({
   });
 
   async function pingBase(base) {
-    try {
-      const res = await fetchImpl(`${base}/_dsh/dsh-crew/ping`, { signal: AbortSignal.timeout(800) });
+    // One retry, and ONLY for a transient failure. A refused connection means
+    // the port is closed and answers instantly (or, on Windows, after the TCP
+    // SYN retry) — retrying it would double the cost of every offline probe and
+    // push `mode: "auto"` users past their patience before the standalone
+    // fallback even starts.
+    const ping = async () => {
+      const res = await fetchImpl(`${base}/_dsh/dsh-crew/ping`, { signal: AbortSignal.timeout(PING_TIMEOUT_MS) });
       const body = await res.json();
       return res.ok && body?.service === 'dsh-crew-hub';
-    } catch {
-      return false;
+    };
+    try {
+      return await ping();
+    } catch (err) {
+      if (isConnRefused(err) || !isTransientTransportError(err)) return false;
+      await sleep(PING_RETRY_DELAY_MS);
+      try {
+        return await ping();
+      } catch {
+        return false;
+      }
     }
   }
 
@@ -202,21 +282,70 @@ export function createHubClient({
     let base = activeBase ?? candidates[0];
     if (!base) throw new Error('DSH hub URL is not configured');
 
+    const callerSignal = restInit.signal;
+    const retryable = isIdempotentMethod(restInit.method);
+
+    /**
+     * Fetch ONE attempt against `targetBase`, retrying transient blips on that
+     * SAME base.
+     *
+     * Two error families are treated differently, because they mean different
+     * things:
+     *
+     * - A transient failure (`TimeoutError`, `ECONNRESET`, `UND_ERR_SOCKET`,
+     *   an internal timeout abort) says the hub was busy or the socket blipped.
+     *   The first retries stay on `base`: a single slow response from a healthy
+     *   hub must not be read as "the hub moved". Doing that used to bump
+     *   `stateEpoch`, drop `activeBase` and force a full re-discovery — turning
+     *   a one-off timeout into a multi-second detour and, with several callers
+     *   in flight, into a probe storm.
+     * - `ECONNREFUSED` says the PORT is closed: the hub restarted on a new port
+     *   or died. Retrying the same dead port only burns the caller's deadline,
+     *   so it propagates at once and the caller re-discovers (which is exactly
+     *   the switch the situation needs, and what keeps `mode: "auto"` offline
+     *   fallback fast).
+     */
+    const attemptAgainst = async (targetBase) => {
+      let lastErr = null;
+      for (let attempt = 0; attempt <= GET_RETRY_DELAYS_MS.length; attempt += 1) {
+        if (callerSignal?.aborted) throw lastErr ?? new Error('request aborted by caller');
+        try {
+          return await fetchImpl(`${targetBase}/_dsh/dsh-crew${path}`, makeFetchInit());
+        } catch (err) {
+          lastErr = err;
+          const transient = !isConnRefused(err)
+            && (isTransientTransportError(err) || isOwnTimeoutAbort(err, callerSignal));
+          // POSTs are never retried (the request may already have landed); a
+          // caller-initiated abort is final; a closed port is final here.
+          if (!retryable || !transient) throw err;
+          if (attempt === GET_RETRY_DELAYS_MS.length) throw err;
+          await sleep(GET_RETRY_DELAYS_MS[attempt]);
+        }
+      }
+      throw lastErr ?? new Error('hub request failed');
+    };
+
     const attempted = base;
     let res;
     try {
-      res = await fetchImpl(`${base}/_dsh/dsh-crew${path}`, makeFetchInit());
+      res = await attemptAgainst(base);
     } catch (err) {
+      // Re-discovery is the LAST resort, not the first response to a hiccup:
+      // only an exhausted same-base ladder (or an outright refusal) gets here.
+      // A CAS check keeps a stale caller from clobbering a base another request
+      // already moved on to.
       if (activeBase === attempted) {
         stateEpoch += 1;
         activeBase = null;
         lastProbe = { at: 0, ok: false, base: null, candidatesKey: null };
       }
-      const callerAborted = Boolean(restInit.signal?.aborted);
-      const safeToRetry = !restInit.method || restInit.method.toUpperCase() === 'GET' || isConnRefused(err);
+      const callerAborted = Boolean(callerSignal?.aborted);
+      // A refused TCP port means the request never reached any server, so even
+      // a non-idempotent POST can safely re-discover a restarted hub port.
+      const safeToRetry = retryable || isConnRefused(err);
       if (!callerAborted && safeToRetry && (await hubAvailable({ force: true })) && activeBase) {
         base = activeBase;
-        res = await fetchImpl(`${base}/_dsh/dsh-crew${path}`, makeFetchInit());
+        res = await attemptAgainst(base);
       } else {
         throw err;
       }
@@ -276,6 +405,43 @@ export function createHubClient({
       }).then((b) => b.job);
     },
     list: () => call('/jobs').then((b) => b.jobs),
+    /**
+     * Event-driven multi-job wait (`GET /jobs/wait`).
+     *
+     * ONE request covers every job the caller is tracking: the hub parks it on
+     * the jobs' own `waiters` and answers the moment the requested condition
+     * holds. That is the whole point of the route — the alternative (one poll
+     * per job, every few seconds) is what used to cost a fork per watcher.
+     *
+     * `timeoutMs` is derived from the requested window plus a margin so a
+     * slow-but-live hub is not mistaken for a dead one; client-side slicing is
+     * the route's business now, not the caller's.
+     */
+    waitJobs: ({ ids, mode = 'all', wait = 0, coalesceMs = 0, signal } = {}) => {
+      const params = new URLSearchParams();
+      const list = Array.isArray(ids) ? ids : [];
+      params.set('ids', list.join(','));
+      params.set('mode', mode);
+      params.set('wait', String(wait));
+      params.set('coalesce_ms', String(coalesceMs));
+      return call(`/jobs/wait?${params.toString()}`, {
+        timeoutMs: Math.max(30_000, wait * 1000 + 15_000),
+        ...(signal === undefined ? {} : { signal }),
+      });
+    },
+    /**
+     * Enqueue a whole batch in ONE request (`POST /jobs/batch`).
+     *
+     * The hub validates every item before starting any, so a bad item refuses
+     * the batch with nothing left running — which is what makes a fan-out of
+     * 8–10 workers safe to hand over at once.
+     */
+    spawnBatch: (jobs) => call('/jobs/batch', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jobs }),
+      timeoutMs: 60_000,
+    }).then((b) => b.jobs),
     // The LLM routes the HOST has configured. Only the hub can answer this: the
     // MCP server is a separate process with no ctx.llm. Returns [] rather than
     // throwing when the hub is too old to serve the route, so a stale hub
