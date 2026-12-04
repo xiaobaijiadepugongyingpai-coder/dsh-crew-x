@@ -34,6 +34,10 @@ const LEGACY_PLUGIN_KEYS = ['dsh-crew@dsh-crew', 'dsh-workers@dsh-workers'];
 const PRE_RENAME_MARKETPLACE = 'dsh-workers';
 const LEGACY_RULE_PREFIXES = ['mcp__plugin_dsh-crew_', 'mcp__plugin_dsh-workers_'];
 
+// v0.3.0 merged the two single-task dispatch tools into dsh_swarm_worker.
+// Their allowlist entries must be swept on install, whichever prefix wrote them.
+const REMOVED_TOOLS = ['dsh_run_worker', 'dsh_spawn_worker'];
+
 let baseTmp;
 let install;
 let savedEnv = { HOME: undefined, USERPROFILE: undefined };
@@ -86,7 +90,7 @@ function installedToolNames(allow) {
     .map((r) => r.slice(RULE_PREFIX.length));
 }
 
-/** The 8 rules of the current install must all be present, and not duplicated. */
+/** The 7 rules of the current install must all be present, and not duplicated. */
 function assertCurrentRegistration(settings) {
   const allow = settings.permissions?.allow ?? [];
   const market = settings.extraKnownMarketplaces?.[MARKETPLACE_NAME];
@@ -99,11 +103,12 @@ function assertCurrentRegistration(settings) {
   assert.equal(settings.enabledPlugins?.[PLUGIN_KEY], true, `${PLUGIN_KEY} not enabled`);
 
   const tools = installedToolNames(allow);
-  assert.equal(tools.length, 8, `expected 8 rules, got ${JSON.stringify(tools)}`);
-  assert.equal(new Set(tools).size, 8, `duplicate rule in ${JSON.stringify(tools)}`);
+  assert.equal(tools.length, 7, `expected 7 rules, got ${JSON.stringify(tools)}`);
+  assert.equal(new Set(tools).size, 7, `duplicate rule in ${JSON.stringify(tools)}`);
   for (const tool of install.AGY_ALL_MCP_TOOLS) {
     assert.ok(allow.includes(`${RULE_PREFIX}${tool}`), `missing rule for ${tool}`);
   }
+  assert.ok(allow.includes(`${RULE_PREFIX}dsh_swarm_worker`), 'dsh_swarm_worker rule missing');
 }
 
 /**
@@ -162,7 +167,20 @@ function assertLegacyGone(settings) {
   }
 }
 
-test('scenario 1: a clean home gets the marketplace, the plugin and 8 permission rules', async () => {
+/** No rule may name a tool that v0.3.0 removed, in either rule dialect. */
+function assertNoRemovedToolRules(settings) {
+  const allow = settings.permissions?.allow ?? [];
+  for (const r of allow) {
+    if (typeof r !== 'string') continue;
+    const trimmed = r.trim();
+    for (const tool of REMOVED_TOOLS) {
+      assert.equal(trimmed.endsWith(`__${tool}`), false, `removed-tool rule survived: ${r}`);
+      assert.equal(trimmed === `mcp(dsh-crew/${tool})`, false, `removed-tool agy rule survived: ${r}`);
+    }
+  }
+}
+
+test('scenario 1: a clean home gets the marketplace, the plugin and 7 permission rules', async () => {
   const home = makeHome();
   // Isolation precondition: the installer only skips the real CLI when the
   // target home differs from the process home.
@@ -235,7 +253,52 @@ test('scenario 2a: a same-repo upgrade migrates both old generations and spares 
   await install.installClaudeCode({ home });
   const settings2 = readSettings(home);
   assert.equal(settings2.permissions.allow.length, countAfterFirst);
-  assert.equal(installedToolNames(settings2.permissions.allow).length, 8);
+  assert.equal(installedToolNames(settings2.permissions.allow).length, 7);
+});
+
+test('scenario 2c: a pre-v0.3.0 install with removed-tool rules migrates to dsh_swarm_worker', async () => {
+  const home = makeHome();
+
+  // Exactly what a v0.2.x install left behind: the two merged dispatch tools
+  // under our own prefix, plus the same pair hand-copied into Antigravity's
+  // `mcp(dsh-crew/...)` dialect for the Desktop App.
+  seedSettings(home, {
+    extraKnownMarketplaces: { 'dsh-crew-x': { source: { source: 'directory', path: REPO_ROOT } } },
+    enabledPlugins: { 'dsh-crew-x@dsh-crew-x': true },
+    permissions: {
+      allow: [
+        'mcp__plugin_dsh-crew-x_dsh-crew__dsh_run_worker',
+        'mcp__plugin_dsh-crew-x_dsh-crew__dsh_spawn_worker',
+        'mcp__plugin_dsh-crew-x_dsh-crew__dsh_worker_status',
+        'mcp(dsh-crew/dsh_run_worker)',
+        'mcp(dsh-crew/dsh_spawn_worker)',
+        'mcp(dsh-crew/dsh_worker_status)',
+        'Bash(git status)',
+      ],
+    },
+  });
+
+  const result = await install.installClaudeCode({ home });
+  assert.ok(
+    result.actions.some((a) => a.includes('stale pre-v0.3.0 dispatch permission rules')),
+    `migration was not reported: ${JSON.stringify(result.actions)}`,
+  );
+
+  const settings = readSettings(home);
+  assertNoRemovedToolRules(settings);
+  assertCurrentRegistration(settings);
+
+  // A grant for a tool that still exists is left alone, whatever dialect it uses.
+  assert.ok(settings.permissions.allow.includes('mcp__plugin_dsh-crew-x_dsh-crew__dsh_worker_status'));
+  assert.ok(settings.permissions.allow.includes('mcp(dsh-crew/dsh_worker_status)'));
+  assert.ok(settings.permissions.allow.includes('Bash(git status)'), 'unrelated user rule dropped');
+
+  // Idempotent: the second run has nothing left to migrate and adds nothing.
+  const afterFirst = settings.permissions.allow.length;
+  await install.installClaudeCode({ home });
+  const settings2 = readSettings(home);
+  assert.equal(settings2.permissions.allow.length, afterFirst);
+  assert.equal(installedToolNames(settings2.permissions.allow).length, 7);
 });
 
 test('scenario 2b: a third-party dsh-crew marketplace is never migrated away', async () => {
@@ -417,15 +480,15 @@ test('scenario 3c: uninstall keeps a foreign dsh-crew marketplace and its live p
   assert.equal(install.installStatus({ home }).claude.installed, false);
 });
 
-test('scenario 4: the 8 installed rules match AGY_ALL_MCP_TOOLS exactly', async () => {
+test('scenario 4: the 7 installed rules match AGY_ALL_MCP_TOOLS exactly', async () => {
   const home = makeHome();
   await install.installClaudeCode({ home });
 
   const tools = installedToolNames(readSettings(home).permissions.allow);
   const expected = install.AGY_ALL_MCP_TOOLS;
 
-  assert.equal(expected.length, 8, `AGY_ALL_MCP_TOOLS changed size: ${expected.length}`);
-  assert.equal(tools.length, 8, `expected 8 rules, got ${JSON.stringify(tools)}`);
+  assert.equal(expected.length, 7, `AGY_ALL_MCP_TOOLS changed size: ${expected.length}`);
+  assert.equal(tools.length, 7, `expected 7 rules, got ${JSON.stringify(tools)}`);
 
   // Both directions: nothing missing, nothing extra. A tool added to one list
   // and forgotten in the other is exactly the drift this is meant to catch.

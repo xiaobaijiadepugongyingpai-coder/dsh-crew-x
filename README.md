@@ -76,8 +76,8 @@ dsh web
 > [!IMPORTANT]
 > **Compatibility & Upgrade Notes:**
 > - **Do not mix with upstream:** Never enable `@zseven-w/dsh-crew` and `dsh-crew-x` in the same host simultaneously (MCP tool names collide).
-> - **v0.2.2 defaults:** `stall_timeout_sec` defaults to `120` and `on_approval` defaults to `'abort'` (pass `'wait'` to hold for approvals). Existing Antigravity users should re-run `node src/install/cli.mjs agy` to sync `timeoutSeconds: 7200` and the updated `dsh-playbook/SKILL.md`.
-> - **Async strictness:** `dsh_spawn_worker` is strictly one-shot; passing `persistent` or `session_id` returns `PERSISTENT_ASYNC_UNSUPPORTED`.
+> - **v0.2.2 defaults:** `stall_timeout_sec` defaults to `120` and `on_approval` defaults to `'abort'` (pass `'wait'` to hold for approvals).
+> - **v0.3.0 breaking change — one dispatch tool:** `dsh_run_worker` and `dsh_spawn_worker` are merged into `dsh_swarm_worker` (`task` vs `tasks[]`, `wait: false|true`), and `dsh_worker_result` no longer takes a wait argument. **Re-run the installer** (`node src/install/cli.mjs all`, or the panel's Update button) so your host allowlists drop the two dead rules and pick up `dsh_swarm_worker`; dispatch is refused without it.
 
 ---
 
@@ -207,26 +207,36 @@ dsh web
 Fan out concurrent `read-only` auditors against the same workspace and wait without polling:
 
 ```jsonc
-// 1. Spawn parallel read-only workers via dsh_spawn_worker
-{ "task": "Audit src/auth for JWT refresh replay risks", "tier": "flash", "permission": "read-only", "allow_concurrent_cwd": true }
-{ "task": "Audit src/db for SQL injection & missing indexes", "tier": "flash", "permission": "read-only", "allow_concurrent_cwd": true }
+// 1. Dispatch the batch in ONE call via dsh_swarm_worker (single approval, one enqueue)
+{
+  "tasks": [
+    { "task": "Audit src/auth for JWT refresh replay risks", "tier": "flash", "permission": "read-only", "allow_concurrent_cwd": true },
+    { "task": "Audit src/db for SQL injection & missing indexes", "tier": "flash", "permission": "read-only", "allow_concurrent_cwd": true }
+  ],
+  "wait": false
+}
+// -> { ok: true, jobs, job_ids: ["hub-17-...", "hub-18-..."], watch_cmd: "node .../dsh-watch.mjs --job hub-17-...,hub-18-... --mode any --coalesce 0 --deadline 0" }
 ```
 
 ```bash
-# 2. Wait silently in a background shell (emits one < 150-char JSON line on completion)
-node scripts/dsh-watch.mjs --job <id1>,<id2> --mode all --deadline 900 --poll 4
+# 2. Run the returned watch_cmd in a background shell. It consumes the hub's
+#    event-driven long-poll and prints ONE line on settlement, ids intact.
+node scripts/dsh-watch.mjs --job <id1[,id2...]> --mode any|all --coalesce <sec> --deadline 0
+# -> { ok, r, settled: [{ id, st, sr, s, summary, report_path, report_index }], run: [...], next_watch_cmd }
 ```
+
+Re-arm exactly the returned `next_watch_cmd` while `run` is non-empty. Every id is printed in full — no output path truncates a job id.
 
 ### 2. Multi-Turn Persistent Debugging
 
 Available in **DSH Hub + Antigravity** (opt-in via DSH Settings or `dsh_worker_config({ persistent_sessions: true })`). Full conversation history and tool outputs stay warm across turns until explicitly torn down:
 
 ```jsonc
-// Turn 1 — dsh_run_worker: open persistent session & diagnose
+// Turn 1 — dsh_swarm_worker: open persistent session & diagnose (wait defaults to true here)
 { "task": "Diagnose intermittent timeout in src/hub/index.mjs", "tier": "pro", "persistent": true }
 // -> returns { session_id: "session-9b1c4f8a-...", turnIndex: 1 }
 
-// Turn 2 — dsh_run_worker: apply fix on the same session (zero repo re-read)
+// Turn 2 — dsh_swarm_worker: apply fix on the same session (zero repo re-read)
 { "session_id": "session-9b1c4f8a-...", "task": "Apply the turnEpoch guard and run tests" }
 
 // Turn 3 — dsh_session_close: destroy handle & record tombstone (future reuse -> SESSION_CLOSED)
@@ -242,24 +252,35 @@ Available in **DSH Hub + Antigravity** (opt-in via DSH Settings or `dsh_worker_c
 
 ## Reference
 
-### 8 MCP Tools
+### 7 MCP Tools
 
 | Tool | Purpose | Key Arguments |
 |---|---|---|
-| `dsh_run_worker` | Blocking execution (supports persistent sessions) | `task`, `tier`, `effort`, `cwd`, `permission`, `persistent`, `session_id`, `stall_timeout_sec`, `on_approval`, `max_steps`, `max_output_tokens`, `inline_max_chars` |
-| `dsh_spawn_worker` | Async background fan-out (one-shot only) | `task`, `tier`, `effort`, `cwd`, `permission`, `allow_concurrent_cwd`, `stall_timeout_sec`, `on_approval`, `max_steps`, `max_output_tokens` |
+| `dsh_swarm_worker` | Unified dispatch: one task or a batch, blocking or async | `task` \| `tasks[]`, `wait`, `tier`, `effort`, `worker`, `cwd`, `timeout_seconds`, `allow_concurrent_cwd`, `permission`, `preset`, `inline_limit`, `inline_max_chars`, `full_reply`, `stall_timeout_sec`, `on_approval`, `max_steps`, `max_output_tokens`, `persistent`, `session_id` |
 | `dsh_worker_status` | Live Hub / Standalone / CLI jobs & self-healing CWD locks | *(none)* |
-| `dsh_worker_result` | Fetch settled result (`done`, `budget_exceeded`, `needs_input`) with `report_index` | `job_id`, `wait_seconds`, `inline_max_chars`, `full_reply` |
+| `dsh_worker_result` | Instantaneous read of a settled job with `report_index` — never waits or polls | `job_id`, `inline_limit`, `inline_max_chars`, `full_reply` |
 | `dsh_worker_cancel` | Soft-cancel + bounded 5s dispose + release CWD lock | `job_id` |
 | `dsh_worker_config` | Inspect or override runtime defaults | `persistent_sessions`, `default_tier`, `default_effort`, `stall_timeout_sec`, `on_approval`, `max_steps`, `max_output_tokens`, `inline_max_chars`, `reset` |
 | `dsh_worker_probe` | Zero-side-effect tool-call connectivity probe | `tier`, `provider`, `model` |
 | `dsh_session_close` | Explicitly destroy a persistent session (tombstone) | `session_id` |
 
+`dsh_swarm_worker` is one tool with orthogonal axes rather than several overlapping ones:
+
+| Axis | Values | Behaviour |
+|---|---|---|
+| `task` / `tasks[]` | one string / one array | Mutually exclusive. Batch items may override the shared dispatch defaults. |
+| `wait` | `false` (default) / `true` | `false` returns `{ ok, jobs, job_ids, watch_cmd }`; `true` waits in ≤60 s slices and returns results. |
+| `persistent` / `session_id` | single task only | Reusable hub session across turns. Always blocking; refused on `tasks[]` (`PERSISTENT_BATCH_UNSUPPORTED`) and with explicit `wait: false` (`PERSISTENT_ASYNC_UNSUPPORTED`). |
+
 ### Zero-Polling Watcher (`scripts/dsh-watch.mjs`)
 
 ```bash
-node scripts/dsh-watch.mjs --job <id1[,id2...]> [--mode all|any] [--deadline 900] [--poll 4]
+node scripts/dsh-watch.mjs --job <id1[,id2...]> [--mode all|any] [--coalesce <sec>] [--deadline <sec>] [--poll <sec>]
 ```
+
+Event-driven: it consumes the hub's multi-job long-poll `GET /jobs/wait` in ≤60 s slices and wakes on settlement, falling back to per-job polling only against a hub too old to serve that route. Nothing is printed while watching; on exit, one single-line JSON with complete job ids, `settled` details (`summary`, `report_path`, `report_index`), the still-`run` list and a ready-to-run `next_watch_cmd`.
+
+`--deadline 0` (the default) means no wall-clock deadline — a stuck worker is the hub's `stall_timeout_sec` business. A positive `--deadline` bounds the wait and exits `2` with a snapshot plus `next_watch_cmd`, so a timeout is a re-arm rather than a lost round.
 
 Exit codes: `0` settled · `1` bad arguments or unreachable Hub · `2` deadline reached.
 

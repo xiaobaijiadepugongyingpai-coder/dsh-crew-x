@@ -9,7 +9,7 @@
 //      @deepseek-ai/* package into node_modules (@deepseek-ai/* is host
 //      runtime only - the DSH host provides it, plain npm never must);
 //   4. both src/server.mjs and lib/server.mjs must answer initialize +
-//      tools/list with the full 8-tool roster and matching versions.
+//      tools/list with the full 7-tool roster and matching versions.
 //
 // Why this exists: rc.1/rc.2 declared the whole @deepseek-ai/* stack as
 // REQUIRED peerDependencies. npm 7+ auto-installs peers, and the pinned
@@ -41,10 +41,9 @@ import { fileURLToPath } from 'node:url';
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const PKG_NAME = 'dsh-crew-x';
 const EXPECTED_TOOLS = [
-  'dsh_run_worker',
+  'dsh_swarm_worker',
   'dsh_worker_config',
   'dsh_worker_probe',
-  'dsh_spawn_worker',
   'dsh_worker_status',
   'dsh_worker_result',
   'dsh_worker_cancel',

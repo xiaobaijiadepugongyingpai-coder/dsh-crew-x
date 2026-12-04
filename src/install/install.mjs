@@ -16,9 +16,10 @@ const CLAUDE_PERM_PREFIX = `mcp__plugin_${PLUGIN_NAME}_`;
 const LEGACY_CLAUDE_PERM_PREFIXES = ['mcp__plugin_dsh-workers_', 'mcp__plugin_dsh-crew_'];
 const LEGACY_MARKETPLACE_NAME = 'dsh-crew';
 const LEGACY_PLUGIN_KEY = 'dsh-crew@dsh-crew';
+// v0.3.0 unified surface: the former single-task dispatch tools were merged
+// into `dsh_swarm_worker` (task / tasks[] × wait), so the roster is 7 tools.
 const MCP_TOOLS = [
-  'dsh_run_worker',
-  'dsh_spawn_worker',
+  'dsh_swarm_worker',
   'dsh_worker_status',
   'dsh_worker_result',
   'dsh_worker_cancel',
@@ -26,6 +27,11 @@ const MCP_TOOLS = [
   'dsh_worker_probe',
   'dsh_session_close',
 ];
+
+// Tools that existed before v0.3.0 and no longer do. Their allowlist entries
+// must be purged on install/reinstall: a stale rule allows nothing (the tool
+// is gone) while still reading as "granted" to a user looking at the config.
+const LEGACY_MCP_TOOLS = ['dsh_run_worker', 'dsh_spawn_worker'];
 
 function backup(file) {
   if (existsSync(file)) {
@@ -188,6 +194,9 @@ export function installStatus({ home = homedir() } = {}) {
   const agySafeAllowed = AGY_SAFE_PERMISSION_RULES.every((r) => agyAllow.includes(r));
   const agyDispatchAllowed = AGY_DISPATCH_PERMISSION_RULES.every((r) => agyAllow.includes(r));
   const agyDshRules = agyAllow.filter(isDshCrewAgyPermissionRule);
+  // A pre-v0.3.0 install left rules for tools that no longer exist. Report them
+  // so the panel can offer the migration instead of silently showing "custom".
+  const agyLegacyRules = agyAllow.filter(isLegacyDshCrewAgyPermissionRule);
   const agyPermMode = agySafeAllowed && agyDispatchAllowed ? 'all'
     : agySafeAllowed ? 'safe'
     : agyDispatchAllowed ? 'dispatch'
@@ -206,6 +215,8 @@ export function installStatus({ home = homedir() } = {}) {
         allowSafe: agySafeAllowed,
         allowDispatch: agyDispatchAllowed,
         rules: agyDshRules,
+        legacyRules: agyLegacyRules,
+        migrationPending: agyLegacyRules.length > 0,
       },
     },
     grok: { installed: grokInstalled },
@@ -297,6 +308,26 @@ export async function installClaudeCode({ home = homedir(), statusline = false }
       allow = allow.filter((r) => !(typeof r === 'string' && r.startsWith(LEGACY_DSH_CREW_PERM_PREFIX)));
       actions.push(`removed ${legacyDshCrew.length} legacy dsh-crew permission rules`);
     }
+  }
+  // v0.3.0 smooth upgrade: the merged dispatch tools no longer exist, so their
+  // rules are dead weight — purge them from OUR prefix and from either legacy
+  // prefix (a foreign marketplace's rules for its own tools are untouched,
+  // because the tool name has to match).
+  const legacyToolSuffixes = LEGACY_MCP_TOOLS.map((tool) => `__${tool}`);
+  const staleDispatchRules = allow.filter((r) => typeof r === 'string'
+    && legacyToolSuffixes.some((s) => r.endsWith(s))
+    && (r.startsWith(CLAUDE_PERM_PREFIX) || LEGACY_CLAUDE_PERM_PREFIXES.some((p) => r.startsWith(p))));
+  if (staleDispatchRules.length) {
+    allow = allow.filter((r) => !staleDispatchRules.includes(r));
+    actions.push(`removed ${staleDispatchRules.length} stale pre-v0.3.0 dispatch permission rules (${LEGACY_MCP_TOOLS.join(' / ')})`);
+  }
+  // Same sweep for the AgY-style `mcp(dsh-crew/<tool>)` form, which a user may
+  // have copied into Global Permissions by hand.
+  const staleAgyRules = allow.filter((r) => typeof r === 'string'
+    && LEGACY_MCP_TOOLS.some((tool) => r.trim() === agyMcpPermissionRule(tool)));
+  if (staleAgyRules.length) {
+    allow = allow.filter((r) => !staleAgyRules.includes(r));
+    actions.push(`removed ${staleAgyRules.length} stale pre-v0.3.0 mcp(dsh-crew/...) dispatch rules`);
   }
   for (const tool of MCP_TOOLS) {
     const rule = `mcp__plugin_${PLUGIN_NAME}_${MCP_SERVER_NAME}__${tool}`;
@@ -396,8 +427,7 @@ export const AGY_SAFE_MCP_TOOLS = Object.freeze([
 ]);
 
 export const AGY_DISPATCH_MCP_TOOLS = Object.freeze([
-  'dsh_run_worker',
-  'dsh_spawn_worker',
+  'dsh_swarm_worker',
   'dsh_worker_cancel',
   'dsh_session_close',
 ]);
@@ -419,6 +449,20 @@ export function isDshCrewAgyPermissionRule(rule) {
   if (typeof rule !== 'string') return false;
   const trimmed = rule.trim();
   return trimmed.startsWith('mcp(dsh-crew/') && trimmed.endsWith(')');
+}
+
+/**
+ * A `mcp(dsh-crew/<tool>)` rule naming a tool this version no longer exposes.
+ *
+ * Only the two merged dispatch tools qualify: everything else named after this
+ * server stays a legitimate (if unmatched) grant. These are the rules a
+ * pre-v0.3.0 install wrote, so they must be swept on reinstall instead of
+ * accumulating next to the new `dsh_swarm_worker` entry.
+ */
+export function isLegacyDshCrewAgyPermissionRule(rule) {
+  if (!isDshCrewAgyPermissionRule(rule)) return false;
+  const tool = rule.trim().slice('mcp(dsh-crew/'.length, -1).trim();
+  return LEGACY_MCP_TOOLS.includes(tool);
 }
 
 /**
@@ -558,6 +602,12 @@ export function installAgy(opts = {}) {
   const rawAgySettings = agySettingsExisted ? readJson(agySettingsFile, null) : {};
   const existingAllow = Array.isArray(rawAgySettings?.permissions?.allow) ? rawAgySettings.permissions.allow : [];
   const hadDshCrewRules = existingAllow.some(isDshCrewAgyPermissionRule);
+  // v0.3.0 smooth upgrade: report how many dead pre-merge rules are being swept
+  // so the user (and the panel's action log) can see the migration happened.
+  const staleAgyRules = existingAllow.filter(isLegacyDshCrewAgyPermissionRule);
+  const staleNote = staleAgyRules.length
+    ? `; migrated ${staleAgyRules.length} pre-v0.3.0 rule(s): ${staleAgyRules.map((r) => String(r).trim()).join(', ')}`
+    : '';
 
   if (permInfo.rules.length === 0) {
     if (agySettingsExisted && rawAgySettings && hadDshCrewRules) {
@@ -566,7 +616,7 @@ export function installAgy(opts = {}) {
       const kept = existingAllow.filter((r) => !isDshCrewAgyPermissionRule(r));
       rawAgySettings.permissions = { ...rawAgySettings.permissions, allow: kept };
       writeFileSync(agySettingsFile, JSON.stringify(rawAgySettings, null, 2) + '\n');
-      actions.push(`permissions: removed dsh-crew rules from ${agySettingsFile}`);
+      actions.push(`permissions: removed dsh-crew rules from ${agySettingsFile}${staleNote}`);
     } else {
       actions.push(`permissions: skipped (${permInfo.mode}; ${agySettingsFile} unchanged)`);
     }
@@ -586,7 +636,7 @@ export function installAgy(opts = {}) {
     nextPerms.allow = [...preserved, ...permInfo.rules];
     nextSettings.permissions = nextPerms;
     writeFileSync(agySettingsFile, JSON.stringify(nextSettings, null, 2) + '\n');
-    actions.push(`permissions: ${permInfo.mode} (${permInfo.rules.length} dsh-crew rules) in ${agySettingsFile}`);
+    actions.push(`permissions: ${permInfo.mode} (${permInfo.rules.length} dsh-crew rules) in ${agySettingsFile}${staleNote}`);
   }
 
   return {

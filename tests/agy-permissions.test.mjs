@@ -25,8 +25,7 @@ const EXPECTED_SAFE_RULES = [
 ];
 
 const EXPECTED_DISPATCH_RULES = [
-  'mcp(dsh-crew/dsh_run_worker)',
-  'mcp(dsh-crew/dsh_spawn_worker)',
+  'mcp(dsh-crew/dsh_swarm_worker)',
   'mcp(dsh-crew/dsh_worker_cancel)',
   'mcp(dsh-crew/dsh_session_close)',
 ];
@@ -152,8 +151,51 @@ test('installAgy renders only the installed dsh-watch path, not the source templ
   assert.ok(source.includes('<repo>/scripts/dsh-watch.mjs'));
 });
 
-test('installAgy preserves non-dsh-crew rules/fields, creates backup, and supports tier switching + idempotence', () => {
-  const home = makeTempHome('switch');
+test('installAgy auto-migrates pre-v0.3.0 dispatch rules to dsh_swarm_worker', () => {
+  const home = makeTempHome('legacy-migrate');
+  const settingsFile = join(home, '.gemini', 'antigravity-cli', 'settings.json');
+  mkdirSync(dirname(settingsFile), { recursive: true });
+  writeFileSync(settingsFile, JSON.stringify({
+    theme: 'dark',
+    permissions: {
+      allow: [
+        'mcp(other-server/ping)',
+        'mcp(dsh-crew/dsh_run_worker)',
+        'mcp(dsh-crew/dsh_spawn_worker)',
+        ...EXPECTED_SAFE_RULES,
+      ],
+      deny: ['shell(rm -rf /)'],
+    },
+  }, null, 2) + '\n');
+
+  // installStatus reports the pending migration before the installer runs.
+  let status = installMod.installStatus({ home });
+  assert.deepEqual(status.agy.permissions.legacyRules, [
+    'mcp(dsh-crew/dsh_run_worker)',
+    'mcp(dsh-crew/dsh_spawn_worker)',
+  ]);
+  assert.equal(status.agy.permissions.migrationPending, true);
+
+  const res = installMod.installAgy({ home, agyPermissions: 'all' });
+  assert.equal(res.permissions.mode, 'all');
+  assert.ok(res.actions.some((a) => a.includes('pre-v0.3.0')), `migration not reported: ${JSON.stringify(res.actions)}`);
+
+  const parsed = JSON.parse(readFileSync(settingsFile, 'utf8'));
+  assert.equal(parsed.theme, 'dark');
+  assert.deepEqual(parsed.permissions.deny, ['shell(rm -rf /)']);
+  assert.deepEqual(parsed.permissions.allow, ['mcp(other-server/ping)', ...EXPECTED_ALL_RULES]);
+  for (const tool of ['dsh_run_worker', 'dsh_spawn_worker']) {
+    assert.equal(parsed.permissions.allow.includes(`mcp(dsh-crew/${tool})`), false, `${tool} rule survived`);
+  }
+  assert.ok(parsed.permissions.allow.includes('mcp(dsh-crew/dsh_swarm_worker)'));
+
+  status = installMod.installStatus({ home });
+  assert.equal(status.agy.permissions.migrationPending, false);
+  assert.deepEqual(status.agy.permissions.legacyRules, []);
+  assert.equal(status.agy.permissions.mode, 'all');
+});
+
+test('installAgy preserves non-dsh-crew rules/fields, creates backup, and supports tier switching + idempotence', () => {  const home = makeTempHome('switch');
   const settingsFile = join(home, '.gemini', 'antigravity-cli', 'settings.json');
   mkdirSync(dirname(settingsFile), { recursive: true });
   writeFileSync(settingsFile, JSON.stringify({
@@ -288,6 +330,9 @@ test('agy/agents/ds-flash.md and ds-pro.md enforce one-shot low-tier forwarding,
     assert.match(text, /ONE-SHOT/i);
     assert.match(text, /NEVER reuse/i);
     assert.match(text, /NEVER poll/i);
+    assert.match(text, /dsh_swarm_worker/);
+    assert.equal(/dsh_run_worker|dsh_spawn_worker/.test(text), false, `${file} must not name the pre-v0.3.0 dispatch tools`);
+    assert.equal(/wait_seconds/.test(text), false, `${file} must not reference wait_seconds`);
     assert.match(text, new RegExp(`tier.*${expectedTier}`));
     assert.match(text, /workspace-write/);
     assert.match(text, /do NOT force `"read-only"`/i);
@@ -296,6 +341,59 @@ test('agy/agents/ds-flash.md and ds-pro.md enforce one-shot low-tier forwarding,
     }
     for (const outputField of ['report_path', 'summary', 'summary_missing']) {
       assert.ok(text.includes(outputField), `${file} must document verbatim relay of ${outputField}`);
+    }
+  }
+});
+
+test('every host agent template uses dsh_swarm_worker and never the pre-v0.3.0 tools', () => {
+  const templates = [
+    join(ROOT, 'agents', 'ds-flash.md'),
+    join(ROOT, 'agents', 'ds-pro.md'),
+    join(ROOT, 'agy', 'agents', 'ds-flash.md'),
+    join(ROOT, 'agy', 'agents', 'ds-pro.md'),
+    join(ROOT, 'codex', 'agents', 'ds-flash.toml'),
+    join(ROOT, 'codex', 'agents', 'ds-pro.toml'),
+    join(ROOT, 'grok', 'agents', 'ds-flash.md'),
+    join(ROOT, 'grok', 'agents', 'ds-pro.md'),
+  ];
+  for (const file of templates) {
+    const text = readFileSync(file, 'utf8');
+    assert.match(text, /dsh_swarm_worker/, `${file} must call dsh_swarm_worker`);
+    assert.equal(/dsh_run_worker|dsh_spawn_worker/.test(text), false, `${file} still names a removed tool`);
+    assert.equal(/wait_seconds/.test(text), false, `${file} still references wait_seconds`);
+    // The forwarder is a single-task, blocking dispatcher: `task` + wait:true.
+    assert.match(text, /wait`?\s*[:=]\s*`?true/i, `${file} must pass wait: true`);
+  }
+});
+
+test('the four playbooks describe the 7-tool surface and impose no hard-coded scheduling rules', () => {
+  const playbooks = [
+    join(ROOT, 'agy', 'skills', 'dsh-playbook', 'SKILL.md'),
+    join(ROOT, 'commands', 'playbook.md'),
+    join(ROOT, 'codex', 'prompts', 'dsh-playbook.md'),
+    join(ROOT, 'grok', 'commands', 'dsh-playbook.md'),
+  ];
+  // Scheduling dogmas that must never be written into a playbook: a fixed
+  // timeout per task class, a hard batch ceiling, or a mandatory serial drain.
+  const dogmas = [
+    /wait_seconds/,
+    /batch (?:of )?(?:at most|max(?:imum)?) \d+/i,
+    /最多\s*\d+\s*个/,
+    /must (?:always )?pass \d+\s*(?:s|seconds?)/i,
+  ];
+  for (const file of playbooks) {
+    const text = readFileSync(file, 'utf8');
+    assert.match(text, /dsh_swarm_worker/, `${file} must document dsh_swarm_worker`);
+    assert.equal(/dsh_run_worker|dsh_spawn_worker/.test(text), false, `${file} still documents a removed tool`);
+    // dsh_worker_result is documented as a purely instantaneous read.
+    assert.match(text, /instantaneous|never waits/i, `${file} must state dsh_worker_result never waits`);
+    // The watcher contract: full ids, run, next_watch_cmd, deadline 0.
+    assert.match(text, /next_watch_cmd/, `${file} must document next_watch_cmd`);
+    assert.match(text, /--deadline 0/, `${file} must document --deadline 0`);
+    assert.match(text, /--mode any\|all/, `${file} must document --mode any|all`);
+    assert.match(text, /--coalesce/, `${file} must document --coalesce`);
+    for (const dogma of dogmas) {
+      assert.equal(dogma.test(text), false, `${file} hard-codes a scheduling rule: ${dogma}`);
     }
   }
 });
@@ -357,11 +455,11 @@ test('hub POST /_dsh/dsh-crew/install forwards Antigravity permission options in
     assert.equal(rAll.status, 200);
     assert.equal(rAll.json.ok, true);
     assert.equal(rAll.json.permissions.mode, 'all');
-    assert.equal(rAll.json.desktopPermissionsText.split('\\n').length, 8);
+    assert.equal(rAll.json.desktopPermissionsText.split('\\n').length, 7);
 
     const settingsFile = join(${JSON.stringify(childHome)}, '.gemini', 'antigravity-cli', 'settings.json');
     let saved = JSON.parse(readFileSync(settingsFile, 'utf8'));
-    assert.equal(saved.permissions.allow.length, 8);
+    assert.equal(saved.permissions.allow.length, 7);
 
     const rStatus = await callRoute('/_dsh/dsh-crew/install/status', 'GET');
     assert.equal(rStatus.status, 200);

@@ -64,7 +64,7 @@
       <rect width="84" height="86" rx="8" fill="#18181b" stroke="#27272a" />
       <text x="42" y="34" text-anchor="middle" class="node-lbl">AI Host</text>
       <text x="42" y="52" text-anchor="middle" class="mono-xs">MCP stdio</text>
-      <text x="42" y="68" text-anchor="middle" class="mono-xs">8 tools</text>
+      <text x="42" y="68" text-anchor="middle" class="mono-xs">7 tools</text>
     </g>
 
     <!-- Connector 1 -->

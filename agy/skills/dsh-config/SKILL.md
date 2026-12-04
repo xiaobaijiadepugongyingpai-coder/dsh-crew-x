@@ -11,7 +11,7 @@ Three keys govern persistent sessions. `persistent_sessions` is the one this com
 
 | Key | Default | Meaning |
 |---|---|---|
-| `persistent_sessions` | `false` | Allows `dsh_run_worker` to take `persistent` / `session_id` and enables `dsh_session_close`. While `false`, a persistent argument fails with `PERSISTENT_SESSIONS_DISABLED`. |
+| `persistent_sessions` | `false` | Allows `dsh_swarm_worker` to take `persistent` / `session_id` and enables `dsh_session_close`. While `false`, a persistent argument fails with `PERSISTENT_SESSIONS_DISABLED`. |
 | `persistent_session_idle_timeout_enabled` | `true` | Lets the hub's background reaper close sessions that have been idle past the timeout. A turn that is still running is never reaped. Set `false` to disable reaping entirely. |
 | `persistent_session_idle_timeout_minutes` | `30` | Idle minutes before the reaper closes a session. Clamped to `1..1440`; a non-numeric value falls back to `30`. |
 

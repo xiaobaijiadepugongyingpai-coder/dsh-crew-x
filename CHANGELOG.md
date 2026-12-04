@@ -11,6 +11,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.3.0] - 2026-12-04
+
+### 🔀 Unified Dispatch Surface — one tool, orthogonal axes
+
+- **`dsh_swarm_worker` replaces `dsh_run_worker` + `dsh_spawn_worker`**: One dispatch tool combining `task` (single) vs `tasks[]` (batch) with `wait: false|true`, giving one approval and one enqueue for a whole fan-out via the new `POST /_dsh/dsh-crew/jobs/batch` route. `wait: false` returns `{ ok, jobs, job_ids, watch_cmd }` with a ready-to-run watcher command; `wait: true` waits in bounded ≤60 s slices (`MAX_POLL_SLICE_SECONDS` preserved). This is a **breaking change**: re-run the installer so host allowlists drop the two dead rules and pick up `dsh_swarm_worker`.
+- **Batch atomicity and protocol invariants**: Every item is validated and its cwd lock reserved before anything starts, so one bad item or a same-cwd double-write refuses the entire batch instead of half-dispatching it. `task`/`tasks` are mutually exclusive (`INVALID_SWARM_ARGS`); `persistent`/`session_id` are single-task, hub-only and blocking (`PERSISTENT_BATCH_UNSUPPORTED`, `PERSISTENT_ASYNC_UNSUPPORTED`). Persistent turns never auto-escalate; a batch never auto-escalates individual flash failures; a single failed blocking flash task may retry once on pro only when that route is allowed.
+
+### ⚡ Zero-Polling Completion Pipeline
+
+- **Hub settles and archives in one step**: `settleJob` now runs `parseWorkerSummary` + `offloadWorkerResult` at settlement (via `registry.onJobSettled`), pinning `summary`, `summary_missing`, `report_path`, `report_index`, `tail_summary` and a monotonic `settleSeq` onto the job, and wakes `job.waiters` with zero delay. The MCP layer reuses that report instead of writing a second one, and the full in-memory `result` is retained for `full_reply: true`.
+- **Event-driven `/jobs/wait` multi-job long-poll**: New `GET /_dsh/dsh-crew/jobs/wait` mounts a single waker on every running job's `waiters` instead of polling, with a fixed (non-sliding) `coalesce_ms` merge window for `mode: any`, early return when everything settles, and `res.on('close')` teardown so a disconnected client leaves no waiter or timer behind.
+- **`dsh-watch.mjs` never truncates an id**: The watcher consumes `/jobs/wait` in ≤60 s slices, so it wakes on settlement instead of on a cadence. Output is one single-line JSON carrying `settled` (`id`, `st`, `sr`, `s`, `summary`, `report_path`, `report_index`), the still-running `run` list in full, and `next_watch_cmd` for re-arming. `--deadline 0` (the new default) means no wall-clock deadline — a stuck worker is the hub's `stall_timeout_sec` business. A positive `--deadline` exits `2` with a snapshot plus `next_watch_cmd`, so a timeout is a re-arm, not a lost round. A hub too old to serve `/jobs/wait` answers 404 and the watcher latches the legacy per-job fallback.
+- **`dsh_worker_result` is a purely instantaneous read**: the blocking wait parameter is gone entirely, removing the last entry point for manual blocking polling from the main conversation. It stays as the fallback for Standalone/CLI jobs (which have no hub route to watch), for environments without a shell to run the watcher, and for `full_reply: true` re-reads.
+- **Transport hardening**: `status-shard.mjs` writes through an async debounce with atomic rename (Windows `EPERM`/`EBUSY` retry + degrade), and `hub-client.mjs` retries idempotent GETs with bounded backoff while failing `ECONNREFUSED` fast so `mode: "auto"` still falls back to standalone quickly.
+
+### 🔐 Issue #1 — Model Allow-List as a Hard Ceiling
+
+- **Exact `(provider, model)` allow-list**: `configuredBindings` / `isBindingAllowed` / `formatAllowedBindings` derive the only legal routes from the two configured tier bindings. `dsh_worker_probe`, `dsh_worker_config` and `dsh_swarm_worker` all refuse any pair outside that set with `MODEL_NOT_ALLOWED` before a request is sent, and the hub re-checks it as defence in depth (`403`). A host route that happens to be mounted is no longer usable just because it exists; `available_providers` describes the host, it is not permission.
+- **Atomic `dsh_worker_config` validation**: binding overrides are validated on a draft copy and committed only when every affected tier still resolves to a configured pair, so a refused call leaves the previous session bindings untouched (including `reset: true` combined with new overrides).
+- **UI save/probe race fixed**: `src/client/index.tsx` chains every `/config` write (`configSaveChainRef`) and `runTierProbe` awaits that chain before calling `/worker-probe`. Switching the model dropdown and immediately clicking "Test route" no longer produces a spurious `403 MODEL_NOT_ALLOWED` caused by the probe overtaking its own save; a superseded or aborted probe still discards its result via `tierProbeSeq`.
+
+### 🧩 Installer, UI & Four-Host Docs
+
+- **7-tool roster everywhere**: `MCP_TOOLS`, `AGY_SAFE_MCP_TOOLS` / `AGY_DISPATCH_MCP_TOOLS` (4 + 3 = 7), the settings panel copy/chips/copy buttons and `EXPECTED_TOOLS` in `smoke:pack` all agree on `dsh_swarm_worker`.
+- **Automatic legacy permission migration**: Reinstalling now sweeps dead pre-v0.3.0 rules on both hosts — `mcp__plugin_dsh-crew-x_dsh-crew__dsh_run_worker` / `...__dsh_spawn_worker` in Claude Code's `settings.json`, and `mcp(dsh-crew/dsh_run_worker)` / `mcp(dsh-crew/dsh_spawn_worker)` in Antigravity's CLI settings and Desktop UI text — then writes `dsh_swarm_worker` per the selected tier. `installStatus` reports `legacyRules` / `migrationPending` so the panel can surface the migration, and the action log names each rule it removed.
+- **Four-host agents and playbooks synced**: all 8 agent templates (`agents/`, `agy/agents/`, `codex/agents/`, `grok/agents/`) call `dsh_swarm_worker` with `task` + `wait: true` and drop every reference to the removed tools and to the old wait parameter. All 4 playbooks document the 7 tools, the `task`/`tasks` × `wait` axes, the `watch_cmd` → `next_watch_cmd` re-arm loop, the purely instantaneous `dsh_worker_result`, and the model allow-list boundary — describing only signatures, returned fields and physical invariants, with no hard-coded scheduling policy (no per-task timeouts, batch ceilings or mandatory serial drains).
+
+**Upgrade note:** Existing users must run the installer once more (`node src/install/cli.mjs all`, or the panel's Update button) to migrate allowlists on all four hosts. Dispatch is refused where `dsh_swarm_worker` is not allowed.
+
+---
+
 ## [0.2.3] - 2026-12-01
 
 ### 🎨 Landing Page & Brand Redesign

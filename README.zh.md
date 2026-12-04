@@ -76,8 +76,8 @@ dsh web
 > [!IMPORTANT]
 > **兼容性与升级说明：**
 > - **禁止与原版混用：** 请勿在同一宿主内同时启用 `@zseven-w/dsh-crew` 与 `dsh-crew-x`，避免 MCP 工具名冲突。
-> - **v0.2.2 默认守卫：** `stall_timeout_sec` 默认 `120`，`on_approval` 默认 `'abort'`（遇审批快断并返回 `approval_required`，传 `'wait'` 可继续等待）。老版本 Antigravity 用户请重跑 `node src/install/cli.mjs agy` 以同步 `timeoutSeconds: 7200` 与最新 `dsh-playbook/SKILL.md`。
-> - **异步派发约束：** `dsh_spawn_worker` 仅支持一次性模式，传入 `persistent` 或 `session_id` 将显式返回 `PERSISTENT_ASYNC_UNSUPPORTED`。
+> - **v0.2.2 默认守卫：** `stall_timeout_sec` 默认 `120`，`on_approval` 默认 `'abort'`（遇审批快断并返回 `approval_required`，传 `'wait'` 可继续等待）。
+> - **v0.3.0 破坏性变更 —— 统一派发工具：** `dsh_run_worker` 与 `dsh_spawn_worker` 已合并为 `dsh_swarm_worker`（`task` vs `tasks[]`、`wait: false|true`），`dsh_worker_result` 不再接受任何等待参数。**请重跑安装器**（`node src/install/cli.mjs all`，或设置面板的「更新」按钮），以自动清理两条失效白名单并补入 `dsh_swarm_worker`；否则派发会被宿主拒绝。
 
 ---
 
@@ -207,26 +207,36 @@ dsh web
 同一仓库内并行扇出多个只读审计 Worker，并通过零轮询监听脚本等待结算：
 
 ```jsonc
-// 1. 通过 dsh_spawn_worker 并行派发只读任务
-{ "task": "审查 src/auth 中的 JWT 刷新重放风险", "tier": "flash", "permission": "read-only", "allow_concurrent_cwd": true }
-{ "task": "审查 src/db 中的 SQL 注入与慢查询", "tier": "flash", "permission": "read-only", "allow_concurrent_cwd": true }
+// 1. 通过 dsh_swarm_worker 一次调用完成整批派发（一次审批、一次入队）
+{
+  "tasks": [
+    { "task": "审查 src/auth 中的 JWT 刷新重放风险", "tier": "flash", "permission": "read-only", "allow_concurrent_cwd": true },
+    { "task": "审查 src/db 中的 SQL 注入与慢查询", "tier": "flash", "permission": "read-only", "allow_concurrent_cwd": true }
+  ],
+  "wait": false
+}
+// -> { ok: true, jobs, job_ids: ["hub-17-...", "hub-18-..."], watch_cmd: "node .../dsh-watch.mjs --job hub-17-...,hub-18-... --mode any --coalesce 0 --deadline 0" }
 ```
 
 ```bash
-# 2. 后台静默监听，结算后仅输出单行 < 150 字符 JSON 自动唤醒主代理
-node scripts/dsh-watch.mjs --job <id1>,<id2> --mode all --deadline 900 --poll 4
+# 2. 在后台 shell 中直接运行返回的 watch_cmd。它消费 Hub 的事件驱动长轮询，
+#    结算瞬间输出单行 JSON，且完整保留每个 job_id。
+node scripts/dsh-watch.mjs --job <id1[,id2...]> --mode any|all --coalesce <sec> --deadline 0
+# -> { ok, r, settled: [{ id, st, sr, s, summary, report_path, report_index }], run: [...], next_watch_cmd }
 ```
+
+`run` 非空时，按返回的 `next_watch_cmd` 原样续挂即可。
 
 ### 2. 跨轮次持久会话调试
 
 在 **DSH Hub + Antigravity** 下可用（在设置面板或通过 `dsh_worker_config({ persistent_sessions: true })` 开启）。完整上下文与工具轨迹跨轮保留，任务收尾时显式销毁：
 
 ```jsonc
-// 第 1 轮 — dsh_run_worker：开启持久会话并定位根因
+// 第 1 轮 — dsh_swarm_worker：开启持久会话并定位根因（此形态 wait 默认 true）
 { "task": "定位 src/hub/index.mjs 中偶发超时的竞态原因", "tier": "pro", "persistent": true }
 // -> 返回 { session_id: "session-9b1c4f8a-...", turnIndex: 1 }
 
-// 第 2 轮 — dsh_run_worker：复用同一会话实施修复（无需重读仓库）
+// 第 2 轮 — dsh_swarm_worker：复用同一会话实施修复（无需重读仓库）
 { "session_id": "session-9b1c4f8a-...", "task": "补充 turnEpoch 守卫并运行测试套件" }
 
 // 第 3 轮 — dsh_session_close：销毁句柄并写入墓碑（后续复用返回 SESSION_CLOSED）
@@ -242,24 +252,35 @@ node scripts/dsh-watch.mjs --job <id1>,<id2> --mode all --deadline 900 --poll 4
 
 ## 参考手册
 
-### 8 个 MCP 工具一览
+### 7 个 MCP 工具一览
 
 | 工具名称 | 功能定位 | 核心入参 |
 |---|---|---|
-| `dsh_run_worker` | 阻塞执行任务（支持持久会话） | `task`, `tier`, `effort`, `cwd`, `permission`, `persistent`, `session_id`, `stall_timeout_sec`, `on_approval`, `max_steps`, `max_output_tokens`, `inline_max_chars` |
-| `dsh_spawn_worker` | 异步后台并发扇出（仅一次性模式） | `task`, `tier`, `effort`, `cwd`, `permission`, `allow_concurrent_cwd`, `stall_timeout_sec`, `on_approval`, `max_steps`, `max_output_tokens` |
+| `dsh_swarm_worker` | 统一派发：单任务或批量，阻塞或异步 | `task` \| `tasks[]`, `wait`, `tier`, `effort`, `worker`, `cwd`, `timeout_seconds`, `allow_concurrent_cwd`, `permission`, `preset`, `inline_limit`, `inline_max_chars`, `full_reply`, `stall_timeout_sec`, `on_approval`, `max_steps`, `max_output_tokens`, `persistent`, `session_id` |
 | `dsh_worker_status` | 查看实时 Hub / Standalone / CLI 任务与自愈目录锁 | *（无参数）* |
-| `dsh_worker_result` | 拉取结算结果（`done` / `budget_exceeded` / `needs_input`）与 `report_index` | `job_id`, `wait_seconds`, `inline_max_chars`, `full_reply` |
+| `dsh_worker_result` | 纯瞬时读取已结算任务（含 `report_index`），永不等待或轮询 | `job_id`, `inline_limit`, `inline_max_chars`, `full_reply` |
 | `dsh_worker_cancel` | 软取消 + 有界 5s 清理 + 释放目录锁 | `job_id` |
 | `dsh_worker_config` | 读取或动态覆盖运行时默认配置 | `persistent_sessions`, `default_tier`, `default_effort`, `stall_timeout_sec`, `on_approval`, `max_steps`, `max_output_tokens`, `inline_max_chars`, `reset` |
 | `dsh_worker_probe` | 无副作用测试模型路由 tool-call 连通性 | `tier`, `provider`, `model` |
 | `dsh_session_close` | 显式销毁持久会话并记录墓碑 | `session_id` |
 
+`dsh_swarm_worker` 用正交轴取代了多个重叠工具：
+
+| 轴 | 取值 | 行为 |
+|---|---|---|
+| `task` / `tasks[]` | 单个字符串 / 数组 | 互斥二选一。批量项可按需覆盖顶层派发默认值。 |
+| `wait` | `false`（默认）/ `true` | `false` 返回 `{ ok, jobs, job_ids, watch_cmd }`；`true` 以 ≤60s 切片等待并返回结果。 |
+| `persistent` / `session_id` | 仅单任务 | 跨轮复用 Hub 会话。始终阻塞；用于 `tasks[]` 报 `PERSISTENT_BATCH_UNSUPPORTED`，显式 `wait: false` 报 `PERSISTENT_ASYNC_UNSUPPORTED`。 |
+
 ### 零轮询后台监听脚本（`scripts/dsh-watch.mjs`）
 
 ```bash
-node scripts/dsh-watch.mjs --job <id1[,id2...]> [--mode all|any] [--deadline 900] [--poll 4]
+node scripts/dsh-watch.mjs --job <id1[,id2...]> [--mode all|any] [--coalesce <sec>] [--deadline <sec>] [--poll <sec>]
 ```
+
+事件驱动：消费 Hub 的多任务长轮询 `GET /jobs/wait`（≤60s 切片），结算瞬间唤醒；仅当 Hub 版本过旧（无该路由）时才回退到逐任务轮询。监听期间零 stdout 输出，退出时输出单行 JSON，完整保留 job_id，并带上 `settled` 明细（`summary`、`report_path`、`report_index`）、仍在 `run` 的列表与即用型 `next_watch_cmd`。
+
+`--deadline 0`（默认）表示无外层墙钟死线 —— 卡死由 Hub 的 `stall_timeout_sec` 兜底。传正整数时按秒截止并退出码 `2`，同时返回快照与 `next_watch_cmd`，因此超时只是续挂而非丢包。
 
 退出码：`0` 任务已结算 · `1` 参数错误或 Hub 不可达 · `2` 达到超时截止时间。
 

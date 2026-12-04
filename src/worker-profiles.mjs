@@ -1,10 +1,10 @@
 // Named worker-profile registry for the external-CLI dispatch backends.
 //
-// A profile = backend × model × effort. dsh_run_worker / dsh_spawn_worker
-// accept an optional `worker: <profile name>`; when set, the dispatch
-// bypasses the hub/standalone tier logic entirely and runs the task through
-// the profile's CLI (see cli-workers.mjs). Calls without `worker` keep the
-// existing tier/mode behavior unchanged.
+// A profile = backend × model × effort. dsh_swarm_worker accepts an optional
+// `worker: <profile name>`; when set, the dispatch bypasses the hub/standalone
+// tier logic entirely and runs the task through the profile's CLI (see
+// cli-workers.mjs). Calls without `worker` keep the existing tier/mode
+// behavior unchanged.
 //
 // Extending to a new CLI backend (e.g. codex) = one profile entry here + one
 // backend implementation (buildArgs + stream parser) in cli-workers.mjs.

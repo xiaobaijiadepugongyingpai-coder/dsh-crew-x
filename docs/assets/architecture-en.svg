@@ -88,7 +88,7 @@
     <rect x="14" y="14" width="124" height="20" rx="5" fill="#172554" />
     <text x="22" y="28" class="col-tag" fill="#93c5fd">02 · MCP SERVER</text>
     <text x="14" y="54" class="col-title">Stdio Orchestrator</text>
-    <text x="14" y="70" class="col-path">lib/server.mjs · 8 tools</text>
+    <text x="14" y="70" class="col-path">lib/server.mjs · 7 tools</text>
     
     <g transform="translate(14, 86)">
       <rect width="242" height="44" rx="8" fill="#181c33" stroke="#2b2945" />

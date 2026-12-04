@@ -88,7 +88,7 @@
     <rect x="14" y="14" width="124" height="20" rx="5" fill="#eff6ff" />
     <text x="22" y="28" class="col-tag" fill="#1d4ed8">02 · MCP 服务</text>
     <text x="14" y="54" class="col-title">Stdio 编排器</text>
-    <text x="14" y="70" class="col-path">lib/server.mjs · 8 工具</text>
+    <text x="14" y="70" class="col-path">lib/server.mjs · 7 工具</text>
     
     <g transform="translate(14, 86)">
       <rect width="242" height="44" rx="8" fill="#f8fafc" stroke="#e4e4e7" />

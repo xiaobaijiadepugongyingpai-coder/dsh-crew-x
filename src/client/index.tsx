@@ -219,21 +219,21 @@ const COPY = {
     agyPermsSafe: '放行低风险查询与配置工具（推荐）',
     agyPermsSafeDesc: 'dsh_worker_status · dsh_worker_result · dsh_worker_config · dsh_worker_probe',
     agyPermsDispatch: '放行执行与取消工具（默认保持询问 Ask，需明确勾选）',
-    agyPermsDispatchDesc: 'dsh_run_worker · dsh_spawn_worker · dsh_worker_cancel · dsh_session_close',
-    agyPermChips: { none: '全部询问 Ask', safe: '仅低风险放行 (4)', dispatch: '仅执行放行 (4)', all: '全部放行 (8)', custom: '自定义' } as Record<string, string>,
+    agyPermsDispatchDesc: 'dsh_swarm_worker · dsh_worker_cancel · dsh_session_close',
+    agyPermChips: { none: '全部询问 Ask', safe: '仅低风险放行 (4)', dispatch: '仅执行放行 (3)', all: '全部放行 (7)', custom: '自定义' } as Record<string, string>,
     agyDesktopTitle: 'Antigravity Desktop App UI 规则（Settings > General > Global Permissions）',
     agyDesktopHint: '桌面端独立读取 Global Permissions；可直接复制下方规则粘贴进去：',
     agyDesktopEmpty: '当前未勾选自动放行规则（全部工具保持询问 Ask）。可勾选上方推荐项，或使用右侧按钮快捷复制。',
     copyBtn: '复制规则',
     copySafeBtn: '复制低风险 (4)',
-    copyAllBtn: '复制全部 (8)',
+    copyAllBtn: '复制全部 (7)',
     copied: '已复制',
     copyFailed: '复制失败，请手动全选文本框复制',
     // Opt-in persistent DSH sessions (Batch 4)
     groupPersistent: '持久会话',
     cardPersistent: { t: '持久会话（可选）', d: '默认仍然是一次性任务：只有调用方显式传 persistent: true 或 session_id 才会复用同一个 DSH 会话。开启后空闲超时可自动回收，下面的卡片列出当前存活的会话。' },
     persistentSessions: '启用持久会话',
-    persistentSessionsHint: 'persistent_sessions：允许 dsh_run_worker 传 persistent / session_id，并启用 dsh_session_close。关闭时这些参数一律报 PERSISTENT_SESSIONS_DISABLED。',
+    persistentSessionsHint: 'persistent_sessions：允许 dsh_swarm_worker 传 persistent / session_id，并启用 dsh_session_close。关闭时这些参数一律报 PERSISTENT_SESSIONS_DISABLED。',
     persistentIdleEnabled: '启用空闲超时自动回收',
     persistentIdleEnabledHint: 'persistent_session_idle_timeout_enabled：Hub 定期关闭空闲超过阈值的持久会话（正在执行的轮次不会被回收）。',
     persistentIdleMinutes: '空闲超时（分钟，1..1440）',
@@ -376,21 +376,21 @@ const COPY = {
     agyPermsSafe: 'Allow low-risk query & config tools (recommended)',
     agyPermsSafeDesc: 'dsh_worker_status · dsh_worker_result · dsh_worker_config · dsh_worker_probe',
     agyPermsDispatch: 'Allow dispatch & cancel tools (default Ask — check explicitly)',
-    agyPermsDispatchDesc: 'dsh_run_worker · dsh_spawn_worker · dsh_worker_cancel · dsh_session_close',
-    agyPermChips: { none: 'all Ask', safe: 'safe only (4)', dispatch: 'dispatch only (4)', all: 'all allowed (8)', custom: 'custom' } as Record<string, string>,
+    agyPermsDispatchDesc: 'dsh_swarm_worker · dsh_worker_cancel · dsh_session_close',
+    agyPermChips: { none: 'all Ask', safe: 'safe only (4)', dispatch: 'dispatch only (3)', all: 'all allowed (7)', custom: 'custom' } as Record<string, string>,
     agyDesktopTitle: 'Antigravity Desktop App UI rules (Settings > General > Global Permissions)',
     agyDesktopHint: 'Desktop App reads Global Permissions separately; copy the rules below and paste them there:',
     agyDesktopEmpty: 'No auto-allow rules selected (all tools stay on Ask). Check an option above or use the quick-copy buttons.',
     copyBtn: 'Copy rules',
     copySafeBtn: 'Copy safe (4)',
-    copyAllBtn: 'Copy all (8)',
+    copyAllBtn: 'Copy all (7)',
     copied: 'Copied',
     copyFailed: 'Copy failed — select and copy the text box manually',
     // Opt-in persistent DSH sessions (Batch 4)
     groupPersistent: 'Persistent sessions',
     cardPersistent: { t: 'Persistent sessions (opt-in)', d: 'Dispatch stays one-shot by default: only an explicit persistent: true or session_id reuses one DSH session. When enabled, idle sessions can be reaped automatically and the card below lists the live ones.' },
     persistentSessions: 'Enable persistent sessions',
-    persistentSessionsHint: 'persistent_sessions: allows dsh_run_worker to take persistent / session_id and enables dsh_session_close. While off, those arguments fail with PERSISTENT_SESSIONS_DISABLED.',
+    persistentSessionsHint: 'persistent_sessions: allows dsh_swarm_worker to take persistent / session_id and enables dsh_session_close. While off, those arguments fail with PERSISTENT_SESSIONS_DISABLED.',
     persistentIdleEnabled: 'Reap idle sessions automatically',
     persistentIdleEnabledHint: 'persistent_session_idle_timeout_enabled: the hub periodically closes sessions idle past the threshold (a turn that is still running is never reaped).',
     persistentIdleMinutes: 'Idle timeout (minutes, 1..1440)',
@@ -580,6 +580,13 @@ function WorkersPanel({ ctx }: { ctx: any }) {
   const [tierProbe, setTierProbe] = useState<Record<TierName, TierProbeState | null>>({ flash: null, pro: null });
   const tierProbeSeq = useRef<Record<TierName, number>>({ flash: 0, pro: 0 });
   const tierProbeAbortRef = useRef<Record<TierName, AbortController | null>>({ flash: null, pro: null });
+  // Issue #1: every /config write is tracked here as a serialized tail Promise.
+  // A save is fire-and-forget for the UI (the field already shows the new
+  // value), but the probe CANNOT start before the write lands: the hub checks
+  // the requested provider/model against the config on disk, so a probe that
+  // overtakes its own save is refused with 403 MODEL_NOT_ALLOWED while the
+  // dropdown visibly says the route is fine.
+  const configSaveChainRef = useRef<Promise<void>>(Promise.resolve());
   const [provForm, setProvForm] = useState<{
     originalId?: string; name: string; type: 'api' | 'cli'; models: string;
     base_url: string; api_key: string; imagegen_model: string;
@@ -898,9 +905,15 @@ function WorkersPanel({ ctx }: { ctx: any }) {
   }, [post, get, copy]);
 
   const applyPatch = useCallback((patch: Record<string, any>) => {
-    void post('/config', patch).then((r) => {
+    // Chain every write so saves land in the order the user made them (two
+    // quick dropdown changes must not race each other either), and expose the
+    // chain's tail so the connectivity probe can wait for it.
+    const run = configSaveChainRef.current.then(async () => {
+      const r = await post('/config', patch);
       if (r.ok) { setConfig(r.config); setNotice(copy.saved); setTimeout(() => setNotice(''), 1500); }
     }).catch(() => {});
+    configSaveChainRef.current = run;
+    return run;
   }, [post, copy]);
   /** Selects & checkboxes: apply immediately. */
   const field = (key: string, value: any) => {
@@ -958,23 +971,35 @@ function WorkersPanel({ ctx }: { ctx: any }) {
     tierProbeAbortRef.current[tier]?.abort();
     const controller = new AbortController();
     tierProbeAbortRef.current[tier] = controller;
-    const timeoutId = setTimeout(() => controller.abort(), 25_000);
     setTierProbe((prev) => ({
       ...prev,
       [tier]: { busy: true, provider: binding.provider, model: binding.model },
     }));
-    void post('/worker-probe', { provider: binding.provider, model: binding.model }, controller.signal)
-      .then((r) => {
-        if (tierProbeSeq.current[tier] !== seq) return;
+    // A newer probe (or a cleared/aborted one) owns the slot: this run must end
+    // without touching state, so a slow save can never resurrect a stale probe.
+    const superseded = () => tierProbeSeq.current[tier] !== seq;
+
+    void (async () => {
+      // Issue #1: the hub checks provider/model against the config on disk, so
+      // a probe that overtakes its own /config write is answered 403
+      // MODEL_NOT_ALLOWED. Wait for every queued save first. A failed save must
+      // not wedge the probe — the chain never rejects (applyPatch swallows), and
+      // the catch here covers whatever a future caller chains in.
+      try { await configSaveChainRef.current; } catch { /* keep probing */ }
+      if (superseded() || controller.signal.aborted) return;
+
+      const timeoutId = setTimeout(() => controller.abort(), 25_000);
+      try {
+        const r = await post('/worker-probe', { provider: binding.provider, model: binding.model }, controller.signal);
+        if (superseded()) return;
         setTierProbe((prev) => ({
           ...prev,
           [tier]: r.ok && r.result
             ? { busy: false, provider: binding.provider, model: binding.model, result: r.result }
             : { busy: false, provider: binding.provider, model: binding.model, error: String(r.error ?? 'probe failed') },
         }));
-      })
-      .catch((e) => {
-        if (tierProbeSeq.current[tier] !== seq) return;
+      } catch (e: any) {
+        if (superseded()) return;
         setTierProbe((prev) => ({
           ...prev,
           [tier]: {
@@ -984,13 +1009,13 @@ function WorkersPanel({ ctx }: { ctx: any }) {
             error: controller.signal.aborted ? copy.probeTimeout : String(e?.message ?? e),
           },
         }));
-      })
-      .finally(() => {
+      } finally {
         clearTimeout(timeoutId);
         if (tierProbeAbortRef.current[tier] === controller) {
           tierProbeAbortRef.current[tier] = null;
         }
-      });
+      }
+    })();
   };
 
   // --- custom providers & user-added models -------------------------------

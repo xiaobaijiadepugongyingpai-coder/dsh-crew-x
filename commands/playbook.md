@@ -20,7 +20,7 @@ How to delegate work to DSH workers well. The tool descriptions carry the mechan
 - Diagnose a flaky test or a race condition by reading logs and tracing the code.
 - Design a new API or file layout with tradeoffs to weigh, then implement it.
 
-When in doubt, start with flash: escalate_on_failure retries a failed blocking flash run once on pro, so evidence, not guesswork, decides.
+When in doubt, start with flash: `escalate_on_failure` retries a failed blocking single-task run once on pro, so evidence, not guesswork, decides. Persistent turns never auto-escalate, and a batch never auto-escalates individual flash failures — read the returned `settled` detail and re-dispatch what needs pro.
 
 **worker="agy" / worker="grok"** is explicit opt-in. Set it only when the user explicitly asks for that CLI, never as a default. Two caveats to tell the user: grok refuses to start repo-local MCP servers in untrusted folders (global installs are unaffected; change directory or pass --trust), and agy runs with full approval because it has no workspace-scoped permission mode.
 
@@ -61,34 +61,57 @@ UNVERIFIED:
 
 ## 3. Parallelism
 
-- Default: one worker per repo/workspace. The cwd advisory lock enforces this — a second dispatch into a held workspace is refused with the holder's job id, not queued.
+- Default: one writer per repo/workspace. The cwd advisory lock enforces this — a second writer into a held workspace is refused with the holder's job id, not queued.
 - Parallel workers in one repo are only safe with explicitly disjoint file territories AND a named owner for every seam where the two halves meet. Unowned seams are where integration gaps happen; write the seam owner's name into each brief.
 - `allow_concurrent_cwd: true` is only for read-only tasks (`permission: "read-only"`). It is never a license for two writers.
+- Use the tool's own axes rather than working around them: `tasks[]` for a fan-out that shares validation and returns one `watch_cmd`, `task` for a single dispatch, `wait` to choose blocking vs async.
 
-## 4. Verifying results & large-result offloading
+## 4. Following a dispatch to completion (zero polling)
+
+`dsh_swarm_worker` with `wait: false` (the default) returns `{ ok, jobs, job_ids, watch_cmd }`. Hand the ids to the watcher in a native background shell:
+
+```bash
+node <abs>/scripts/dsh-watch.mjs --job <id1[,id2...]> --mode any|all --coalesce <sec> --deadline 0
+```
+
+The watcher is event-driven: it consumes the hub's multi-job long-poll `/jobs/wait` in ≤60 s slices, so it wakes on settlement rather than on a cadence, and it falls back to per-job polling only against a hub too old to serve that route. It prints nothing while watching and exits with ONE single-line JSON:
+
+```json
+{ "ok": true, "r": "settled", "settled": [{ "id": "hub-17-mx32ehgk", "st": "done", "sr": "completed", "s": 12, "summary": "...", "report_path": "..." }], "run": ["hub-18-abcdefgh"], "next_watch_cmd": "node ... --job hub-18-abcdefgh --mode any --coalesce 0 --deadline 0" }
+```
+
+- Every id is printed whole — no output path ever truncates a job id.
+- `run` non-empty means some jobs are still live: re-arm exactly the returned `next_watch_cmd`.
+- `--deadline 0` (the default) means no wall-clock deadline; a stuck worker is the hub's `stall_timeout_sec` business. A positive `--deadline` exits `2` with a snapshot and a ready `next_watch_cmd`, so a timeout is a re-arm, not a lost round.
+- Exit codes: `0` settled · `1` bad arguments or unreachable hub · `2` deadline reached.
+
+`dsh_worker_result` is a purely instantaneous read (`job_id`, `inline_limit`, `inline_max_chars`, `full_reply`) — it has no waiting parameter and never blocks or polls. Reach for it for Standalone/CLI jobs that have no hub route to watch, in an environment without a shell to run the watcher, or with `full_reply: true` to re-read an offloaded body.
+
+## 5. Verifying results & large-result offloading
 
 - Trust artifacts, not claims. Check which files actually changed (git status / git diff) and run the verify scripts or tests the brief demanded.
 - Check `summary_missing`: if `summary_missing: true`, treat the report as incomplete / non-compliant and verify or re-run before accepting.
 - Large or non-`done` outputs offload automatically to `report_path` (default `<cwd>/.dsh-reports/<YYYYMMDD-HHmmss>-<jobId>.md`, auto-adding `.dsh-reports/` to `<cwd>/.gitignore`; falls back to `~/.config/dsh-crew/reports/<workspace-slug>/` if unwritable; override via `dsh_worker_config` `report_dir`).
-  - Default threshold: `tokens.output > 1500` or `result.length > 4000`. Override with `inline_limit` (sets token limit and scales char limit proportionally as `round(inline_limit * 4000 / 1500)`).
-  - When offloaded, `dsh_run_worker` / `dsh_worker_result` return `report_path`, `summary`, `summary_missing`, and stats/status without the verbose `result` text (pass `full_reply: true` to force inline `result`). Non-`done` jobs always write `report_path` and return `error`, `stopReason`, `report_path`, `summary`, `summary_missing`, and a bounded partial preview (or full `result` when short or `full_reply: true`).
+  - Default threshold: `inline_max_chars: 20000` characters. Set `0` to force offload (the report then carries exact 1-based `report_index` line ranges), `-1` to never offload. `inline_limit` remains as a token-based fallback.
+  - When offloaded, `dsh_swarm_worker` / `dsh_worker_result` return `report_path`, `summary`, `summary_missing`, and stats/status without the verbose `result` text (pass `full_reply: true` to force inline `result`). Non-`done` jobs always write `report_path` and return `error`, `stopReason`, `report_path`, `summary`, `summary_missing`, and a bounded partial preview (or full `result` when short or `full_reply: true`).
 - A hub restart can orphan a job that then looks finished: if a result seems missing or stale, verify against the working tree and re-check `dsh_worker_status` before trusting the summary.
 - Require workers to report unverified claims honestly (`UNVERIFIED`) rather than simulating success. A "done" summary is not proof.
 
-## 5. Guardrails you may hit
+## 6. Guardrails you may hit
 
 - Origin-chain depth cap (3): worker→worker nesting deeper than 3 hops is refused; a cycle (the same backend + cwd appearing twice in the chain) is refused too. These refuse rather than queue — the fix is to wait, or to re-scope the task so a worker does not spawn another worker, never to bypass.
 - Permission ceiling (`DSH_CREW_MAX_PERMISSION`): dispatches requesting a higher permission than the inherited ceiling are refused before spawning.
+- Model allow-list: `provider`/`model` may only name a `(provider, model)` pair already configured in dsh-crew-x. Anything else is refused with `MODEL_NOT_ALLOWED` before a request is sent; `available_providers` lists host routes but is not permission to use them.
 - cwd lock refusal: the error names the holder (job id, backend, start time). Fix: wait for that job to settle, cancel it with `dsh_worker_cancel`, or re-scope to a different workspace. Refusals are readable errors, not bugs.
+- Batch atomicity: every item in `tasks[]` is validated and its cwd lock reserved before anything starts, so one bad item refuses the whole batch instead of half-dispatching it.
 
-## 6. Tool quick reference
+## 7. Tool quick reference
 
 | Tool | One line |
 |---|---|
-| `dsh_run_worker` | Run one task and block until it finishes; supports `permission`, `preset`, `inline_limit`, `full_reply`, returning `summary`/`summary_missing` and `report_path` on offload. |
-| `dsh_spawn_worker` | Start a task in the background for fan-out (`permission`, `preset`); returns a job id, not a result. |
+| `dsh_swarm_worker` | Dispatch one task (`task`) or a batch (`tasks[]`); `wait: false` returns `{ jobs, job_ids, watch_cmd }`, `wait: true` blocks in ≤60 s slices. `persistent`/`session_id` are single-task, hub-only and blocking. |
 | `dsh_worker_status` | Live progress of all jobs plus the cwd advisory locks. |
-| `dsh_worker_result` | Fetch a job's final result (`wait_seconds`, `inline_limit`, `full_reply`) with parsed `summary`/`summary_missing` and `report_path` when offloaded. |
+| `dsh_worker_result` | Instantaneous read of a job (`job_id`, `inline_limit`, `inline_max_chars`, `full_reply`) with parsed `summary`/`summary_missing` and `report_path` when offloaded. Never waits. |
 | `dsh_worker_cancel` | Terminate a running job and release its cwd lock. |
 | `dsh_session_close` | Destroy one opt-in persistent session (`session_id`, Antigravity + Hub only). |
 | `dsh_worker_config` | Read/set session defaults (`default_tier`, `default_effort`, `mode`, `default_timeout_seconds`, `tier_policy`, `escalate_on_failure`, `preset_flash`, `preset_pro`, `report_dir`, `flash_provider`, `flash_model`, `pro_provider`, `pro_model`, `origin_depth_limit`) and list `bindings` / `available_providers` / `worker_profiles` / `max_permission`. |
