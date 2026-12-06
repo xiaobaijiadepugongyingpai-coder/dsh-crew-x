@@ -46,6 +46,7 @@ const {
   DISPOSE_TIMEOUT_WARNING,
   WRITE_TOOLS,
   disposeHandleBounded,
+  isLoopbackRequest,
   pendingWritePath,
   resolveDefaultEffort,
   resolveOnApproval,
@@ -306,6 +307,118 @@ test('pure resolvers: whole seconds, disabled budgets, and fall-through on garba
   assert.equal(job.error, 'boom');
   assert.deepEqual(calls, { stall: 1, turn: 1, published: 1 });
   assert.equal(settleJob(null, null, {}), false, 'a null job is answered, never thrown at');
+});
+
+// ---------- 0b. settleJob contains its own side effects ----------
+//
+// settleJob is the single terminal-state gate: 27 upstream symbols, every path
+// that can end a turn. Nothing it does AFTER writing the terminal state may be
+// able to strand the caller — not a bad disposer, not a broken session pool.
+
+test('settleJob swallows an ASYNC disposer rejection instead of crashing the hub', async () => {
+  const unhandled = [];
+  const onUnhandled = (reason) => { unhandled.push(reason); };
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    let secondRan = 0;
+    const job = {
+      settled: false, status: 'running', texts: [], waiters: [],
+      _disposers: [
+        // A runtime handle that releases by awaiting: calling it without
+        // handling the promise used to leave a bare rejection pending, which
+        // Node turns into an unhandledRejection and a dead hub process.
+        () => new Promise((_resolve, reject) => { setTimeout(() => reject(new Error('async dispose failed')), 10); }),
+        () => { secondRan += 1; },
+      ],
+    };
+    assert.equal(settleJob({}, job, { status: 'done' }), true);
+    assert.equal(job.status, 'done', 'settlement is not blocked by the bad disposer');
+    assert.equal(secondRan, 1, 'a disposer that rejects asynchronously must not stop the ones after it');
+    await sleep(60); // let the abandoned rejection land
+    assert.deepEqual(unhandled, [], 'the async disposer rejection must be swallowed');
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+});
+
+test('settleJob still settles and wakes waiters when the persistent session pool throws', async () => {
+  // Two failure shapes, both real: `get` throws (torn-down Map) and
+  // `stillOwnsTurn` throws (a registry mid-dispose). Either used to abort
+  // settleJob before onJobSettled / publish / the waiter wakeup ran, leaving a
+  // caller blocked in wait() forever on an already-terminal job.
+  for (const failing of ['pool-get-throws', 'still-owns-throws']) {
+    const calls = { onJobSettled: 0, publish: 0 };
+    let woken = 0;
+    const job = {
+      settled: false, status: 'running', stopReason: 'stalled', texts: ['partial work'],
+      persistent: true, sessionId: 'session-throws', waiters: [() => { woken += 1; }],
+    };
+    const registry = {
+      persistentSessions: {
+        get() { throw new Error('session pool torn down'); },
+      },
+      stillOwnsTurn() { throw new Error('registry disposing'); },
+      onJobSettled() { calls.onJobSettled += 1; },
+      publish() { calls.publish += 1; },
+    };
+    if (failing === 'still-owns-throws') {
+      // Reach the second failure: `get` answers, `stillOwnsTurn` explodes.
+      registry.persistentSessions = {
+        get() { return { status: 'running', lastActiveAt: 0, turnEpoch: 1, activeJob: job }; },
+      };
+    }
+    assert.equal(settleJob(registry, job, { status: 'failed', error: 'boom' }), true, failing);
+    assert.equal(job.status, 'failed', `${failing}: terminal state written`);
+    assert.equal(job.result, 'partial work', `${failing}: partial work is kept`);
+    assert.equal(calls.onJobSettled, 1, `${failing}: onJobSettled still runs`);
+    assert.equal(calls.publish, 1, `${failing}: publish() still runs`);
+    assert.equal(woken, 1, `${failing}: a caller blocked in wait() is still released`);
+    assert.equal(job.waiters.length, 0, `${failing}: waiters are drained`);
+  }
+});
+
+// ---------- 0b. the DNS-rebinding / Host-header gate ----------
+//
+// isLoopbackRequest guards all 13 loopback routes. The peer-address check alone
+// is not enough: a hostile page can point `evil.com` at 127.0.0.1, so the
+// `Host` header has to name a loopback authority too. The old parse
+// (`host.split(':')[0]`) broke this three ways and every one GRANTED access.
+test('isLoopbackRequest accepts exactly the loopback authorities', () => {
+  const req = (host, remoteAddress = '127.0.0.1') => ({
+    headers: host === undefined ? {} : { host },
+    socket: { remoteAddress },
+  });
+
+  // Accepted: IPv4, `localhost`, and the bracketed IPv6 literal a browser sends
+  // for http://[::1]:port. `new URL` keeps the brackets, so '[::1]' must match.
+  for (const host of ['[::1]:3080', '[::1]', '127.0.0.1:3080', '127.0.0.1', 'localhost:3080', 'localhost', 'LOCALHOST:3080', '127.0.1.1:9']) {
+    assert.equal(isLoopbackRequest(req(host)), true, `expected ${JSON.stringify(host)} to be loopback`);
+  }
+  // The peer-address half is unchanged and still required.
+  assert.equal(isLoopbackRequest({ headers: { host: '[::1]:3080' }, socket: { remoteAddress: '::1' } }), true,
+    'an IPv6 loopback peer is loopback');
+
+  // Refused: userinfo (`evil.com@127.0.0.1` parses to loopback), a path smuggled
+  // into the header, an unparseable port, a foreign host, and the whitespace /
+  // backslash forms `new URL` would otherwise normalise away.
+  for (const host of ['evil.com@127.0.0.1', '127.0.0.1/x', '[::1]:bad', 'evil.com', 'evil.com:3080',
+    '127.0.0.1#@evil', '127.0.0.1?x=1', 'evil.com\\@127.0.0.1', '127.0.0.1:3 080', '[::1]:3080/x',
+    'localhost:3080#frag']) {
+    assert.equal(isLoopbackRequest(req(host)), false, `expected ${JSON.stringify(host)} to be refused`);
+  }
+  // A missing / empty / non-string Host is never loopback (no authority to trust).
+  for (const host of [undefined, '', '   ', null, 42]) {
+    assert.equal(isLoopbackRequest(req(host)), false, `expected ${JSON.stringify(host)} to be refused`);
+  }
+  // The peer address must itself be loopback, whatever the Host claims. Passed
+  // as an explicit socket so the helper's own default cannot mask the case.
+  assert.equal(isLoopbackRequest(req('localhost:3080', '10.1.2.3')), false);
+  assert.equal(isLoopbackRequest({ headers: { host: '127.0.0.1:3080' }, socket: { remoteAddress: undefined } }), false);
+  assert.equal(isLoopbackRequest({ headers: { host: '127.0.0.1:3080' } }), false);
+  assert.equal(isLoopbackRequest({ headers: { host: '127.0.0.1:3080' }, socket: {} }), false);
+  // A request with no headers object at all is refused rather than thrown at.
+  assert.equal(isLoopbackRequest({ socket: { remoteAddress: '127.0.0.1' } }), false);
+  assert.equal(isLoopbackRequest(undefined), false);
 });
 
 // ---------- 1. bounded dispose ----------

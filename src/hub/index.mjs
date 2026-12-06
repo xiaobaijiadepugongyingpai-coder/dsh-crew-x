@@ -2652,9 +2652,54 @@ function requireJsonContentType(res, req) {
   return true;
 }
 
-function isLoopbackRequest(req) {
-  if (!isLoopbackAddress(req.socket?.remoteAddress)) return false;
-  const host = (req.headers.host ?? '').split(':')[0].toLowerCase();
+/**
+ * Does this request come from loopback AND claim a loopback Host?
+ *
+ * Two independent checks, both required:
+ *
+ *   1. the peer socket address really is loopback (`isLoopbackAddress`), and
+ *   2. the `Host` header names a loopback authority.
+ *
+ * (2) is a DNS-rebinding defence: a hostile page can resolve `evil.com` to
+ * 127.0.0.1 and then talk to this hub with a loopback peer address, but its
+ * request still carries `Host: evil.com`. Parsing the header naively used to
+ * break this in three ways that all granted access:
+ *
+ *   - `[::1]:3080` — splitting on ':' yielded `'['`, and the IPv6 literal is
+ *     what a browser sends for http://[::1]:port;
+ *   - `evil.com@127.0.0.1` — the userinfo form, which `new URL` reads as
+ *     hostname `127.0.0.1` while the authority is plainly not loopback;
+ *   - `127.0.0.1/x`, `127.0.0.1#@evil` — a path/query/fragment smuggled into
+ *     the field, again parsing to loopback once the junk is stripped.
+ *
+ * So the header is parsed with the WHATWG URL parser (the same parser Node's
+ * HTTP stack and every browser agree on) and required to be a BARE AUTHORITY:
+ * no userinfo, no path, no query, no fragment. A header containing any of
+ * `/ @ \ ? #` or whitespace is rejected outright before parsing, because those
+ * characters make the "authority only" intent unprovable.
+ *
+ * Exported so the rule can be unit-tested directly instead of only through a
+ * live HTTP route.
+ */
+export function isLoopbackRequest(req) {
+  if (!isLoopbackAddress(req?.socket?.remoteAddress)) return false;
+  const rawHost = typeof req?.headers?.host === 'string' ? req.headers.host.trim() : '';
+  // Empty Host (HTTP/1.0) or one carrying userinfo/path/query/fragment/whitespace:
+  // the authority cannot be trusted, so the request is not loopback.
+  if (rawHost === '' || /[\s/@\\?#]/.test(rawHost)) return false;
+  let url;
+  try {
+    url = new URL(`http://${rawHost}`);
+  } catch {
+    // Unparseable authority (`[::1]:bad`, garbage) is not loopback.
+    return false;
+  }
+  // Defence in depth: the URL parser must have consumed the WHOLE header.
+  if (url.username !== '' || url.password !== '') return false;
+  if (url.pathname !== '/' || url.search !== '' || url.hash !== '') return false;
+  // `new URL` keeps the brackets on an IPv6 literal: `[::1]:3080` -> hostname
+  // `'[::1]'`, so both spellings have to be accepted.
+  const host = url.hostname.toLowerCase();
   return host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || isIpv4Loopback(host);
 }
 function sendJson(res, status, value, headers = {}) {

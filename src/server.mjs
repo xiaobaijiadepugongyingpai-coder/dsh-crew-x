@@ -297,8 +297,7 @@ async function holderIsStale(holder) {
     } catch (err) {
       // A 404 / "no such job" is the hub's explicit "this job does not exist"
       // (a restarted hub forgets its jobs) — the lock is provably stale.
-      if (Number(err?.status) === 404) return true;
-      if (/no such job/i.test(String(err?.message ?? err))) return true;
+      if (isHubJobNotFound(err)) return true;
       // Anything else (refused connection, timeout, 5xx, unparseable body) is
       // an unknown state: keep the lock.
       return false;
@@ -432,6 +431,28 @@ function isHubBusinessError(err) {
   // hub itself is unreachable. A socket-level code such as ECONNREFUSED is NOT
   // a business refusal even though it is an uppercase string.
   return Number.isFinite(Number(err?.status));
+}
+
+/**
+ * Did the hub answer "this job does not exist"?
+ *
+ * This is the ONLY hub error that proves a job is gone, and therefore the only
+ * one that may release its cwd lock. A restarted hub forgets every job it used
+ * to know, so a `404` (or the hub's own `no such job` prose) means the holder
+ * provably no longer exists.
+ *
+ * Every other failure — a 5xx, a timeout, a refused connection, an unparseable
+ * body — proves nothing about the job: a live writer may still be running
+ * behind a broken socket, and releasing its lock would admit a second writer to
+ * the same repo. Those keep the lock (see `holderIsStale` for the same rule).
+ *
+ * Kept as one helper so the lock paths in this file cannot drift apart: the
+ * self-heal probe, the batch wait reconciliation and the result/cancel tools
+ * all have to answer this question identically.
+ */
+function isHubJobNotFound(err) {
+  if (Number(err?.status) === 404) return true;
+  return /no such job/i.test(String(err?.message ?? err));
 }
 
 function hubBusinessRefusal(err) {
@@ -840,7 +861,23 @@ const swarmWorkerTool = server.registerTool('dsh_swarm_worker', {
     // allowConcurrentCwd:true because their pre-reserved lock is owned here.
     started = await Promise.all(prepared.map(async (item) => {
       try {
-        if (item.backend === 'hub') return registerHubJob(item, await hub.spawn(hubPayload(item)));
+        if (item.backend === 'hub') {
+          // Hold the answer before registering anything: a hub that accepted
+          // the POST but answered without a job id would otherwise write
+          // `jobId: undefined` into the lock table, and no later release path
+          // (result/cancel/status) could ever match that entry — the cwd would
+          // be pinned forever. Release the reservation now instead.
+          const spawned = await hub.spawn(hubPayload(item));
+          if (!spawned?.id) {
+            releaseItemLock(item);
+            return {
+              error: 'the hub accepted the dispatch but returned no job id',
+              code: 'DISPATCH_NO_JOB_ID',
+              cwd: item.workDir,
+            };
+          }
+          return registerHubJob(item, spawned);
+        }
         const job = await startLocalJob(item);
         return jobView(job);
       } catch (err) {
@@ -890,7 +927,22 @@ const swarmWorkerTool = server.registerTool('dsh_swarm_worker', {
       // Reconcile before releasing anything: network uncertainty must never
       // unlock a writer that is still running on the hub.
       const probed = await Promise.all(ids.map(async (id) => {
-        try { return await hub.get(id, 0); } catch { return latest.get(id) ?? { id, status: 'running' }; }
+        try {
+          return await hub.get(id, 0);
+        } catch (probeErr) {
+          // The hub answered "no such job": the job provably does not exist, so
+          // drop it from the table. `releaseSettled()` below then finds no
+          // running view for it and releases that cwd. Keeping a synthetic
+          // `{ status: 'running' }` here would pin the cwd forever, which is
+          // exactly the leak this reconciliation exists to close.
+          if (isHubJobNotFound(probeErr)) {
+            latest.delete(id);
+            return null;
+          }
+          // Anything else (5xx, timeout, refused socket) proves nothing: hold
+          // the last known view so the lock survives a hub blip.
+          return latest.get(id) ?? { id, status: 'running' };
+        }
       }));
       for (const view of probed) if (view?.id) latest.set(view.id, attachOrigin(view, view.id));
       releaseSettled();
@@ -906,9 +958,51 @@ const swarmWorkerTool = server.registerTool('dsh_swarm_worker', {
     return text({ ok: true, results, job_ids: ids });
   }
 
+  /**
+   * The wait phase failed for ONE item. Decide whether its cwd may be unlocked.
+   *
+   * This is the leak the earlier code closed too eagerly and too rarely at
+   * once: it released nothing (so a settled hub job pinned its cwd) while the
+   * `allHub` branch released on any error at all (so a network blip could
+   * unlock a live writer). The rule is the same everywhere — only POSITIVE
+   * evidence of settlement releases a lock:
+   *
+   *   hub:  `no such job` / 404 → the hub does not know the job, it is gone.
+   *         Otherwise ASK (`wait = 0`, a plain read): only a confirmed
+   *         non-running status releases. A probe that itself fails — 5xx,
+   *         timeout, reset socket — proves nothing and keeps the lock.
+   *   local: the job registry is the authority (plus the pid, when the row
+   *         carries one, because a row can outlive its OS process).
+   */
+  const releaseIfSettled = async (item, jobId, err) => {
+    if (item.backend === 'hub') {
+      if (isHubJobNotFound(err)) {
+        releaseItemLock(item);
+        return;
+      }
+      try {
+        const probed = await hub.get(jobId, 0);
+        if (!probed || probed.status !== 'running') releaseItemLock(item);
+      } catch (probeErr) {
+        // A 404 here is the same positive proof the outer error may have
+        // lacked (a wrapped transport failure); anything else keeps the lock.
+        if (isHubJobNotFound(probeErr)) releaseItemLock(item);
+      }
+      return;
+    }
+    const job = getJob(jobId);
+    if (!job || job.status !== 'running' || (job.pid && !procAlive(job.pid))) releaseItemLock(item);
+  };
+
   const results = await Promise.all(prepared.map(async (item, index) => {
     const view = started[index];
-    if (!view?.id) return view;
+    if (!view?.id) {
+      // A start that produced no job id (a hub that answered without one, or a
+      // per-item failure above) never became a holder, so its reservation must
+      // not be carried into the wait phase — nothing would ever release it.
+      releaseItemLock(item);
+      return view;
+    }
     try {
       const current = item.backend === 'hub'
         ? await hub.get(view.id, item.timeout)
@@ -918,6 +1012,7 @@ const swarmWorkerTool = server.registerTool('dsh_swarm_worker', {
         ? { ...attachOrigin(current, view.id), note: `still running after ${item.timeout}s; fetch dsh_worker_result` }
         : finalizeWorkerResult(attachOrigin(current, view.id), resultOptions(item));
     } catch (err) {
+      await releaseIfSettled(item, view.id, err);
       return { ...view, error: err?.message ?? String(err), retryable: true };
     }
   }));
@@ -1082,6 +1177,11 @@ server.registerTool('dsh_worker_result', {
     try {
       view = await hub.get(job_id, 0);
     } catch (err) {
+      // Only a 404 / "no such job" proves the holder is gone (a restarted hub
+      // forgets its jobs), so that — and only that — may free the cwd. A 5xx,
+      // a timeout or a broken socket says nothing about the job: the worker may
+      // still be writing, and unlocking here would admit a second writer.
+      if (isHubJobNotFound(err)) releaseCwdLockByJobId(job_id);
       return text(isHubBusinessError(err) ? hubBusinessRefusal(err) : hubUnreachable(err));
     }
     attachOrigin(view, view.id);
@@ -1107,6 +1207,11 @@ server.registerTool('dsh_worker_cancel', {
     try {
       view = await hub.cancel(job_id);
     } catch (err) {
+      // As in dsh_worker_result: a job the hub no longer knows cannot be holding
+      // its cwd, so its lock is garbage and is released. Every other failure
+      // (5xx / timeout / disconnect) leaves the lock in place — the cancel may
+      // never have reached the runtime, so the worker may still be running.
+      if (isHubJobNotFound(err)) releaseCwdLockByJobId(job_id);
       return text(isHubBusinessError(err) ? hubBusinessRefusal(err) : hubUnreachable(err));
     }
     attachOrigin(view, view.id);

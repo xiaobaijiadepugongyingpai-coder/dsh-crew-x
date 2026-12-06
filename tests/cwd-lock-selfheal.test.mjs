@@ -386,6 +386,16 @@ test('allowConcurrent bypasses the self-heal entirely (no probe, no lock)', asyn
  * which is how a hub that is gone mid-wait is simulated: server.mjs sees a
  * network failure, not a status code.
  *
+ * The remaining knobs model the DISTINCT hub answers the lock rules branch on,
+ * because "the hub failed" is not one state — a 404 (the hub does not know the
+ * job) is proof of settlement, while a 500 or a cut socket is proof of nothing:
+ *
+ *   forgetId   GET /jobs/:id answers 404 `no such job` (a job the hub dropped)
+ *   httpStatus GET /jobs/:id answers that status code (e.g. 500)
+ *   noIdSpawns the next N POST /jobs answers a job WITHOUT an id
+ *   waitStatus GET /jobs/wait answers that status code (the batch wait fails)
+ *   cancelStatus POST /jobs/:id/cancel answers that status code
+ *
  * A GET for a job the stub still reports as `running` honours `?wait=` by
  * actually waiting, so the client's long-poll loop behaves like it would against
  * the real hub instead of hot-spinning.
@@ -393,7 +403,8 @@ test('allowConcurrent bypasses the self-heal entirely (no probe, no lock)', asyn
 function makeStubHub() {
   const state = {
     spawns: [], jobs: new Map(), plan: [], gets: [], cancels: [], lists: 0,
-    failGet: new Set(), nextId: 0,
+    failGet: new Set(), forgetId: new Set(), httpStatus: new Map(),
+    noIdSpawns: 0, waitStatus: 0, waits: 0, batches: 0, cancelStatus: new Map(), spawnStatus: 0, nextId: 0,
   };
 
   const json = (res, status, body) => {
@@ -401,6 +412,10 @@ function makeStubHub() {
     res.writeHead(status, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) });
     res.end(payload);
   };
+
+  const nextView = () => (state.plan.length > 0
+    ? state.plan.shift()
+    : { id: `hub-auto-${(state.nextId += 1)}`, status: 'done', result: 'stub done', tokens: { input: 1, output: 1, reasoning: 0 } });
 
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
@@ -421,11 +436,48 @@ function makeStubHub() {
     if (path === '/jobs' && req.method === 'POST') {
       const body = await readBody();
       state.spawns.push(body);
-      const view = state.plan.length > 0
-        ? state.plan.shift()
-        : { id: `hub-auto-${(state.nextId += 1)}`, status: 'done', result: 'stub done', tokens: { input: 1, output: 1, reasoning: 0 } };
+      if (state.spawnStatus !== 0) {
+        // The hub refuses the dispatch outright: the client's spawn() throws.
+        return json(res, state.spawnStatus, { ok: false, error: `stub spawn failure (${state.spawnStatus})` });
+      }
+      if (state.noIdSpawns > 0) {
+        // A hub that accepted the dispatch but answered without a job id. No
+        // entry is recorded: there is no id to record it under.
+        state.noIdSpawns -= 1;
+        return json(res, 200, { ok: true, job: { status: 'running', task: body?.task ?? null } });
+      }
+      const view = nextView();
       state.jobs.set(view.id, view);
       return json(res, 200, { ok: true, job: view });
+    }
+    if (path === '/jobs/batch' && req.method === 'POST') {
+      const body = await readBody();
+      state.batches += 1;
+      const views = (body?.jobs ?? []).map((spec) => {
+        state.spawns.push(spec);
+        const view = nextView();
+        state.jobs.set(view.id, view);
+        return view;
+      });
+      return json(res, 200, { ok: true, jobs: views });
+    }
+
+    // MUST precede the `:id` wildcard, or the multi-job wait is answered as
+    // "job id 'wait'" — exactly the routing trap the real hub documents.
+    if (path === '/jobs/wait' && req.method === 'GET') {
+      state.waits += 1;
+      if (state.waitStatus !== 0) return json(res, state.waitStatus, { ok: false, error: `stub wait failed (${state.waitStatus})` });
+      const ids = (url.searchParams.get('ids') ?? '').split(',').map((id) => id.trim()).filter((id) => id !== '');
+      const settled = [];
+      const running = [];
+      const missing = [];
+      for (const id of ids) {
+        const job = state.jobs.get(id);
+        if (job === undefined) missing.push(id);
+        else if (job.status === 'running') running.push(id);
+        else settled.push({ ...job });
+      }
+      return json(res, 200, { ok: true, settled, running, missing, maxSettleSeq: 0 });
     }
 
     const jobMatch = path.match(/^\/jobs\/([^/]+)$/);
@@ -438,6 +490,11 @@ function makeStubHub() {
         res.destroy();
         return undefined;
       }
+      if (state.httpStatus.has(id)) {
+        const status = state.httpStatus.get(id);
+        return json(res, status, { ok: false, error: `stub hub failure (${status})` });
+      }
+      if (state.forgetId.has(id)) return json(res, 404, { ok: false, error: 'no such job' });
       const job = state.jobs.get(id);
       if (job === undefined) return json(res, 404, { ok: false, error: 'no such job' });
       if (job.status === 'running' && Number.isFinite(wait) && wait > 0) {
@@ -451,6 +508,12 @@ function makeStubHub() {
       await readBody();
       const id = decodeURIComponent(cancelMatch[1]);
       state.cancels.push(id);
+      const failure = state.cancelStatus.get(id);
+      if (failure !== undefined) {
+        // A cancel the hub refuses: 404 = "no such job" (the job is gone),
+        // 500 = the hub broke while disposing (the job may still run).
+        return json(res, failure, { ok: false, error: failure === 404 ? 'no such job' : `stub cancel failure (${failure})` });
+      }
       const job = state.jobs.get(id);
       const cancelled = { ...(job ?? { id }), status: 'cancelled', error: 'cancelled by request' };
       state.jobs.set(id, cancelled);
@@ -479,7 +542,7 @@ function makeStubHub() {
 }
 
 /** Spawn the REAL src/server.mjs over stdio, pointed at one stub hub. */
-async function startServer(hubUrl) {
+async function startServer(hubUrl, extraEnv = {}) {
   const child = spawn(process.execPath, [join(ROOT, 'src', 'server.mjs')], {
     cwd: ROOT,
     env: {
@@ -490,6 +553,7 @@ async function startServer(hubUrl) {
       DSHPLUGIN_CREW_HUB: hubUrl,
       // An inherited ceiling would make workspace-write dispatches illegal.
       DSH_CREW_MAX_PERMISSION: '',
+      ...extraEnv,
     },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
@@ -730,5 +794,279 @@ test('dsh_worker_status preserves hub cwd-locks when the hub is unreachable', as
   } finally {
     await mcp.stop();
     if (!closed) await stub.close();
+  }
+});
+
+// ---------- 4. Batch 1: the lock-leak paths ----------
+//
+// Every test here asserts BOTH halves of the rule that decides whether a cwd may
+// be unlocked after a hub failure:
+//
+//   POSITIVE proof of settlement (404 / `no such job`) -> the lock is released,
+//   so the cwd becomes usable again;
+//   NO proof (5xx, timeout, cut socket, a hub that answered nothing) -> the lock
+//   SURVIVES, because a live writer may still be behind the broken connection.
+//
+// Asserting only the first half is how the earlier code "passed": the wait path
+// released nothing on a 404 (pinning the cwd forever) while the allHub catch
+// released on anything at all (letting a second writer into a repo the first one
+// still owned). The "lock survived" half is checked from OUTSIDE, by dispatching
+// into the same cwd and requiring `rejected_by: 'cwd-lock'`.
+
+/** The cwd-lock entries the real MCP server currently reports. */
+async function cwdLocksOf(mcp) {
+  const status = await mcp.callTool('dsh_worker_status', {});
+  return (Array.isArray(status.payload) ? status.payload : []).filter((e) => e?.kind === 'cwd-lock');
+}
+
+/**
+ * A PATH no CLI can be found on.
+ *
+ * A batch item naming a `worker` is what makes a batch MIXED (not all-hub), so
+ * it takes the per-item Promise.all path instead of spawnBatch. The CLI profile
+ * must never actually launch on the machine running the tests — the real `agy`
+ * would read user config — so the child gets a PATH that cannot resolve it and
+ * startCliJob settles on ENOENT instead of running anything.
+ */
+const UNRESOLVABLE_PATH = mkdtempSync(join(TMP_BASE, 'empty-path-'));
+
+/** A mixed batch: one hub item (under test) plus one CLI item to force the branch. */
+function mixedBatch(workspace, cliWorkspace) {
+  return [
+    { task: 'hub item under test', cwd: workspace },
+    { task: 'cli item that only forces the mixed branch', worker: 'agy', cwd: cliWorkspace },
+  ];
+}
+
+test('a mixed batch hub spawn with no job id releases the lock and reports DISPATCH_NO_JOB_ID', async () => {
+  // The leak: `registerHubJob(item, spawned)` ran with `spawned` carrying no id,
+  // writing `jobId: undefined` into the lock table. No later release path can
+  // name that holder, so the cwd stayed pinned forever.
+  const workspace = tempCwd('mixed-no-id');
+  const cliWorkspace = tempCwd('mixed-no-id-cli');
+  const stub = makeStubHub();
+  stub.state.noIdSpawns = 1;
+  const hubUrl = await stub.listen();
+  const mcp = await startServer(hubUrl, { PATH: UNRESOLVABLE_PATH, Path: UNRESOLVABLE_PATH });
+  try {
+    await mcp.callTool('dsh_worker_config', { mode: 'hub' });
+
+    const res = await mcp.callTool('dsh_swarm_worker', { tasks: mixedBatch(workspace, cliWorkspace), wait: false });
+    assert.equal(stub.state.spawns.length, 1, 'the hub item did reach the hub');
+    assert.equal(stub.state.batches, 0, 'a mixed batch is started per item, not through spawnBatch');
+
+    const hubItem = (res.payload.jobs ?? [])[0];
+    assert.equal(hubItem.code, 'DISPATCH_NO_JOB_ID', res.text);
+    assert.match(hubItem.error, /returned no job id/);
+    assert.equal(hubItem.cwd, workspace, 'the refusal names the workspace it could not start');
+    // No HUB job id was invented for the failed item. (The batch also carries a
+    // CLI item, whose local `cli-… id legitimately appears here.)
+    assert.deepEqual(
+      res.payload.job_ids.filter((id) => id.startsWith('hub-')),
+      [],
+      `no hub job id was invented: ${res.text}`,
+    );
+
+    // THE POINT: the reservation was released, so no ghost holder pins the cwd.
+    const locks = await cwdLocksOf(mcp);
+    assert.equal(
+      locks.some((l) => l.cwd.toLowerCase().includes('mixed-no-id') && !l.cwd.includes('cli')),
+      false,
+      `a dispatch that never became a job must not hold its cwd: ${JSON.stringify(locks)}`,
+    );
+
+    // Proven from outside: the same cwd accepts the next dispatch instead of
+    // being refused by a holder whose jobId is undefined.
+    stub.state.plan.push({
+      id: 'hub-after-no-id', status: 'done', result: 'second dispatch ok', tokens: { input: 1, output: 1, reasoning: 0 },
+    });
+    const next = await mcp.callTool('dsh_swarm_worker', { task: 'same cwd afterwards', cwd: workspace, wait: true });
+    assert.equal(next.payload.rejected_by, undefined, `the cwd must still be usable: ${next.text}`);
+    assert.equal(next.payload.id, 'hub-after-no-id');
+  } finally {
+    await mcp.stop();
+    await stub.close();
+  }
+});
+
+test('a mixed batch hub spawn that throws releases the lock instead of pinning the cwd', async () => {
+  // The sibling case: the per-item `catch` must release the reservation it took.
+  // A thrown spawn that left its lock behind pins the cwd exactly like a
+  // forgotten id does.
+  const workspace = tempCwd('mixed-spawn-500');
+  const cliWorkspace = tempCwd('mixed-spawn-500-cli');
+  const stub = makeStubHub();
+  stub.state.spawnStatus = 500;
+  const hubUrl = await stub.listen();
+  const mcp = await startServer(hubUrl, { PATH: UNRESOLVABLE_PATH, Path: UNRESOLVABLE_PATH });
+  try {
+    await mcp.callTool('dsh_worker_config', { mode: 'hub' });
+    const res = await mcp.callTool('dsh_swarm_worker', { tasks: mixedBatch(workspace, cliWorkspace), wait: false });
+    const hubItem = (res.payload.jobs ?? [])[0];
+    assert.match(String(hubItem?.error), /stub spawn failure \(500\)/, res.text);
+    assert.equal(hubItem.cwd, workspace);
+
+    stub.state.spawnStatus = 0;
+    stub.state.plan.push({
+      id: 'hub-after-500', status: 'done', result: 'ok after the 500', tokens: { input: 1, output: 1, reasoning: 0 },
+    });
+    const next = await mcp.callTool('dsh_swarm_worker', { task: 'after the 500', cwd: workspace, wait: true });
+    assert.equal(next.payload.rejected_by, undefined, `a thrown spawn must not pin its cwd: ${next.text}`);
+    assert.equal(next.payload.id, 'hub-after-500');
+  } finally {
+    await mcp.stop();
+    await stub.close();
+  }
+});
+
+
+/** The lock entries holding a cwd, from the real server's own lock table. */
+async function locksHolding(mcp, workspace) {
+  const locks = await cwdLocksOf(mcp);
+  const key = workspace.toLowerCase();
+  return locks.filter((l) => String(l.cwd).toLowerCase() === key);
+}
+
+test('mixed batch wait: a 404 releases the lock, a 500 keeps it', async () => {
+  // The wait phase calls hub.get(view.id, timeout) per item. When THAT call
+  // fails, only positive proof of settlement may unlock the cwd:
+  //   - 404 / `no such job` -> the hub does not know the job, so it is gone;
+  //   - 5xx / timeout / cut socket -> the job may still be running: ask once
+  //     more (wait=0), and keep the lock unless that answer proves otherwise.
+  //
+  // The lock table is read DIRECTLY after the failure. Dispatching again would
+  // be confounded by the acquire-time self-heal, which legitimately evicts a
+  // holder a probe proves dead — that is a different mechanism than the one
+  // under test here.
+  for (const verdict of ['not-found', 'server-error']) {
+    const workspace = tempCwd(`mixed-wait-${verdict}`);
+    const cliWorkspace = tempCwd(`mixed-wait-${verdict}-cli`);
+    const stub = makeStubHub();
+    const jobId = `hub-wait-${verdict}`;
+    stub.state.plan.push({ id: jobId, status: 'running', task: 'runs on the hub', tokens: { input: 0, output: 0, reasoning: 0 } });
+    // The spawn answers; every later read of that job then fails the given way.
+    if (verdict === 'not-found') stub.state.forgetId.add(jobId);
+    else stub.state.httpStatus.set(jobId, 500);
+    const hubUrl = await stub.listen();
+    const mcp = await startServer(hubUrl, { PATH: UNRESOLVABLE_PATH, Path: UNRESOLVABLE_PATH });
+    try {
+      await mcp.callTool('dsh_worker_config', { mode: 'hub' });
+      // wait:true drives the batch into the wait phase, whose catch decides the
+      // lock. Both items stay in-flight, so a per-item failure is reported.
+      const res = await mcp.callTool('dsh_swarm_worker', { tasks: mixedBatch(workspace, cliWorkspace), wait: true });
+      const hubResult = (res.payload.results ?? [])[0];
+      assert.equal(hubResult?.id, jobId, `${verdict}: the hub item is reported: ${res.text}`);
+      assert.equal(hubResult?.retryable, true, `${verdict}: the wait failure is retryable`);
+      assert.match(String(hubResult?.error), verdict === 'not-found' ? /no such job/ : /500/, `${verdict}: ${res.text}`);
+
+      const held = await locksHolding(mcp, workspace);
+      if (verdict === 'not-found') {
+        assert.deepEqual(held, [], 'a 404 is proof the holder is gone, so its cwd must be released');
+      } else {
+        assert.equal(held.length, 1, `a 500 proves nothing about the job, so its cwd must stay locked: ${JSON.stringify(held)}`);
+        assert.equal(held[0].holder.jobId, jobId, 'the lock still names the job it was held for');
+        assert.equal(held[0].holder.mode, 'hub');
+      }
+    } finally {
+      await mcp.stop();
+      await stub.close();
+    }
+  }
+});
+
+test('allHub wait: a 404 while reconciling releases the lock, a 500 keeps it', async () => {
+  // The allHub catch reconciles every id with hub.get before releasing anything.
+  // A 404 there used to fall back to a synthetic { status: 'running' } view,
+  // which pinned the cwd forever; a 5xx must still keep the lock.
+  for (const verdict of ['not-found', 'server-error']) {
+    const workspace = tempCwd(`allhub-${verdict}`);
+    const stub = makeStubHub();
+    const jobId = `hub-all-${verdict}`;
+    stub.state.plan.push({ id: jobId, status: 'running', task: 'batch member', tokens: { input: 0, output: 0, reasoning: 0 } });
+    // /jobs/wait itself fails, so control reaches the reconciliation block.
+    stub.state.waitStatus = 500;
+    if (verdict === 'not-found') stub.state.forgetId.add(jobId);
+    else stub.state.httpStatus.set(jobId, 500);
+    const hubUrl = await stub.listen();
+    const mcp = await startServer(hubUrl);
+    try {
+      await mcp.callTool('dsh_worker_config', { mode: 'hub' });
+      const res = await mcp.callTool('dsh_swarm_worker', {
+        tasks: [{ task: 'all-hub batch member', cwd: workspace }],
+        wait: true,
+      });
+      assert.equal(res.isError, true, `${verdict}: a batch wait failure surfaces as a tool error`);
+      assert.ok(stub.state.waits >= 1, `${verdict}: the batch really went through /jobs/wait`);
+      assert.ok(
+        stub.state.gets.some((g) => g.id === jobId && g.wait === 0),
+        `${verdict}: the reconciliation probed the job without waiting`,
+      );
+
+      const held = await locksHolding(mcp, workspace);
+      if (verdict === 'not-found') {
+        assert.deepEqual(held, [], 'a 404 during reconciliation proves the job is gone, so the cwd is released');
+      } else {
+        assert.equal(held.length, 1, `a 500 during reconciliation proves nothing, so the cwd stays locked: ${JSON.stringify(held)}`);
+        assert.equal(held[0].holder.jobId, jobId);
+      }
+    } finally {
+      await mcp.stop();
+      await stub.close();
+    }
+  }
+});
+
+test('dsh_worker_result and dsh_worker_cancel release the lock on 404 but never on a 5xx', async () => {
+  // Both tools talk to the hub about ONE known job id. A 404 / `no such job`
+  // means the hub no longer has that job, so its cwd lock is garbage and must be
+  // released. A 5xx, a timeout or a cut socket means the request may simply not
+  // have been answered: the worker may still be writing, so the lock stays.
+  //
+  // Each tool is exercised twice (404 then 500) against its own fresh lock, so
+  // the two outcomes are observed independently.
+  for (const tool of ['dsh_worker_result', 'dsh_worker_cancel']) {
+    for (const verdict of ['not-found', 'server-error']) {
+      const workspace = tempCwd(`${tool}-${verdict}`);
+      const stub = makeStubHub();
+      const jobId = `hub-tool-${verdict}`;
+      // A job that outlives the dispatch keeps the lock — that is the state
+      // whose release decision is under test.
+      stub.state.plan.push({ id: jobId, status: 'running', task: 'still running', tokens: { input: 0, output: 0, reasoning: 0 } });
+      const hubUrl = await stub.listen();
+      const mcp = await startServer(hubUrl);
+      try {
+        await mcp.callTool('dsh_worker_config', { mode: 'hub' });
+        const dispatched = await mcp.callTool('dsh_swarm_worker', {
+          task: 'a worker that outlives its dispatch',
+          cwd: workspace,
+          timeout_seconds: 1,
+          wait: true,
+        });
+        assert.equal(dispatched.payload.status, 'running', `${tool}/${verdict}: ${dispatched.text}`);
+        assert.equal((await locksHolding(mcp, workspace)).length, 1, `${tool}/${verdict}: the running job holds its cwd`);
+
+        // Make the hub answer the tool's request with the failure under test.
+        if (tool === 'dsh_worker_result') {
+          if (verdict === 'not-found') stub.state.forgetId.add(jobId);
+          else stub.state.httpStatus.set(jobId, 500);
+        } else {
+          stub.state.cancelStatus.set(jobId, verdict === 'not-found' ? 404 : 500);
+        }
+
+        const answer = await mcp.callTool(tool, { job_id: jobId });
+        assert.equal(answer.isError, false, `${tool}/${verdict}: the failure is answered, not thrown: ${answer.text}`);
+
+        const held = await locksHolding(mcp, workspace);
+        if (verdict === 'not-found') {
+          assert.deepEqual(held, [], `${tool}: a 404 proves the job is gone, so the cwd is released`);
+        } else {
+          assert.equal(held.length, 1, `${tool}: a 500 proves nothing, so the cwd stays locked: ${JSON.stringify(held)}`);
+          assert.equal(held[0].holder.jobId, jobId);
+        }
+      } finally {
+        await mcp.stop();
+        await stub.close();
+      }
+    }
   }
 });

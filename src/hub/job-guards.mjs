@@ -285,7 +285,14 @@ export function settleJob(registry, job, { status, stopReason, error, result, re
   // than iterated, so a disposer that settles the job again cannot recurse.
   const disposers = Array.isArray(job._disposers) ? job._disposers.splice(0) : [];
   for (const dispose of disposers) {
-    try { dispose?.(); } catch { /* one bad disposer must not strand the rest */ }
+    // A disposer may be ASYNC (a runtime handle releases by awaiting). Calling it
+    // here and dropping the promise would leave an eventual rejection unhandled,
+    // which crashes the hub process by default. Swallow it: a disposer's own
+    // failure is not the settlement's business, and the job is already terminal.
+    try {
+      const maybe = dispose?.();
+      if (maybe && typeof maybe.then === 'function') maybe.catch(() => {});
+    } catch { /* one bad disposer must not strand the rest */ }
   }
   try { job._pendingWriteCalls?.clear?.(); } catch { /* not a Map yet */ }
 
@@ -302,22 +309,30 @@ export function settleJob(registry, job, { status, stopReason, error, result, re
   // Release the persistent session, but ONLY from the turn that still owns it:
   // a superseded turn settling late must never clear a successor's `running`
   // state (that is what `turnEpoch` exists for).
-  const record = rec ?? (job.persistent === true ? registry?.persistentSessions?.get?.(job.sessionId) : undefined);
-  if (job.persistent === true && record !== undefined && record !== null) {
-    const owns = typeof registry?.stillOwnsTurn === 'function' ? registry.stillOwnsTurn(record, job) : true;
-    if (owns) {
-      record.lastActiveAt = Date.now();
-      if (record.status === 'running') record.status = 'idle';
-      if (ABNORMAL_ABORT_REASONS.has(job.stopReason)) {
-        // A turn ended by the stall watchdog, the wall-clock watchdog or an
-        // approval abort may have left a wedged handle behind. Hand the session
-        // to a NEW epoch so no zombie callback can speak for it again, and
-        // release the record outright: the next turn must be admitted.
-        record.turnEpoch += 1;
-        record.activeJob = null;
+  //
+  // Contained: the session pool is a separate concern that may be gone (hub
+  // disposing), may throw (`get` on a torn-down map), or may report an odd
+  // record. None of that may stop the terminal state from reaching the caller —
+  // `onJobSettled`, `publish()` and the waiter wakeup below are what actually
+  // hand the result over.
+  try {
+    const record = rec ?? (job.persistent === true ? registry?.persistentSessions?.get?.(job.sessionId) : undefined);
+    if (job.persistent === true && record !== undefined && record !== null) {
+      const owns = typeof registry?.stillOwnsTurn === 'function' ? registry.stillOwnsTurn(record, job) : true;
+      if (owns) {
+        record.lastActiveAt = Date.now();
+        if (record.status === 'running') record.status = 'idle';
+        if (ABNORMAL_ABORT_REASONS.has(job.stopReason)) {
+          // A turn ended by the stall watchdog, the wall-clock watchdog or an
+          // approval abort may have left a wedged handle behind. Hand the session
+          // to a NEW epoch so no zombie callback can speak for it again, and
+          // release the record outright: the next turn must be admitted.
+          record.turnEpoch += 1;
+          record.activeJob = null;
+        }
       }
     }
-  }
+  } catch { /* persistent session release failure must not strand settlement */ }
 
   try { registry?.onJobSettled?.(job); } catch { /* offload failure must never block waiter wakeup */ }
   try { registry?.publish?.(); } catch { /* shard writer unavailable */ }
