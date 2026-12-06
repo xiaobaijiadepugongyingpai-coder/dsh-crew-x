@@ -76,7 +76,7 @@ dsh web
 > [!IMPORTANT]
 > **兼容性与升级说明：**
 > - **禁止与原版混用：** 请勿在同一宿主内同时启用 `@zseven-w/dsh-crew` 与 `dsh-crew-x`，避免 MCP 工具名冲突。
-> - **v0.2.2 默认守卫：** `stall_timeout_sec` 默认 `120`，`on_approval` 默认 `'abort'`（遇审批快断并返回 `approval_required`，传 `'wait'` 可继续等待）。
+> - **默认守卫：** `stall_timeout_sec` 默认 `180`，`on_approval` 默认 `'abort'`（遇审批快断并返回 `approval_required`，传 `'wait'` 可继续等待）。
 > - **v0.3.0 破坏性变更 —— 统一派发工具：** `dsh_run_worker` 与 `dsh_spawn_worker` 已合并为 `dsh_swarm_worker`（`task` vs `tasks[]`、`wait: false|true`），`dsh_worker_result` 不再接受任何等待参数。**请重跑安装器**（`node src/install/cli.mjs all`，或设置面板的「更新」按钮），以自动清理两条失效白名单并补入 `dsh_swarm_worker`；否则派发会被宿主拒绝。
 
 ---
@@ -300,7 +300,7 @@ node scripts/dsh-watch.mjs --job <id1[,id2...]> [--mode all|any] [--coalesce <se
   "preset_flash": "default",                         // Flash 绑定的 Agent 预设
   "preset_pro": "default",                           // Pro 绑定的 Agent 预设
   "report_dir": "",                                  // 留空则写入 <cwd>/.dsh-reports/
-  "stall_timeout_sec": 120,                          // 无事件停滞看门狗秒数（0 关闭）
+  "stall_timeout_sec": 180,                          // 无事件停滞看门狗秒数（0 关闭）
   "on_approval": "abort",                            // abort | wait（触发审批时的策略）
   "max_steps": null,                                 // 单次任务步数上限（null 不限）
   "max_output_tokens": null,                         // 单次任务输出 Token 上限（null 不限）

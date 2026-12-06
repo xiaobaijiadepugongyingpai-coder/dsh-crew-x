@@ -363,6 +363,9 @@ test('every host agent template uses dsh_swarm_worker and never the pre-v0.3.0 t
     assert.equal(/wait_seconds/.test(text), false, `${file} still references wait_seconds`);
     // The forwarder is a single-task, blocking dispatcher: `task` + wait:true.
     assert.match(text, /wait`?\s*[:=]\s*`?true/i, `${file} must pass wait: true`);
+    for (const guardField of ['stall_timeout_sec', 'on_approval', 'max_steps', 'max_output_tokens']) {
+      assert.ok(text.includes(guardField), `${file} must document passthrough of ${guardField}`);
+    }
   }
 });
 
@@ -394,6 +397,28 @@ test('the four playbooks describe the 7-tool surface and impose no hard-coded sc
     assert.match(text, /--coalesce/, `${file} must document --coalesce`);
     for (const dogma of dogmas) {
       assert.equal(dogma.test(text), false, `${file} hard-codes a scheduling rule: ${dogma}`);
+    }
+    for (const required of ['VERDICT:', 'CHANGED:', 'stalled', 'approval_required', 'budget_exceeded']) {
+      assert.ok(text.includes(required), `${file} must document ${required}`);
+    }
+    assert.match(text, /stall_timeout_sec[^\n]*180/, `${file} must show stall_timeout_sec default 180`);
+    assert.equal(/disjoint file territories/i.test(text), false, `${file} must not contradict cwd-lock with disjoint file territories`);
+  }
+  const grokPlaybook = readFileSync(join(ROOT, 'grok', 'commands', 'dsh-playbook.md'), 'utf8');
+  assert.equal(/(?<!dsh-crew__)dsh_(?:swarm_worker|worker_(?:status|result|cancel|config|probe)|session_close)/.test(grokPlaybook), false, 'grok/commands/dsh-playbook.md must prefix every MCP tool with dsh-crew__');
+});
+
+test('all four config docs document execution guards, inline_max_chars, and persistent_sessions', () => {
+  const configs = [
+    join(ROOT, 'commands', 'config.md'),
+    join(ROOT, 'agy', 'skills', 'dsh-config', 'SKILL.md'),
+    join(ROOT, 'codex', 'prompts', 'dsh-config.md'),
+    join(ROOT, 'grok', 'commands', 'dsh-config.md'),
+  ];
+  for (const file of configs) {
+    const text = readFileSync(file, 'utf8');
+    for (const key of ['stall_timeout_sec', 'on_approval', 'max_steps', 'max_output_tokens', 'inline_max_chars', 'persistent_sessions']) {
+      assert.ok(text.includes(key), `${file} must document ${key}`);
     }
   }
 });

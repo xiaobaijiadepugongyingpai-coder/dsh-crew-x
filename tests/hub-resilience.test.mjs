@@ -228,7 +228,7 @@ test('the hub re-exports the lifecycle guards, so callers have one entry point',
   assert.equal(guards.resolveStallTimeoutSec, resolveStallTimeoutSec);
   assert.equal(guards.WRITE_TOOLS, WRITE_TOOLS);
   assert.equal(DEFAULT_DISPOSE_TIMEOUT_MS, 5_000);
-  assert.equal(DEFAULT_STALL_TIMEOUT_SEC, 120);
+  assert.equal(DEFAULT_STALL_TIMEOUT_SEC, 180);
   assert.match(DISPOSE_TIMEOUT_WARNING, /timed out/);
 });
 

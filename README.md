@@ -76,7 +76,7 @@ dsh web
 > [!IMPORTANT]
 > **Compatibility & Upgrade Notes:**
 > - **Do not mix with upstream:** Never enable `@zseven-w/dsh-crew` and `dsh-crew-x` in the same host simultaneously (MCP tool names collide).
-> - **v0.2.2 defaults:** `stall_timeout_sec` defaults to `120` and `on_approval` defaults to `'abort'` (pass `'wait'` to hold for approvals).
+> - **v0.2.2 defaults (updated in v0.3.1+):** `stall_timeout_sec` defaults to `180` and `on_approval` defaults to `'abort'` (pass `'wait'` to hold for approvals).
 > - **v0.3.0 breaking change — one dispatch tool:** `dsh_run_worker` and `dsh_spawn_worker` are merged into `dsh_swarm_worker` (`task` vs `tasks[]`, `wait: false|true`), and `dsh_worker_result` no longer takes a wait argument. **Re-run the installer** (`node src/install/cli.mjs all`, or the panel's Update button) so your host allowlists drop the two dead rules and pick up `dsh_swarm_worker`; dispatch is refused without it.
 
 ---
@@ -300,7 +300,7 @@ Exit codes: `0` settled · `1` bad arguments or unreachable Hub · `2` deadline 
   "preset_flash": "default",                         // DSH agent preset for flash
   "preset_pro": "default",                           // DSH agent preset for pro
   "report_dir": "",                                  // Empty = <cwd>/.dsh-reports/
-  "stall_timeout_sec": 120,                          // Silence watchdog in seconds (0 disables)
+  "stall_timeout_sec": 180,                          // Silence watchdog in seconds (0 disables)
   "on_approval": "abort",                            // abort | wait on approval/asked
   "max_steps": null,                                 // Hard step cap (null = unlimited)
   "max_output_tokens": null,                         // Hard output token cap (null = unlimited)

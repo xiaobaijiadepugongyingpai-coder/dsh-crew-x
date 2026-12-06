@@ -153,7 +153,7 @@ export const GLOBAL_CONFIG_DEFAULTS = {
   persistent_session_idle_timeout_minutes: 30,
   // Seconds without a session/event before a stalled worker is aborted
   // (0 disables the stall watchdog).
-  stall_timeout_sec: 120,
+  stall_timeout_sec: 180,
   // What to do when DSH emits approval/asked: 'abort' fails fast with
   // stopReason="approval_required", 'wait' keeps waiting.
   on_approval: 'abort',        // 'abort' | 'wait'

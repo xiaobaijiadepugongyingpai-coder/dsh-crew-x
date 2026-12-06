@@ -38,7 +38,7 @@ const fullReplySchema = z.boolean().optional().describe('When true, keep the ful
 // Declared once and reused so the three tools cannot drift apart. They are
 // ORTHOGONAL: a silence budget, an approval policy, a step cap, an output-token
 // cap and an inline-size policy answer five different questions.
-const stallTimeoutSecSchema = z.number().int().min(0).max(7200).optional().describe('Seconds without session/event before aborting a stalled worker (default 120; 0 disables).');
+const stallTimeoutSecSchema = z.number().int().min(0).max(7200).optional().describe('Seconds without session/event before aborting a stalled worker (default 180; 0 disables).');
 const onApprovalSchema = z.enum(['abort', 'wait']).optional().describe('Policy when DSH emits approval/asked: "abort" (default) fails fast with stopReason="approval_required"; "wait" keeps waiting.');
 const maxStepsSchema = z.number().int().positive().nullable().optional().describe('Hard cap on agent steps (null = unlimited, default null). Exceeding stops cleanly with stopReason="budget_exceeded".');
 const maxOutputTokensSchema = z.number().int().positive().nullable().optional().describe('Hard cap on cumulative output tokens (null = unlimited, default null). Exceeding stops cleanly with stopReason="budget_exceeded".');
@@ -89,7 +89,7 @@ function buildSessionConfig(base, overrides) {
     // Silence budget: seconds without a session event before a stalled worker
     // is aborted (0 disables). Orthogonal to default_timeout_seconds, which
     // bounds a whole turn by wall clock.
-    stall_timeout_sec: base.stall_timeout_sec ?? 120,
+    stall_timeout_sec: base.stall_timeout_sec ?? 180,
     // What an unattended `approval/asked` means: 'abort' fails fast,
     // 'wait' keeps waiting for a human/caller that may still answer.
     on_approval: base.on_approval ?? 'abort',

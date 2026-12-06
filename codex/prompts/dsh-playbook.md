@@ -2,39 +2,67 @@ When the user asks how to dispatch work to DSH workers — tier choice, writing 
 
 # DSH Crew — Dispatch Playbook
 
-How to delegate work to DSH workers well. The tool descriptions carry the mechanics; this playbook is the decision layer.
+Decision layer only — the mechanics live in the tool schemas. Every default below is a starting point the main session may override in flight.
 
-## 1. Choosing a worker
+## 1. The seven tools and orthogonal primitives
 
-**flash** — mechanical, well-scoped work:
-- Rename a symbol in one or two files and update the obvious call sites.
-- Read a config file and report the values of a few keys.
-- Add a unit test for an existing function, following the file's existing style.
+| Tool | Signature |
+|---|---|
+| `dsh_swarm_worker` | Dispatch one task (`task`) or a batch (`tasks[]`); `wait: false` (default) returns `{ ok, jobs, job_ids, watch_cmd }`, `wait: true` blocks in ≤60 s slices and returns results. `persistent: true` / `session_id` are single-task, hub-only and blocking. |
+| `dsh_worker_status` | Live jobs plus the cwd advisory locks (`kind: "cwd-lock"` rows name the holder). |
+| `dsh_worker_result` | Purely instantaneous read: `job_id`, `inline_limit`, `inline_max_chars`, `full_reply`. Never waits, never polls. |
+| `dsh_worker_cancel` | Terminate a running job or in-flight turn and release its cwd lock. |
+| `dsh_worker_config` | Read/set session defaults (`enabled`, `default_tier`, `default_effort`, `mode`, `default_timeout_seconds`, `tier_policy`, `escalate_on_failure`, `preset_flash`, `preset_pro`, `report_dir`, `flash_provider`, `flash_model`, `pro_provider`, `pro_model`, `origin_depth_limit`, `stall_timeout_sec`, `on_approval`, `max_steps`, `max_output_tokens`, `inline_max_chars`, `persistent_sessions`, `reset`) and list `bindings` / `allowed_bindings` / `available_providers` / `worker_profiles` / `max_permission`. |
+| `dsh_worker_probe` | No-op tool-call probe of a `provider`/`model` pair already configured in `dsh-crew-x`, or of a `tier` (requires hub). |
+| `dsh_session_close` | Destroy one opt-in persistent session (`session_id`, Antigravity + Hub only); the id is tombstoned (`SESSION_CLOSED`). |
 
-**pro** — multi-file work, debugging, design judgment:
-- Refactor a module that is used across the repo and update every caller.
-- Diagnose a flaky test or a race condition by reading logs and tracing the code.
-- Design a new API or file layout with tradeoffs to weigh, then implement it.
+`dsh_swarm_worker` is one tool with orthogonal axes — combine them freely:
 
-When in doubt, start with flash: `escalate_on_failure` retries a failed blocking single-task run once on pro, so evidence, not guesswork, decides. Persistent turns never auto-escalate, and a batch never auto-escalates individual flash failures — read the returned `settled` detail and re-dispatch what needs pro.
+| Axis | Default | Behaviour |
+|---|---|---|
+| `task` / `tasks[]` | — | Mutually exclusive. `task` is a single string; `tasks[]` is an atomic fan-out where each item may override shared defaults (tier, effort, cwd, permission, preset, budgets, inline settings). |
+| `wait` | `false` | `false` enqueues and returns `job_ids` + a ready `watch_cmd`; `true` blocks for settlement in ≤60 s slices. |
+| `persistent` / `session_id` | — | Single-task reusable hub session (Antigravity + Hub opt-in). Always blocking; refused on `tasks[]` (`PERSISTENT_BATCH_UNSUPPORTED`) and explicit `wait: false` (`PERSISTENT_ASYNC_UNSUPPORTED`). |
+| `stall_timeout_sec` | `180` | Seconds without session/event progress before aborting with a fast `stalled` snapshot instead of hanging (`0` disables). |
+| `on_approval` | `'abort'` | `'abort'` returns `approval_required` + `blockedAction` immediately; `'wait'` keeps waiting for approval. |
+| `max_steps` / `max_output_tokens` | `null` | Hard caps (`null` = unlimited). On trip → `budget_exceeded`, workspace left intact for triage. |
+| `inline_max_chars` | `20000` | Plain in-band pass-through threshold; `0` forces offload with exact 1-based line numbers in `report_index`; `-1` forbids offload. |
+| `allow_concurrent_cwd` | `false` | Read-only concurrency only: defaults `permission` to `"read-only"` and rejects anything higher. |
+| `permission` / `preset` / `worker` / `cwd` | per dispatch | Exclusive dispatches default to `"workspace-write"`; `worker=` names an explicit external CLI and bypasses model tiers. |
 
-**worker="agy" / worker="grok"** is explicit opt-in. Set it only when the user explicitly asks for that CLI, never as a default. Two caveats to tell the user: grok refuses to start repo-local MCP servers in untrusted folders (global installs are unaffected; change directory or pass --trust), and agy runs with full approval because it has no workspace-scoped permission mode.
+## 2. Dispatch strategy & recipes (advisory)
 
-## 2. Writing the brief
+These are decision heuristics, not rigid rules — override them when the task warrants it.
 
-The worker has zero conversation context. Every task string must be self-contained:
+- **Task-shape suitability (advisory)**:
+  - Prefer dispatching tasks that can be decomposed into relatively independent submodules or parallel branches.
+  - Avoid using `dsh-crew-x` for tightly serial workflows where every step depends on the complete details of the previous step (keep those in the main session).
+- **Direct MCP call vs forwarding subagent (`ds-flash` / `ds-pro`)**:
+  - **Direct `dsh_swarm_worker`** is the default preference: use it for async fan-out (`tasks[]` + `wait: false` + `dsh-watch.mjs`) and single async or blocking dispatches. It avoids an extra forwarding-model hop and preserves batch atomicity and zero-polling.
+  - **Forwarding subagents (`ds-flash` / `ds-pro`)** are only for isolating a single blocking call's context from the main thread (or persistent sessions in Antigravity + Hub mode).
+- **Tier selection (`flash` vs `pro`) & external CLI**:
+  - **flash** — mechanical, well-scoped work: rename a symbol across one or two files, read config values, or add a unit test following existing style.
+  - **pro** — multi-file refactoring, diagnosing flaky tests or race conditions, or API/layout design with tradeoffs.
+  - When in doubt, start on `flash`: `escalate_on_failure` retries a failed blocking single-task run once on an allowed `pro` route. Persistent turns and `tasks[]` batches never auto-escalate — inspect `settled` details and re-dispatch what needs `pro`.
+  - **`worker="agy"` / `worker="grok"`** is explicit opt-in only when the user explicitly requests that CLI, never as a default. Caveats to relay: `grok` refuses repo-local MCP servers in untrusted folders (global installs are unaffected; change directory or pass `--trust`), and `agy` runs with full approval because it has no workspace-scoped permission mode.
+- **Common scenario recipes (suggested combinations)**:
+  - *Read-only / heterogeneous audit*: `allow_concurrent_cwd: true`, `permission: "read-only"`, always one-shot (never persistent). Pass `inline_max_chars: 0` for large reports so you read only cited `report_index` line slices; if Windows ACL restricts tool reads, inline the diff directly in the brief and forbid tool writes.
+  - *Windows write tasks*: prefer `permission: "auto"` (uses `workspace-write`, degrading cleanly to a temp git worktree on Windows ACL failure, never `"full-access"`). Under the DSH Windows sandbox, `node --test` can hit `spawn EPERM` with default multi-process isolation — run `node --test --test-isolation=none` instead.
+  - *Unattended / bounded runs*: combine `stall_timeout_sec` (default `180`), `on_approval: "abort"`, `max_steps`, and `max_output_tokens` to prevent silent hangs or runaway loops.
+
+## 3. Writing the brief & summary block templates
+
+The worker has zero conversation context. Every brief must be self-contained:
 
 - Absolute paths for every file and directory involved.
-- Exact acceptance criteria: what must be true when done, and how to verify it.
+- Exact acceptance criteria: what must be true when done, and the exact verification command.
 - What NOT to touch (generated files, unrelated modules, lockfiles).
 - Never commit, push, or publish unless the user explicitly authorized it — write that into the brief.
-- Set `permission` (`"read-only"`, `"workspace-write"`, `"auto"`, `"full-access"`) and optional `preset` explicitly when needed. `allow_concurrent_cwd: true` defaults `permission` to `"read-only"` and rejects non-read-only permissions; exclusive dispatches default to `"workspace-write"`. Use `"auto"` on Windows when `workspace-write` ACL grants may fail (degrades to a clean temp git worktree, never `"full-access"`).
-- The server automatically appends the summary-block contract based on `permission` (unless the brief already includes its keywords), and parses `{ summary, summary_missing }` on completion.
-
-### Brief & summary block templates
+- Set `effort` and `permission` (`"read-only"`, `"workspace-write"`, `"auto"`, `"full-access"`) explicitly when needed; optional `preset` as appropriate.
+- The server automatically appends the summary-block contract based on `permission` (unless already present) and parses `{ summary, summary_missing }` on completion.
 
 **Read-only task (`permission: "read-only"`):**
-```
+```text
 Review <abs/path/to/file_or_dir> for <scope/criteria>. Do not modify any files or commit.
 Begin your final response with:
 VERDICT: PASS | FAIL | NEEDS_INFO
@@ -44,7 +72,7 @@ FINDINGS:
 ```
 
 **Implementation task (`permission: "workspace-write" | "auto" | "full-access"`):**
-```
+```text
 In <abs/path/to/file>, <exact change and constraints>. Verify by running `<exact command>`. Do not touch unrelated files or commit.
 Begin your final response with:
 CHANGED:
@@ -55,14 +83,19 @@ UNVERIFIED:
 - <unverified items/risks honestly listed, or `- none`>
 ```
 
-## 3. Parallelism
+## 4. Concurrency & physical invariants
 
-- Default: one writer per repo/workspace. The cwd advisory lock enforces this — a second writer into a held workspace is refused with the holder's job id, not queued.
-- Parallel workers in one repo are only safe with explicitly disjoint file territories AND a named owner for every seam where the two halves meet. Unowned seams are where integration gaps happen; write the seam owner's name into each brief.
-- `allow_concurrent_cwd: true` is only for read-only tasks (`permission: "read-only"`). It is never a license for two writers.
-- Use the tool's own axes rather than working around them: `tasks[]` for a fan-out that shares validation and returns one `watch_cmd`, `task` for a single dispatch, `wait` to choose blocking vs async.
+These are enforced by the tool, not preferences:
 
-## 4. Following a dispatch to completion (zero polling)
+- **One writer per `cwd`**: `cwd-lock` enforces exclusive writes per workspace. A second writer into a held `cwd` is refused (never queued) and the error names the live `holder` (job id, backend, start time); locks self-heal by reverse lookup. Parallel writes require distinct `cwd`s (e.g., separate worktrees or repositories). Same-`cwd` concurrency is strictly for read-only tasks via `allow_concurrent_cwd: true` + `permission: "read-only"`.
+- **Origin-chain depth cap (`3`) & cycle guard**: worker→worker nesting deeper than 3 hops or repeating `(backend, cwd)` in the origin chain is refused before spawning. Fix by waiting or re-scoping so workers do not nest — never bypass.
+- **Permission ceiling (`DSH_CREW_MAX_PERMISSION`)**: dispatches requesting higher permission than the inherited ceiling are refused before spawning.
+- **Model allow-list**: `provider`/`model` may only name a `(provider, model)` pair already bound in `dsh-crew-x`; anything else is refused with `MODEL_NOT_ALLOWED` before a request is sent. `available_providers` lists host routes, not permission to use them.
+- **Batch atomicity (all-or-nothing)**: every item in `tasks[]` is validated and its `cwd` lock reserved before anything starts, so one bad item or a same-`cwd` double-write refuses the whole batch.
+- **Persistent session bounds**: opt-in persistent sessions are Antigravity + Hub only; other hosts fail with `PERSISTENT_SESSIONS_DISABLED` / `PERSISTENT_STANDALONE_UNSUPPORTED`. Review and audit work is always one-shot: a fresh context per verdict.
+- **Complete job IDs**: no output path ever truncates a job id.
+
+## 5. Zero-polling follow mode (`dsh-watch.mjs`) & result reading
 
 `dsh_swarm_worker` with `wait: false` (the default) returns `{ ok, jobs, job_ids, watch_cmd }`. Hand the ids to the watcher in a native background shell:
 
@@ -72,45 +105,21 @@ node <path-to-dsh-crew-x>/scripts/dsh-watch.mjs --job <id1[,id2...]> --mode any|
 
 `<path-to-dsh-crew-x>` is the same directory the registered MCP server entry points at (see `args` in the `[mcp_servers.dsh-crew]` block of your Codex config). Use the absolute path.
 
-The watcher is event-driven: it consumes the hub's multi-job long-poll `/jobs/wait` in ≤60 s slices, so it wakes on settlement rather than on a cadence, and it falls back to per-job polling only against a hub too old to serve that route. It prints nothing while watching and exits with ONE single-line JSON:
+The watcher exits with ONE single-line JSON and complete IDs on stdout:
 
 ```json
-{ "ok": true, "r": "settled", "settled": [{ "id": "hub-17-mx32ehgk", "st": "done", "sr": "completed", "s": 12, "summary": "...", "report_path": "..." }], "run": ["hub-18-abcdefgh"], "next_watch_cmd": "node ... --job hub-18-abcdefgh --mode any --coalesce 0 --deadline 0" }
+{ "ok": true, "r": "settled", "settled": [{ "id": "hub-17-mx32ehgk", "st": "done", "sr": "completed", "s": 12, "summary": "...", "report_path": "...", "report_index": {} }], "run": ["hub-18-abcdefgh"], "next_watch_cmd": "node ... --job hub-18-abcdefgh --mode any --coalesce 0 --deadline 0" }
 ```
 
-- Every id is printed whole — no output path ever truncates a job id.
+- Event-driven: consumes the hub's multi-job long-poll `/jobs/wait` in ≤60 s slices, waking on settlement rather than a fixed cadence (falls back to per-job polling only against hubs too old to serve that route).
 - `run` non-empty means some jobs are still live: re-arm exactly the returned `next_watch_cmd`.
-- `--deadline 0` (the default) means no wall-clock deadline; a stuck worker is the hub's `stall_timeout_sec` business. A positive `--deadline` exits `2` with a snapshot and a ready `next_watch_cmd`, so a timeout is a re-arm, not a lost round.
+- `--deadline 0` (default) means no wall-clock deadline — a stuck worker is the hub's `stall_timeout_sec` business. A positive `--deadline` exits `2` with a snapshot and ready `next_watch_cmd`, so a timeout is a re-arm, not a lost round.
 - Exit codes: `0` settled · `1` bad arguments or unreachable hub · `2` deadline reached.
+- `dsh_worker_result` is purely instantaneous — it has no waiting parameter and never waits or polls. Use it for Standalone/CLI jobs (which have no hub route to watch), environments without a shell to run the watcher, or `full_reply: true` to re-read an offloaded body.
 
-`dsh_worker_result` is a purely instantaneous read (`job_id`, `inline_limit`, `inline_max_chars`, `full_reply`) — it has no waiting parameter and never blocks or polls. Reach for it for Standalone/CLI jobs that have no hub route to watch, in an environment without a shell to run the watcher, or with `full_reply: true` to re-read an offloaded body.
+## 6. Verification decoupling, abnormal terminal states & failure circuit-breaker
 
-## 5. Verifying results & large-result offloading
-
-- Trust artifacts, not claims. Check which files actually changed (git status / git diff) and run the verify scripts or tests the brief demanded.
-- Check `summary_missing`: if `summary_missing: true`, treat the report as incomplete / non-compliant and verify or re-run before accepting.
-- Large or non-`done` outputs offload automatically to `report_path` (default `<cwd>/.dsh-reports/<YYYYMMDD-HHmmss>-<jobId>.md`, auto-adding `.dsh-reports/` to `<cwd>/.gitignore`; falls back to `~/.config/dsh-crew/reports/<workspace-slug>/` if unwritable; override via `dsh_worker_config` `report_dir`).
-  - Default threshold: `inline_max_chars: 20000` characters. Set `0` to force offload (the report then carries exact 1-based `report_index` line ranges), `-1` to never offload. `inline_limit` remains as a token-based fallback.
-  - When offloaded, `dsh_swarm_worker` / `dsh_worker_result` return `report_path`, `summary`, `summary_missing`, and stats/status without the verbose `result` text (pass `full_reply: true` to force inline `result`). Non-`done` jobs always write `report_path` and return `error`, `stopReason`, `report_path`, `summary`, `summary_missing`, and a bounded partial preview (or full `result` when short or `full_reply: true`).
-- A hub restart can orphan a job that then looks finished: if a result seems missing or stale, verify against the working tree and re-check `dsh_worker_status` before trusting the summary.
-- Require workers to report unverified claims honestly (`UNVERIFIED`) rather than simulating success. A "done" summary is not proof.
-
-## 6. Guardrails you may hit
-
-- Origin-chain depth cap (3): worker→worker nesting deeper than 3 hops is refused; a cycle (the same backend + cwd appearing twice in the chain) is refused too. These refuse rather than queue — the fix is to wait, or to re-scope the task so a worker does not spawn another worker, never to bypass.
-- Permission ceiling (`DSH_CREW_MAX_PERMISSION`): dispatches requesting a higher permission than the inherited ceiling are refused before spawning.
-- Model allow-list: `provider`/`model` may only name a `(provider, model)` pair already configured in dsh-crew-x. Anything else is refused with `MODEL_NOT_ALLOWED` before a request is sent; `available_providers` lists host routes but is not permission to use them.
-- cwd lock refusal: the error names the holder (job id, backend, start time). Fix: wait for that job to settle, cancel it with `dsh_worker_cancel`, or re-scope to a different workspace. Refusals are readable errors, not bugs.
-- Batch atomicity: every item in `tasks[]` is validated and its cwd lock reserved before anything starts, so one bad item refuses the whole batch instead of half-dispatching it.
-
-## 7. Tool quick reference
-
-| Tool | One line |
-|---|---|
-| `dsh_swarm_worker` | Dispatch one task (`task`) or a batch (`tasks[]`); `wait: false` returns `{ jobs, job_ids, watch_cmd }`, `wait: true` blocks in ≤60 s slices. `persistent`/`session_id` are single-task, hub-only and blocking. |
-| `dsh_worker_status` | Live progress of all jobs plus the cwd advisory locks. |
-| `dsh_worker_result` | Instantaneous read of a job (`job_id`, `inline_limit`, `inline_max_chars`, `full_reply`) with parsed `summary`/`summary_missing` and `report_path` when offloaded. Never waits. |
-| `dsh_worker_cancel` | Terminate a running job and release its cwd lock. |
-| `dsh_session_close` | Destroy one opt-in persistent session (`session_id`, Antigravity + Hub only). |
-| `dsh_worker_config` | Read/set session defaults (`default_tier`, `default_effort`, `mode`, `default_timeout_seconds`, `tier_policy`, `escalate_on_failure`, `preset_flash`, `preset_pro`, `report_dir`, `flash_provider`, `flash_model`, `pro_provider`, `pro_model`, `origin_depth_limit`) and list `bindings` / `available_providers` / `worker_profiles` / `max_permission`. |
-| `dsh_worker_probe` | Test a configured `provider`/`model` route (or `tier`) with a no-op tool-call probe (requires hub). |
+- **Verification decoupling**: trust artifacts, not claims. Separate a worker's self-reported `VERIFIED` block from independent verification: inspect `git status` / `git diff`, run the verification commands locally, or dispatch a fresh one-shot read-only review. Treat `summary_missing: true` as incomplete / non-compliant and require honest `UNVERIFIED` reporting. If a hub restart orphans a job, verify the working tree and re-check `dsh_worker_status` before trusting the summary.
+- **Large-result offloading**: default threshold `inline_max_chars: 20000` (`0` forces offload with 1-based `report_index` line ranges; `-1` disables offload; `inline_limit` remains as token-based fallback). Offloaded/non-`done` outputs write to `report_path` (default `<cwd>/.dsh-reports/<YYYYMMDD-HHmmss>-<jobId>.md`, auto-adding `.dsh-reports/` to `.gitignore`, falling back to `~/.config/dsh-crew/reports/<workspace-slug>/`, or overridden via `report_dir`).
+- **Abnormal terminal snapshots (`stalled` / `approval_required` / `budget_exceeded` / `dispose_timed_out: true`)**: you hold a workspace snapshot, not a verdict. Inspect modified files first, then choose: accept what was already changed, re-brief and continue, or hand back to the human. Never blindly retry into the same lock.
+- **Consecutive failure circuit-breaker (advisory)**: when the same task repeatedly fails or an audit repeatedly rejects it, stop mechanical retries. Re-examine the task assumptions, workspace state, sandbox/environment constraints, or specification before deciding whether to decompose further, escalate to `pro`, or ask the user for clarification.

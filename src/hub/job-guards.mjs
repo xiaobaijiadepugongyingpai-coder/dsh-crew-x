@@ -16,7 +16,7 @@ import { isAbsolute, resolve } from 'node:path';
 export const DEFAULT_DISPOSE_TIMEOUT_MS = 5_000;
 
 /** No session event for this long means the worker stalled. `0` disables. */
-export const DEFAULT_STALL_TIMEOUT_SEC = 120;
+export const DEFAULT_STALL_TIMEOUT_SEC = 180;
 
 /**
  * Operator-facing explanation for a dispose that overran its budget.

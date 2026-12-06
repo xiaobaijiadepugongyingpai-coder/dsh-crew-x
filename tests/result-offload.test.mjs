@@ -780,7 +780,7 @@ test('MCP server integrates summary contract, offload, inline_max_chars, legacy 
     assert.equal(cfgDefault.inline_max_chars, 20000);
     assert.equal(cfgDefault.max_steps, null);
     assert.equal(cfgDefault.max_output_tokens, null);
-    assert.equal(cfgDefault.stall_timeout_sec, 120);
+    assert.equal(cfgDefault.stall_timeout_sec, 180);
     assert.equal(cfgDefault.on_approval, 'abort');
     assert.equal(cfgDefault.report_dir, '');
 
@@ -815,7 +815,7 @@ test('MCP server integrates summary contract, offload, inline_max_chars, legacy 
     assert.match(firstSpawn.task, /\bVERDICT\b/);
     assert.match(firstSpawn.task, /\bFINDINGS\b/);
     // Execution primitives travel with the dispatch.
-    assert.equal(firstSpawn.stall_timeout_sec, 120);
+    assert.equal(firstSpawn.stall_timeout_sec, 180);
     assert.equal(firstSpawn.on_approval, 'abort');
     assert.equal(firstSpawn.max_steps, null);
     assert.equal(firstSpawn.max_output_tokens, null);
