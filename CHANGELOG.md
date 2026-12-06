@@ -11,6 +11,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.3.1] - 2026-12-06
+
+### 🪟 Windows Compatibility & Spawn Safety
+
+- **CVE-2024-27980-safe `.cmd`/`.bat` & `PATHEXT` spawn unwrapping**: Added `src/win-spawn.mjs` (`resolveExecutable` with `PATHEXT` order + directory-hit skipping, `unwrapCmdShim` for npm/pnpm `.cmd` shims, `prepareSpawnSpec` routing hand-written `.cmd`/`.bat` files via `cmd.exe /d /s /c` with `windowsVerbatimArguments: true` and caret-escaped arguments without `shell: true`, and `findUsableBash` excluding WSL `System32`/`SysWOW64` placeholders).
+- **Standalone runtime launch resolution**: `resolveRuntimeLaunch` in `src/jobs.mjs` resolves `dsh-jsonrpc-agent` directly to its JS entry or unwrapped `.cmd`/`.CMD` shim on Windows.
+- **CLI & multimodal cross-platform execution**: `src/cli-workers.mjs` and `src/multimodal.mjs` now dispatch through `prepareSpawnSpec` with `windowsHide: true`. Custom CLI providers in `src/multimodal.mjs` support shell-free `argv[]` templates, fall back to `powershell.exe -NoProfile -NonInteractive -Command` with single-quote escaping when no POSIX bash is available on Windows, and probe executables via `resolveExecutable`.
+- **Installer & UI Windows polish**: `src/install/install.mjs` skips Windows statusline installation cleanly when no usable POSIX bash is present, normalizes script paths to forward slashes when bash exists, and sets `windowsHide: true` on `claude` CLI calls; `src/client/jobs-view.ts` (`basenameOf`, `abbrevPath`) handles Windows backslashes, drive roots (`D:\`), and case-insensitive home prefixes.
+
+### 🔒 Hub & MCP Lock / Resilience Fixes
+
+- **Closed all 5 `cwd-lock` leak paths in `src/server.mjs`**: Unified `isHubJobNotFound` (404 / `"no such job"` releases the lock; 5xx/timeouts/socket failures preserve it) across mixed-batch spawn without a job id (`DISPATCH_NO_JOB_ID`), `allHub` batch wait reconciliation, mixed-batch wait failures (`releaseIfSettled`), `dsh_worker_result`, and `dsh_worker_cancel`.
+- **IPv6 loopback `Host` validation**: Hardened `isLoopbackRequest` in `src/hub/index.mjs` using WHATWG `URL` parsing to accept `[::1]` IPv6 loopback authorities while rejecting userinfo (`evil.com@127.0.0.1`), path/query/fragment smuggling, and whitespace.
+- **`settleJob` fault isolation**: Kept `settleJob` (`src/hub/job-guards.mjs`) synchronous while isolating async disposer rejections and `persistentSessions` teardown errors so `onJobSettled`, `publish()`, and `job.waiters` wakeups are never stranded.
+
+---
+
 ## [0.3.0] - 2026-12-04
 
 ### 🔀 Unified Dispatch Surface — one tool, orthogonal axes
