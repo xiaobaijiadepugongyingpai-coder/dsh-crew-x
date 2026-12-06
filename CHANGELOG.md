@@ -26,6 +26,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **IPv6 loopback `Host` validation**: Hardened `isLoopbackRequest` in `src/hub/index.mjs` using WHATWG `URL` parsing to accept `[::1]` IPv6 loopback authorities while rejecting userinfo (`evil.com@127.0.0.1`), path/query/fragment smuggling, and whitespace.
 - **`settleJob` fault isolation**: Kept `settleJob` (`src/hub/job-guards.mjs`) synchronous while isolating async disposer rejections and `persistentSessions` teardown errors so `onJobSettled`, `publish()`, and `job.waiters` wakeups are never stranded.
 
+### 📖 Four-Host Playbook & Default Guard Alignment
+
+- **Unified 4-host playbooks & advisory dispatch strategy**: Aligned playbooks, config commands, and agent templates across Claude Code, Codex, Antigravity, and Grok with advisory dispatch guidance (choosing single vs. batch fan-out, `wait: true` vs. `wait: false` + `dsh-watch.mjs`, and tier selection).
+- **Default `stall_timeout_sec` raised to `180`s**: Raised the silence watchdog default from `120`s to `180`s across `src/hub/job-guards.mjs`, `src/server.mjs`, `lib/server.mjs`, `README.md`, and `README.zh.md` to reduce false-positive stall aborts on slower reasoning models.
+
 ---
 
 ## [0.3.0] - 2026-12-04
