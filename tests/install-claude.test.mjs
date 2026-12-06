@@ -512,3 +512,52 @@ test('the installer is idempotent for one home', async () => {
   assert.deepEqual(second.enabledPlugins, first.enabledPlugins);
   assert.deepEqual(second.permissions.allow, first.permissions.allow);
 });
+
+test('Windows statusline degrades cleanly without usable bash, and normalizes path slashes when bash exists', async () => {
+  const homeNoBash = makeHome();
+  const resNoBash = await install.installClaudeCode({
+    home: homeNoBash,
+    statusline: true,
+    _platform: 'win32',
+    _findBash: () => null,
+  });
+  const settingsNoBash = readSettings(homeNoBash);
+  assert.equal(settingsNoBash.statusLine, undefined, 'statusLine must be skipped when no usable bash exists on Windows');
+  assert.ok(resNoBash.actions.some((a) => /skipped on Windows|Git Bash/i.test(a)));
+
+  const homeWithBash = makeHome();
+  await install.installClaudeCode({
+    home: homeWithBash,
+    statusline: true,
+    _platform: 'win32',
+    _findBash: () => 'C:\\Program Files\\Git\\bin\\bash.exe',
+  });
+  const settingsWithBash = readSettings(homeWithBash);
+  assert.ok(settingsWithBash.statusLine?.command, 'statusLine must be written when usable bash exists');
+  assert.ok(!settingsWithBash.statusLine.command.includes('\\'), `statusLine path must use forward slashes: ${settingsWithBash.statusLine.command}`);
+  assert.ok(settingsWithBash.statusLine.command.endsWith('/statusline/statusline.sh'));
+});
+
+test('installHudSegment degrades on Windows without bash and uses forward slashes with bash', () => {
+  const homeNoBash = makeHome();
+  seedSettings(homeNoBash, { statusLine: { type: 'command', command: 'exec node claude-hud.js' } });
+  const hudNoBash = install.installHudSegment({
+    home: homeNoBash,
+    _platform: 'win32',
+    _findBash: () => null,
+  });
+  assert.equal(hudNoBash.ok, false);
+  assert.ok(hudNoBash.actions.some((a) => /Git Bash|POSIX bash/i.test(a)));
+
+  const homeWithBash = makeHome();
+  seedSettings(homeWithBash, { statusLine: { type: 'command', command: 'exec node claude-hud.js' } });
+  const hudWithBash = install.installHudSegment({
+    home: homeWithBash,
+    _platform: 'win32',
+    _findBash: () => 'C:\\Program Files\\Git\\bin\\bash.exe',
+  });
+  assert.equal(hudWithBash.ok, true);
+  const updated = readSettings(homeWithBash).statusLine.command;
+  assert.ok(updated.includes('/statusline/worker-segment.sh'));
+  assert.ok(!updated.includes('\\'), `worker-segment path must use forward slashes: ${updated}`);
+});

@@ -9,6 +9,7 @@ import { ORIGIN_CHAIN_ENV, ORIGIN_DEPTH_ENV } from './origin-guard.mjs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
+import { unwrapCmdShim } from './win-spawn.mjs';
 import {
   resolveWorkerPermission,
   resolveEffectivePreset,
@@ -21,6 +22,43 @@ const CONFIG_DIR = join(homedir(), '.config', 'dsh-crew');
 const STATUS_FILE = join(CONFIG_DIR, 'status.json');
 const RUNTIME_BIN = join(ROOT, 'node_modules', '.bin', 'dsh-jsonrpc-agent');
 const CORDIS = join(ROOT, 'worker.cordis.yml');
+
+/**
+ * Resolve the dsh-jsonrpc-agent runtime to something spawnable on this OS.
+ *
+ * POSIX: node_modules/.bin/dsh-jsonrpc-agent is an executable shell shim and
+ * works as-is. Windows: that same path is the *shell* twin, while the runnable
+ * one is dsh-jsonrpc-agent.CMD — and since CVE-2024-27980 Node refuses to spawn
+ * a .cmd without a shell. So on Windows we look for the package's own bin.js
+ * (the shim's real target) and, failing that, unwrap the .CMD shim; either way
+ * the harness launches `node <script>` directly.
+ *
+ * Deliberately dependency-free and side-effect-free at call time: it is a plain
+ * `node:fs` + `node:path` walk with no @deepseek-ai/* import, so hub mode and
+ * the unit tests never pay for it.
+ *
+ * @returns {{command: string, args: string[]}} launch spec to merge into the SDK
+ */
+export function resolveRuntimeLaunch({ runtimeBin = RUNTIME_BIN, platform = process.platform, root = ROOT, cordis = CORDIS } = {}) {
+  const fallback = { command: runtimeBin, args: [cordis] };
+  if (platform !== 'win32') return fallback;
+
+  const candidates = [
+    // The packaged demo bin the generated shims point at.
+    join(root, 'node_modules', '@deepseek-ai', 'dsh-sdk-jsonrpc-demo', 'lib', 'bin.js'),
+  ];
+  // pnpm keeps the real package under .pnpm/<pkg@ver>/node_modules/…; the
+  // top-level @deepseek-ai entry is a symlink, so existsSync already follows it.
+  for (const c of candidates) {
+    if (/\.(?:js|mjs|cjs)$/i.test(c) && existsSync(c)) return { command: process.execPath, args: [c, cordis] };
+  }
+  // Any shim spelling: unwrap it to the script it wraps.
+  for (const shim of [`${runtimeBin}.cmd`, `${runtimeBin}.CMD`, runtimeBin]) {
+    const unwrapped = unwrapCmdShim(shim);
+    if (unwrapped?.script) return { command: process.execPath, args: [unwrapped.script, ...unwrapped.extraArgs, cordis] };
+  }
+  return fallback;
+}
 
 export const TIERS = {
   flash: { model: 'deepseek-v4-flash', label: 'V4 Flash' },
@@ -210,7 +248,14 @@ export async function startJob({
         throw err;
       }
 
-      if (!existsSync(RUNTIME_BIN)) throw new Error(`dsh-jsonrpc-agent not installed at ${RUNTIME_BIN}; run pnpm install in ${ROOT}`);
+      if (!existsSync(RUNTIME_BIN)) {
+        // Windows ships dsh-jsonrpc-agent.CMD (not an extension-less file), so
+        // probe the resolved launch target too before declaring it missing.
+        const launchProbe = resolveRuntimeLaunch().command;
+        if (!existsSync(launchProbe) && !existsSync(`${RUNTIME_BIN}.cmd`) && !existsSync(`${RUNTIME_BIN}.CMD`)) {
+          throw new Error(`dsh-jsonrpc-agent not installed at ${RUNTIME_BIN}; run pnpm install in ${ROOT}`);
+        }
+      }
     }
 
     const dotEnv = _deps?.dotEnv ?? loadDotEnv();
@@ -218,10 +263,11 @@ export async function startJob({
       throw new Error(`DEEPSEEK_API_KEY not found in env or ${join(CONFIG_DIR, '.env')}`);
     }
 
+    const runtimeLaunch = resolveRuntimeLaunch();
     const createHarnessForCwd = (targetCwd) => new DeepSeekHarness({
       launch: {
-        command: RUNTIME_BIN,
-        args: [CORDIS],
+        command: runtimeLaunch.command,
+        args: runtimeLaunch.args,
         cwd: targetCwd,
         env: {
           ...baseEnv,

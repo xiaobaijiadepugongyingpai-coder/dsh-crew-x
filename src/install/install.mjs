@@ -6,6 +6,7 @@ import { readFileSync, writeFileSync, mkdirSync, copyFileSync, existsSync, readd
 import { dirname, join, resolve, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
+import { findUsableBash } from '../win-spawn.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const PLUGIN_NAME = 'dsh-crew-x';
@@ -236,7 +237,7 @@ export function uninstallCodex({ home = homedir() } = {}) {
   return { ok: true, actions: actions.length ? actions : ['nothing to remove'] };
 }
 
-export async function installClaudeCode({ home = homedir(), statusline = false } = {}) {
+export async function installClaudeCode({ home = homedir(), statusline = false, _findBash = findUsableBash, _platform = process.platform } = {}) {
   const actions = [];
 
   // The repo is its own marketplace: .claude-plugin/marketplace.json lists the
@@ -336,8 +337,14 @@ export async function installClaudeCode({ home = homedir(), statusline = false }
   settings.permissions.allow = allow;
 
   if (statusline && !settings.statusLine) {
-    settings.statusLine = { type: 'command', command: `bash ${join(ROOT, 'statusline', 'statusline.sh')}` };
-    actions.push('statusline: installed');
+    const usableBash = _platform === 'win32' ? _findBash() : '/bin/bash';
+    if (_platform === 'win32' && !usableBash) {
+      actions.push('statusline: skipped on Windows (no usable POSIX bash found; install Git Bash to enable)');
+    } else {
+      const scriptPath = join(ROOT, 'statusline', 'statusline.sh').replace(/\\/g, '/');
+      settings.statusLine = { type: 'command', command: `bash ${scriptPath}` };
+      actions.push('statusline: installed');
+    }
   } else if (statusline) {
     actions.push('statusline: skipped (one already configured)');
   }
@@ -355,7 +362,7 @@ export async function installClaudeCode({ home = homedir(), statusline = false }
   }
   try {
     const { execSync } = await import('node:child_process');
-    const run = (cmd) => execSync(cmd, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 120_000 });
+    const run = (cmd) => execSync(cmd, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 120_000, windowsHide: true });
     try { run(`claude plugin marketplace add ${JSON.stringify(mpDir)}`); actions.push('cli: marketplace registered'); }
     catch (err) {
       // Re-adding an existing marketplace is the expected no-op; anything else
@@ -796,7 +803,7 @@ export function uninstallGrok({ home = homedir() } = {}) {
  * Wire the DSH worker segment into an existing claude-hud statusline via its
  * --extra-cmd hook (requires CLAUDE_HUD_ALLOW_EXTRA_CMD=1). Idempotent.
  */
-export function installHudSegment({ home = homedir() } = {}) {
+export function installHudSegment({ home = homedir(), _findBash = findUsableBash, _platform = process.platform } = {}) {
   const settingsFile = join(home, '.claude', 'settings.json');
   const settings = readJson(settingsFile, null);
   if (!settings) return { ok: false, actions: ['settings.json not found'] };
@@ -804,8 +811,12 @@ export function installHudSegment({ home = homedir() } = {}) {
   if (typeof cmd !== 'string' || !cmd.includes('claude-hud')) {
     return { ok: false, actions: ['statusLine is not claude-hud; use statusline/statusline.sh directly instead'] };
   }
-  const segment = join(ROOT, 'statusline', 'worker-segment.sh');
-  if (cmd.includes(segment)) return { ok: true, actions: ['already wired'] };
+  if (_platform === 'win32' && !_findBash()) {
+    return { ok: false, actions: ['statusLine: Windows requires a POSIX bash (e.g. Git Bash) for worker-segment.sh; skipped'] };
+  }
+  const rawSegment = join(ROOT, 'statusline', 'worker-segment.sh');
+  const segment = rawSegment.replace(/\\/g, '/');
+  if (cmd.includes(segment) || cmd.includes(rawSegment)) return { ok: true, actions: ['already wired'] };
   if (cmd.includes('worker-segment.sh')) {
     // Wired to a stale copy (e.g. pre-rename path) — repoint the --extra-cmd at the current segment.
     const next = cmd.replace(/--extra-cmd "bash [^"]*worker-segment\.sh"/, `--extra-cmd "bash ${segment}"`);
@@ -919,7 +930,7 @@ export async function uninstallClaudeCode({ home = homedir() } = {}) {
   const cliErrors = [];
   try {
     const { execSync } = await import('node:child_process');
-    const run = (cmd) => execSync(cmd, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 120_000 });
+    const run = (cmd) => execSync(cmd, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 120_000, windowsHide: true });
     for (const cmd of ['claude plugin uninstall ' + PLUGIN_KEY, 'claude plugin marketplace remove ' + MARKETPLACE_NAME]) {
       try { run(cmd); } catch (err) {
         const msg = String(err?.stdout ?? '') + String(err?.stderr ?? '') + String(err?.message ?? err);

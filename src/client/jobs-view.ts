@@ -191,13 +191,15 @@ export function workspaceKey(cwd: string | null | undefined): string {
   return 'w' + h.toString(16).padStart(8, '0');
 }
 
-/** Directory basename for the group header ("/a/b/c/" → "c", "/" → "/", null → ''). */
+/** Directory basename for the group header ("/a/b/c/" → "c", "/" → "/", "D:\\" → "D:\\", null → ''). */
 export function basenameOf(cwd: string | null | undefined): string {
   if (cwd == null || cwd === '') return '';
   const s = String(cwd);
   if (/^\/+$/.test(s)) return '/';
-  const trimmed = s.replace(/\/+$/, '');
-  const i = trimmed.lastIndexOf('/');
+  const driveRoot = /^([a-zA-Z]:)[\\/]*$/.exec(s);
+  if (driveRoot) return `${driveRoot[1]}\\`;
+  const trimmed = s.replace(/[/\\]+$/, '');
+  const i = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
   return i < 0 ? trimmed : trimmed.slice(i + 1);
 }
 
@@ -210,8 +212,18 @@ export function basenameOf(cwd: string | null | undefined): string {
 export function abbrevPath(p: any, home?: string | null): string {
   let s = String(p ?? '');
   if (home) {
-    if (s === home) return '~';
-    if (s.startsWith(home + '/')) s = '~' + s.slice(home.length);
+    let hRaw = String(home);
+    if (!/^([a-zA-Z]:)?[\\/]+$/.test(hRaw)) hRaw = hRaw.replace(/[/\\]+$/, '');
+    const normCmp = (v: string) => {
+      const n = v.replace(/\\/g, '/');
+      return /^[a-zA-Z]:/.test(n) ? n[0].toLowerCase() + n.slice(1) : n;
+    };
+    const sCmp = normCmp(s);
+    const hCmp = normCmp(hRaw);
+    if (sCmp === hCmp) return '~';
+    if (hCmp && !hCmp.endsWith('/') && sCmp.startsWith(hCmp + '/')) {
+      s = '~' + s.slice(hRaw.length);
+    }
   }
   if (s.length <= 44) return s;
   return s.slice(0, 16) + '…' + s.slice(-26);

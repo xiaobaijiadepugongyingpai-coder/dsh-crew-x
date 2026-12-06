@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync as exists, mkdtempSync, mkdirSync, writeFileSync, chmodSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 
 // ---------- D1 (P4): agy image-gen must not report success on an unverified file ----------
 test('generate_image(provider=agy) refuses when no nonce-matching image exists (no false success)', async () => {
@@ -13,20 +13,26 @@ test('generate_image(provider=agy) refuses when no nonce-matching image exists (
   const bin = join(work, 'bin');
   mkdirSync(join(home, '.gemini', 'antigravity-cli', 'brain', 'fake'), { recursive: true });
   mkdirSync(bin, { recursive: true });
-  const shim = join(bin, 'agy');
-  writeFileSync(shim, '#!/bin/sh\necho "saved to /nope/x.png"\nexit 0\n');
-  chmodSync(shim, 0o755);
+  const shim = join(bin, process.platform === 'win32' ? 'agy.cmd' : 'agy');
+  if (process.platform === 'win32') {
+    writeFileSync(shim, '@echo off\r\necho saved to /nope/x.png\r\nexit /b 0\r\n');
+  } else {
+    writeFileSync(shim, '#!/bin/sh\necho "saved to /nope/x.png"\nexit 0\n');
+    chmodSync(shim, 0o755);
+  }
   // A fresh decoy image the fake CLI never was asked to produce.
   writeFileSync(join(home, '.gemini', 'antigravity-cli', 'brain', 'fake', 'decoy.png'), 'not-your-image');
 
-  const { createMultimodalTools } = await import('../src/multimodal.mjs');
-  const [, generateImage] = createMultimodalTools(() => ({ imagegen_provider: 'agy' }));
-  const out = join(work, 'out.png');
   const prevHome = process.env.HOME;
+  const prevUserProfile = process.env.USERPROFILE;
   const prevPath = process.env.PATH;
   process.env.HOME = home;
-  process.env.PATH = `${bin}:${prevPath}`;
+  process.env.USERPROFILE = home;
+  process.env.PATH = `${bin}${delimiter}${prevPath ?? ''}`;
   try {
+    const { createMultimodalTools } = await import('../src/multimodal.mjs');
+    const [, generateImage] = createMultimodalTools(() => ({ imagegen_provider: 'agy' }));
+    const out = join(work, 'out.png');
     await assert.rejects(
       () => generateImage.execute({ prompt: 'a red circle', output_path: out }),
       /nonce|no .*image|not find/i,
@@ -34,8 +40,12 @@ test('generate_image(provider=agy) refuses when no nonce-matching image exists (
     );
     assert.ok(!exists(out), 'no output file may be written from the decoy');
   } finally {
-    process.env.HOME = prevHome;
-    process.env.PATH = prevPath;
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    if (prevUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = prevUserProfile;
+    if (prevPath === undefined) delete process.env.PATH;
+    else process.env.PATH = prevPath;
     rmSync(work, { recursive: true, force: true });
   }
 });

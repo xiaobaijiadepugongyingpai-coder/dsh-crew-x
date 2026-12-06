@@ -31,6 +31,7 @@
 
 import { spawn, spawnSync } from 'node:child_process';
 import { resolve } from 'node:path';
+import { prepareSpawnSpec } from './win-spawn.mjs';
 import { resolveProfile } from './worker-profiles.mjs';
 import { registerJob, publishStatus } from './jobs.mjs';
 import { acquireCwdLock } from './cwd-lock.mjs';
@@ -307,7 +308,12 @@ export async function startCliJob({ worker, task, cwd, timeoutMs = DEFAULT_TIMEO
 
   let child;
   try {
-    child = spawn(profile.cli, args, {
+    // Windows: a .cmd/.bat CLI (every npm/pnpm-installed backend) cannot be
+    // handed to spawn() directly (CVE-2024-27980 turns that into EINVAL), so
+    // the spec unwraps the shim to `node <script>` or, for a hand-written
+    // batch file, drives cmd.exe with an escaped verbatim command line.
+    // windowsHide keeps a console window from flashing on every dispatch.
+    const spawnSpec = prepareSpawnSpec(profile.cli, args, {
       cwd: workspace,
       // Origin guard: the CLI worker inherits the dispatch chain, so a crew
       // instance it starts itself continues the chain (WPC9).
@@ -317,7 +323,9 @@ export async function startCliJob({ worker, task, cwd, timeoutMs = DEFAULT_TIMEO
       },
       detached: true,
       stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
     });
+    child = spawn(spawnSpec.command, spawnSpec.args, spawnSpec.options);
   } catch (err) {
     // spawn() throws synchronously only for malformed options; settle the job
     // so it does not linger as 'running' with no process behind it.

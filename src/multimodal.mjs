@@ -19,6 +19,7 @@ import { readFileSync, writeFileSync, mkdirSync, existsSync, statSync } from 'no
 import { join, isAbsolute, dirname } from 'node:path';
 import { homedir } from 'node:os';
 import { tr, setLang } from './i18n.mjs';
+import { prepareSpawnSpec, resolveExecutable, findUsableBash } from './win-spawn.mjs';
 
 const CONFIG_DIR = join(homedir(), '.config', 'dsh-crew');
 const CACHE_FILE = join(CONFIG_DIR, 'vision-cache.json');
@@ -67,7 +68,21 @@ function run(cmd, args, { timeoutMs, cwd } = {}) {
   // spawn with stdin ignored: several agent CLIs (codex in particular) behave
   // differently when handed an open interactive stdin pipe.
   return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, { cwd, env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
+    // Windows: every agent CLI is an npm/pnpm-installed .cmd shim, which Node
+    // refuses to spawn without a shell (CVE-2024-27980). prepareSpawnSpec
+    // either unwraps the shim to `node <script>` or drives cmd.exe with an
+    // escaped verbatim command line, and always sets windowsHide so a console
+    // window never flashes mid-turn.
+    let spec;
+    try {
+      spec = prepareSpawnSpec(cmd, args, {
+        cwd, env: process.env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
+      });
+    } catch (e) {
+      reject(new Error(`${cmd} spawn failed: ${e?.message ?? e}`));
+      return;
+    }
+    const child = spawn(spec.command, spec.args, spec.options);
     let out = '', err = '';
     const timer = setTimeout(() => { child.kill('SIGKILL'); }, timeoutMs ?? 180_000);
     child.stdout.on('data', (c) => { out += c; });
@@ -152,6 +167,72 @@ async function describeViaAgy(imagePath, question, model) {
 
 /** Shell-quote a value for interpolation into a custom command template. */
 function shq(s) { return "'" + String(s).replace(/'/g, "'\\''") + "'"; }
+
+/**
+ * PowerShell single-quoted literal: the only escape inside '…' is doubling a
+ * quote. Used when no POSIX bash exists on Windows and the custom command
+ * template has to run through `powershell.exe -Command`.
+ */
+function psq(s) { return "'" + String(s).replace(/'/g, "''") + "'"; }
+
+/**
+ * How a custom CLI command template is executed.
+ *
+ * A template may be either
+ *   - an argv array (["my-cli", "--image", "{image}"]): no shell is involved at
+ *     all; each element is substituted and handed to spawn() verbatim, so paths
+ *     with spaces or quotes need no quoting and cannot be re-parsed.
+ *   - a shell string ("my-cli --image {image}"): POSIX runs it through bash -lc;
+ *     Windows prefers a real Git Bash/MSYS2 bash and otherwise falls back to
+ *     PowerShell (cmd.exe is unusable here: its `%`/`^` phases corrupt paths).
+ */
+function shellRunner({ platform = process.platform, env = process.env } = {}) {
+  if (platform !== 'win32') {
+    const bash = findUsableBash({ env, platform }) ?? '/bin/bash';
+    return { kind: 'bash', command: bash, prefix: ['-lc'], quote: shq };
+  }
+  const bash = findUsableBash({ env, platform });
+  if (bash) return { kind: 'bash', command: bash, prefix: ['-lc'], quote: shq };
+  return {
+    kind: 'powershell',
+    command: 'powershell.exe',
+    prefix: ['-NoProfile', '-NonInteractive', '-Command'],
+    quote: psq,
+  };
+}
+
+/**
+ * Substitute every {placeholder} in a command template.
+ * @param {string|string[]} template
+ * @param {Record<string, string>} subs
+ * @param {(v: string) => string} wrap  quoting to apply (identity for argv mode)
+ */
+function fillTemplate(template, subs, wrap) {
+  const fill = (piece) => Object.entries(subs).reduce(
+    (acc, [name, value]) => acc.replaceAll(`{${name}}`, wrap(String(value))),
+    String(piece),
+  );
+  return Array.isArray(template) ? template.map(fill) : fill(template);
+}
+
+/**
+ * The executable part of a command template, for existence probes.
+ * Accepts both shapes: ["my-cli", "--x"] → "my-cli", "my-cli --x" → "my-cli".
+ */
+function commandBin(cmd) {
+  if (Array.isArray(cmd)) return String(cmd[0] ?? '').trim();
+  return String(cmd ?? '').trim().split(/\s+/)[0] ?? '';
+}
+
+/** True when the template carries a given {placeholder}, in either shape. */
+function hasPlaceholder(template, placeholder) {
+  return Array.isArray(template)
+    ? template.some((p) => String(p).includes(placeholder))
+    : String(template ?? '').includes(placeholder);
+}
+
+/** Pure pieces of the custom-provider path, exposed for unit tests. */
+export const __customCommandInternals = { commandBin, hasPlaceholder, fillTemplate, psq, shq, shellRunner };
 
 const BUILTIN_VISION = ['claude-code', 'codex', 'grok', 'agy'];
 const BUILTIN_IMAGEGEN = ['codex', 'agy', 'grok'];
@@ -273,32 +354,44 @@ async function generateViaApi(entry, prompt, outputPath, size) {
 
 async function describeViaCustom(entry, imagePath, question, model) {
   const template = entry.vision_command;
-  if (!template || !template.includes('{image}')) {
+  if (!template || !hasPlaceholder(template, '{image}')) {
     throw new Error(tr(
       `自定义 provider "${entry.name ?? entry.id}" 的视觉命令未配置或缺少 {image} 占位符（可用 {image} {question} {model}，stdout 即答案）`,
       `Custom provider "${entry.name ?? entry.id}" has no vision command, or it lacks the {image} placeholder (available: {image} {question} {model}; stdout is the answer)`));
   }
-  const cmd = template
-    .replaceAll('{image}', shq(imagePath))
-    .replaceAll('{question}', shq(question))
-    .replaceAll('{model}', shq(model ?? 'default'));
-  return (await run('/bin/bash', ['-lc', cmd], { timeoutMs: 240_000, cwd: dirname(imagePath) })).trim();
+  const subs = { image: imagePath, question, model: model ?? 'default' };
+  // argv[] mode: no shell, so no quoting — a path with spaces or a single
+  // quote reaches the CLI byte-for-byte.
+  if (Array.isArray(template)) {
+    const argv = fillTemplate(template, subs, (v) => v);
+    if (!argv[0]) throw new Error(`custom provider "${entry.name ?? entry.id}" has an empty vision argv[0]`);
+    return (await run(argv[0], argv.slice(1), { timeoutMs: 240_000, cwd: dirname(imagePath) })).trim();
+  }
+  const shell = shellRunner();
+  const cmd = fillTemplate(template, subs, shell.quote);
+  return (await run(shell.command, [...shell.prefix, cmd], { timeoutMs: 240_000, cwd: dirname(imagePath) })).trim();
 }
 
 async function generateViaCustom(entry, prompt, outputPath, size) {
   const template = entry.imagegen_command;
-  if (!template || !template.includes('{prompt}') || !template.includes('{output}')) {
+  if (!template || !hasPlaceholder(template, '{prompt}') || !hasPlaceholder(template, '{output}')) {
     throw new Error(tr(
       `自定义 provider "${entry.name ?? entry.id}" 的生图命令未配置或缺少 {prompt}/{output} 占位符（可用 {prompt} {output} {size}，命令须把图片写到 {output}）`,
       `Custom provider "${entry.name ?? entry.id}" has no image-gen command, or it lacks the {prompt}/{output} placeholders (available: {prompt} {output} {size}; the command must write the image to {output})`));
   }
-  const cmd = template
-    .replaceAll('{prompt}', shq(prompt))
-    .replaceAll('{output}', shq(outputPath))
-    .replaceAll('{size}', shq(size ?? ''));
-  const out = await run('/bin/bash', ['-lc', cmd], { timeoutMs: 480_000, cwd: dirname(outputPath) });
+  const subs = { prompt, output: outputPath, size: size ?? '' };
+  let out;
+  if (Array.isArray(template)) {
+    const argv = fillTemplate(template, subs, (v) => v);
+    if (!argv[0]) throw new Error(`custom provider "${entry.name ?? entry.id}" has an empty imagegen argv[0]`);
+    out = await run(argv[0], argv.slice(1), { timeoutMs: 480_000, cwd: dirname(outputPath) });
+  } else {
+    const shell = shellRunner();
+    const cmd = fillTemplate(template, subs, shell.quote);
+    out = await run(shell.command, [...shell.prefix, cmd], { timeoutMs: 480_000, cwd: dirname(outputPath) });
+  }
   if (!existsSync(outputPath)) {
-    throw new Error(`custom command finished but ${outputPath} was not created. Tail:\n${out.trim().slice(-300)}`);
+    throw new Error(`custom command finished but ${outputPath} was not created. Tail:\n${String(out).trim().slice(-300)}`);
   }
   return outputPath;
 }
@@ -478,10 +571,15 @@ export async function testProvider(entry, lang) {
   }
 
   // CLI: check the executables exist, then actually run the vision command.
-  const bin = (cmd) => String(cmd).trim().split(/\s+/)[0];
+  // `bin()` understands both template shapes: an argv array takes its first
+  // element, a shell string its first whitespace-separated token.
+  const bin = commandBin;
   if (entry.vision_command) {
     try {
-      const which = (await run('/bin/bash', ['-lc', `command -v ${shq(bin(entry.vision_command))}`], { timeoutMs: 15_000 })).trim();
+      // resolveExecutable walks PATH + PATHEXT, which is exactly what
+      // `command -v` did — but without needing a bash on Windows.
+      const which = resolveExecutable(bin(entry.vision_command));
+      if (!which) throw new Error(`executable not found: ${bin(entry.vision_command)}`);
       push(tr('视觉命令可执行', 'Vision command found'), true, which);
     } catch {
       push(tr('视觉命令可执行', 'Vision command found'), false, tr(`找不到可执行文件: ${bin(entry.vision_command)}`, `executable not found: ${bin(entry.vision_command)}`));
@@ -500,7 +598,8 @@ export async function testProvider(entry, lang) {
   }
   if (entry.imagegen_command) {
     try {
-      const which = (await run('/bin/bash', ['-lc', `command -v ${shq(bin(entry.imagegen_command))}`], { timeoutMs: 15_000 })).trim();
+      const which = resolveExecutable(bin(entry.imagegen_command));
+      if (!which) throw new Error(`executable not found: ${bin(entry.imagegen_command)}`);
       push(tr('生图命令可执行', 'Image-gen command found'), true, tr(`${which}（未实际出图，避免长时间等待）`, `${which} (not actually run — that would take minutes)`));
     } catch {
       push(tr('生图命令可执行', 'Image-gen command found'), false, tr(`找不到可执行文件: ${bin(entry.imagegen_command)}`, `executable not found: ${bin(entry.imagegen_command)}`));
