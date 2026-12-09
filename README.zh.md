@@ -178,6 +178,8 @@ dsh web
   </tr>
 </table>
 
+运行分组下新增 **无头 Web Hub 托管与路由** 卡片，暴露 `hub_target`（`auto` / `desktop` / `web`）、`hub_auto_start`、`hub_idle_shutdown_sec`、`hub_profile` 与 `hub_boot_timeout_sec`：中英双语文案、内联校验（`0..86400` 秒、profile 非空、`1..120` 启动超时），且所有保存都走与面板其余字段相同的 `/config` 串行写入链。
+
 ---
 
 ## 架构总览
@@ -260,7 +262,7 @@ node scripts/dsh-watch.mjs --job <id1[,id2...]> --mode any|all --coalesce <sec> 
 | `dsh_worker_status` | 查看实时 Hub / Standalone / CLI 任务与自愈目录锁 | *（无参数）* |
 | `dsh_worker_result` | 纯瞬时读取已结算任务（含 `report_index`），永不等待或轮询 | `job_id`, `inline_limit`, `inline_max_chars`, `full_reply` |
 | `dsh_worker_cancel` | 软取消 + 有界 5s 清理 + 释放目录锁 | `job_id` |
-| `dsh_worker_config` | 读取或动态覆盖运行时默认配置 | `persistent_sessions`, `default_tier`, `default_effort`, `stall_timeout_sec`, `on_approval`, `max_steps`, `max_output_tokens`, `inline_max_chars`, `reset` |
+| `dsh_worker_config` | 读取或动态覆盖运行时默认配置 | `persistent_sessions`, `default_tier`, `default_effort`, `stall_timeout_sec`, `on_approval`, `max_steps`, `max_output_tokens`, `inline_max_chars`, `hub_target`, `hub_auto_start`, `hub_idle_shutdown_sec`, `hub_profile`, `hub_boot_timeout_sec`, `reset` |
 | `dsh_worker_probe` | 无副作用测试模型路由 tool-call 连通性 | `tier`, `provider`, `model` |
 | `dsh_session_close` | 显式销毁持久会话并记录墓碑 | `session_id` |
 
@@ -275,10 +277,12 @@ node scripts/dsh-watch.mjs --job <id1[,id2...]> --mode any|all --coalesce <sec> 
 ### 零轮询后台监听脚本（`scripts/dsh-watch.mjs`）
 
 ```bash
-node scripts/dsh-watch.mjs --job <id1[,id2...]> [--mode all|any] [--coalesce <sec>] [--deadline <sec>] [--poll <sec>]
+node scripts/dsh-watch.mjs --job <id1[,id2...]> [--mode all|any] [--coalesce <sec>] [--deadline <sec>] [--poll <sec>] [--hub-url <url>]
 ```
 
 事件驱动：消费 Hub 的多任务长轮询 `GET /jobs/wait`（≤60s 切片），结算瞬间唤醒；仅当 Hub 版本过旧（无该路由）时才回退到逐任务轮询。监听期间零 stdout 输出，退出时输出单行 JSON，完整保留 job_id，并带上 `settled` 明细（`summary`、`report_path`、`report_index`）、仍在 `run` 的列表与即用型 `next_watch_cmd`。
+
+`--hub-url <url>` 把监听钉在某一个回环 Hub 地址上。派发被路由到非默认 Hub 时，返回的 `watch_cmd` / `next_watch_cmd` 已自带该参数，续挂不会漂移到别的实例。
 
 `--deadline 0`（默认）表示无外层墙钟死线 —— 卡死由 Hub 的 `stall_timeout_sec` 兜底。传正整数时按秒截止并退出码 `2`，同时返回快照与 `next_watch_cmd`，因此超时只是续挂而非丢包。
 
@@ -304,9 +308,29 @@ node scripts/dsh-watch.mjs --job <id1[,id2...]> [--mode all|any] [--coalesce <se
   "on_approval": "abort",                            // abort | wait（触发审批时的策略）
   "max_steps": null,                                 // 单次任务步数上限（null 不限）
   "max_output_tokens": null,                         // 单次任务输出 Token 上限（null 不限）
-  "inline_max_chars": 20000                          // >0 阈值 | 0 强制落档 | -1 禁止落档
+  "inline_max_chars": 20000,                         // >0 阈值 | 0 强制落档 | -1 禁止落档
+  "hub_target": "auto",                              // auto | desktop | web（先去哪找 Hub）
+  "hub_auto_start": true,                            // 是否允许按需冷启托管 Web Hub
+  "hub_idle_shutdown_sec": 300,                      // 托管 Hub 空闲自动关停秒数（0 关闭）
+  "hub_profile": "web",                              // 传给 dsh --profile <name> web
+  "hub_boot_timeout_sec": 25                         // 等待托管 Hub 就绪的秒数（1–120）
 }
 ```
+
+#### Hub 路由（`hub_target` 与托管 Web Hub）
+
+| 键 | 默认值 | 行为 |
+|---|---|---|
+| `hub_target` | `auto` | `auto` 先看 DSH Desktop 的发现记录，找不到再按需拉起托管的 Web Hub；`desktop` 只钉 Desktop / 手动起的 Hub，永不自动启动；`web` 只用托管 / 手动起的 Web Hub。 |
+| `hub_auto_start` | `true` | 权限位：派发是否允许冷启一个托管的 `dsh --profile <profile> web`。关闭后只用已运行的 Hub，`auto` 退化为 standalone。 |
+| `hub_idle_shutdown_sec` | `300` | 自动拉起的托管 Hub 空闲多少秒后自行退出；仅在无活跃等待者、无运行中任务且无活跃持久会话时计时。填 `0` 永不自动关停。 |
+| `hub_profile` | `web` | 冷启托管 Hub 时传给 `dsh --profile <name> web` 的 profile 名，必填。 |
+| `hub_boot_timeout_sec` | `25` | 等待托管 Hub 就绪的最长秒数，超时按「Hub 不可达」（`retryable`）上报。 |
+
+- **单机最多一个托管 Hub**：`hub-boot.lock` 串行化并发冷启（落败方等待胜出方而非另起一个），`managed-hub.json` 记录存活的 `{ pid, url, profile, started_at }`，因此第二个 MCP server 会直接发现它，不会另起一个。
+- **路由钉死**：一旦解析出 Hub，任务与其持久会话的后续轮次都钉在该 URL 上；刻意跳过重新解析 —— 会话绝不会中途迁移。
+- **关停保护**：正在关停的 Hub 返回 `503` 且 `code: "HUB_SHUTTING_DOWN"`；客户端识别该码后自动重试，并在 Hub 退出后重新解析路由。
+- **只读即只读**：`dsh_worker_status` / `dsh_worker_result` / `dsh_worker_config` / `dsh_worker_probe` 一律以 `allowAutoStart: false` 解析，因此查看配置永远不会拉起 `dsh web` 进程。
 
 #### 关键环境变量
 

@@ -16,7 +16,7 @@ Decision layer only — the mechanics live in the tool schemas. Every default be
 | `dsh_worker_status` | Live jobs plus the cwd advisory locks (`kind: "cwd-lock"` rows name the holder). |
 | `dsh_worker_result` | Purely instantaneous read: `job_id`, `inline_limit`, `inline_max_chars`, `full_reply`. Never waits, never polls. |
 | `dsh_worker_cancel` | Terminate a running job or in-flight turn and release its cwd lock. |
-| `dsh_worker_config` | Read/set session defaults (`enabled`, `default_tier`, `default_effort`, `mode`, `default_timeout_seconds`, `tier_policy`, `escalate_on_failure`, `preset_flash`, `preset_pro`, `report_dir`, `flash_provider`, `flash_model`, `pro_provider`, `pro_model`, `origin_depth_limit`, `stall_timeout_sec`, `on_approval`, `max_steps`, `max_output_tokens`, `inline_max_chars`, `persistent_sessions`, `reset`) and list `bindings` / `allowed_bindings` / `available_providers` / `worker_profiles` / `max_permission`. |
+| `dsh_worker_config` | Read/set session defaults (`enabled`, `default_tier`, `default_effort`, `mode`, `default_timeout_seconds`, `tier_policy`, `escalate_on_failure`, `preset_flash`, `preset_pro`, `report_dir`, `flash_provider`, `flash_model`, `pro_provider`, `pro_model`, `origin_depth_limit`, `stall_timeout_sec`, `on_approval`, `max_steps`, `max_output_tokens`, `inline_max_chars`, `persistent_sessions`, `hub_target`, `hub_auto_start`, `hub_idle_shutdown_sec`, `hub_profile`, `hub_boot_timeout_sec`, `reset`) and list `bindings` / `allowed_bindings` / `available_providers` / `worker_profiles` / `max_permission`. |
 | `dsh_worker_probe` | No-op tool-call probe of a `provider`/`model` pair already configured in `dsh-crew-x`, or of a `tier` (requires hub). |
 | `dsh_session_close` | Destroy one opt-in persistent session (`session_id`, Antigravity + Hub only); the id is tombstoned (`SESSION_CLOSED`). |
 
@@ -97,6 +97,7 @@ These are enforced by the tool, not preferences:
 - **Model allow-list**: `provider`/`model` may only name a `(provider, model)` pair already bound in `dsh-crew-x`; anything else is refused with `MODEL_NOT_ALLOWED` before a request is sent. `available_providers` lists host routes, not permission to use them.
 - **Batch atomicity (all-or-nothing)**: every item in `tasks[]` is validated and its `cwd` lock reserved before anything starts, so one bad item or a same-`cwd` double-write refuses the whole batch.
 - **Persistent session bounds**: opt-in persistent sessions are Antigravity + Hub only; other hosts fail with `PERSISTENT_SESSIONS_DISABLED` / `PERSISTENT_STANDALONE_UNSUPPORTED`. Review and audit work is always one-shot: a fresh context per verdict.
+- **Hub routing (`hub_target` / `hub_auto_start`)**: `auto` follows the DSH Desktop discovery record first and falls back to a managed web hub, `desktop` uses the Desktop / manual record only and never auto-starts, `web` uses a managed or manual web hub only. A managed hub is created at most once per machine (`hub-boot.lock` + `managed-hub.json`) and shuts itself down after `hub_idle_shutdown_sec` idle seconds while it has no active waiters, running jobs or active persistent sessions. A hub that has begun draining answers `503` with `code: "HUB_SHUTTING_DOWN"` and the client retries through it. Once resolved, a job and its session stay pinned to that hub URL — never re-route mid-life. Inspecting configuration never starts a hub (read-only tools resolve with `allowAutoStart: false`).
 - **Complete job IDs**: no output path ever truncates a job id.
 
 ## 5. Zero-polling follow mode (`dsh-watch.mjs`) & result reading
@@ -104,8 +105,10 @@ These are enforced by the tool, not preferences:
 `dsh_swarm_worker` with `wait: false` (the default) returns `{ ok, jobs, job_ids, watch_cmd }`. Run the exact returned `watch_cmd` in a native background shell (or construct it from `scripts/dsh-watch.mjs` under the installed `dsh-crew-x` plugin directory):
 
 ```bash
-node <plugin-dir>/scripts/dsh-watch.mjs --job <id1[,id2...]> --mode any|all --coalesce <sec> --deadline 0
+node <plugin-dir>/scripts/dsh-watch.mjs --job <id1[,id2...]> --mode any|all --coalesce <sec> --deadline 0 [--hub-url <url>]
 ```
+
+`--hub-url <url>` pins the watch to one hub base URL (loopback-validated). Use the exact `watch_cmd` that was returned — it already carries `--hub-url` when the dispatch was routed to a non-default hub, so a re-arm never drifts to another instance.
 
 The watcher exits with ONE single-line JSON and complete IDs on stdout:
 

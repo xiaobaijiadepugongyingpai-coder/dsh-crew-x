@@ -178,6 +178,8 @@ dsh web
   </tr>
 </table>
 
+The runtime group also carries a **Headless Web Hub & Routing** card exposing `hub_target` (`auto` / `desktop` / `web`), `hub_auto_start`, `hub_idle_shutdown_sec`, `hub_profile` and `hub_boot_timeout_sec` — bilingual copy, inline validation (`0..86400` seconds, non-empty profile, `1..120` boot timeout) and every save serialised through the same `/config` write chain as the rest of the panel.
+
 ---
 
 ## Architecture
@@ -260,7 +262,7 @@ Available in **DSH Hub + Antigravity** (opt-in via DSH Settings or `dsh_worker_c
 | `dsh_worker_status` | Live Hub / Standalone / CLI jobs & self-healing CWD locks | *(none)* |
 | `dsh_worker_result` | Instantaneous read of a settled job with `report_index` — never waits or polls | `job_id`, `inline_limit`, `inline_max_chars`, `full_reply` |
 | `dsh_worker_cancel` | Soft-cancel + bounded 5s dispose + release CWD lock | `job_id` |
-| `dsh_worker_config` | Inspect or override runtime defaults | `persistent_sessions`, `default_tier`, `default_effort`, `stall_timeout_sec`, `on_approval`, `max_steps`, `max_output_tokens`, `inline_max_chars`, `reset` |
+| `dsh_worker_config` | Inspect or override runtime defaults | `persistent_sessions`, `default_tier`, `default_effort`, `stall_timeout_sec`, `on_approval`, `max_steps`, `max_output_tokens`, `inline_max_chars`, `hub_target`, `hub_auto_start`, `hub_idle_shutdown_sec`, `hub_profile`, `hub_boot_timeout_sec`, `reset` |
 | `dsh_worker_probe` | Zero-side-effect tool-call connectivity probe | `tier`, `provider`, `model` |
 | `dsh_session_close` | Explicitly destroy a persistent session (tombstone) | `session_id` |
 
@@ -275,10 +277,12 @@ Available in **DSH Hub + Antigravity** (opt-in via DSH Settings or `dsh_worker_c
 ### Zero-Polling Watcher (`scripts/dsh-watch.mjs`)
 
 ```bash
-node scripts/dsh-watch.mjs --job <id1[,id2...]> [--mode all|any] [--coalesce <sec>] [--deadline <sec>] [--poll <sec>]
+node scripts/dsh-watch.mjs --job <id1[,id2...]> [--mode all|any] [--coalesce <sec>] [--deadline <sec>] [--poll <sec>] [--hub-url <url>]
 ```
 
 Event-driven: it consumes the hub's multi-job long-poll `GET /jobs/wait` in ≤60 s slices and wakes on settlement, falling back to per-job polling only against a hub too old to serve that route. Nothing is printed while watching; on exit, one single-line JSON with complete job ids, `settled` details (`summary`, `report_path`, `report_index`), the still-`run` list and a ready-to-run `next_watch_cmd`.
+
+`--hub-url <url>` pins the watch to one loopback hub base URL. The returned `watch_cmd` / `next_watch_cmd` already carry it when the dispatch was routed to a non-default hub, so a re-arm never drifts to another instance.
 
 `--deadline 0` (the default) means no wall-clock deadline — a stuck worker is the hub's `stall_timeout_sec` business. A positive `--deadline` bounds the wait and exits `2` with a snapshot plus `next_watch_cmd`, so a timeout is a re-arm rather than a lost round.
 
@@ -304,9 +308,29 @@ Exit codes: `0` settled · `1` bad arguments or unreachable Hub · `2` deadline 
   "on_approval": "abort",                            // abort | wait on approval/asked
   "max_steps": null,                                 // Hard step cap (null = unlimited)
   "max_output_tokens": null,                         // Hard output token cap (null = unlimited)
-  "inline_max_chars": 20000                          // >0 threshold | 0 force offload | -1 never offload
+  "inline_max_chars": 20000,                         // >0 threshold | 0 force offload | -1 never offload
+  "hub_target": "auto",                              // auto | desktop | web (where a dispatch looks for a hub)
+  "hub_auto_start": true,                            // Allow cold-starting a managed web hub
+  "hub_idle_shutdown_sec": 300,                      // Idle self-shutdown for a managed hub (0 disables)
+  "hub_profile": "web",                              // dsh --profile <name> web
+  "hub_boot_timeout_sec": 25                         // Seconds to wait for a managed hub to boot (1–120)
 }
 ```
+
+#### Hub Routing (`hub_target` & the managed web hub)
+
+| Key | Default | Behaviour |
+|---|---|---|
+| `hub_target` | `auto` | `auto` follows the DSH Desktop discovery record first, then a managed web hub; `desktop` pins the Desktop / manual record and never auto-starts; `web` uses a managed or manual web hub only. |
+| `hub_auto_start` | `true` | Permission bit: may a dispatch cold-start a managed `dsh --profile <profile> web`? While `false`, only an already-running hub is used and `auto` degrades to standalone. |
+| `hub_idle_shutdown_sec` | `300` | Idle seconds before an auto-started managed hub exits, counted only while it has no active waiters, no running jobs and no active persistent sessions. `0` disables idle shutdown. |
+| `hub_profile` | `web` | DSH profile passed to `dsh --profile <name> web`. Non-empty. |
+| `hub_boot_timeout_sec` | `25` | Seconds to wait for a managed hub to become ready before reporting it unreachable (`retryable`). |
+
+- **At most one managed hub per machine**: `hub-boot.lock` serialises concurrent cold-starts (a loser waits on the winner) and `managed-hub.json` records the live `{ pid, url, profile, started_at }`, so a second MCP server discovers it instead of spawning a rival.
+- **Pinned routes**: once resolved, a job and its persistent-session follow-up turns stay on that hub URL. Re-resolution is deliberately skipped — a session never migrates mid-life.
+- **Draining guard**: a hub that has begun shutting down answers `503` with `code: "HUB_SHUTTING_DOWN"`; the client retries through that code and re-resolves once the hub exits.
+- **Read-only means read-only**: `dsh_worker_status` / `dsh_worker_result` / `dsh_worker_config` / `dsh_worker_probe` always resolve with `allowAutoStart: false`, so inspecting configuration can never boot a `dsh web` process.
 
 #### Environment Variables
 

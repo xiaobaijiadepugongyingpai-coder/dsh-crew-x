@@ -11,6 +11,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.4.0] - 2026-12-09
+
+### 🌐 Managed Headless Web Hub & Orthogonal Routing
+
+- **Five routing settings in `GLOBAL_CONFIG_DEFAULTS`**: `hub_target` (`"auto" | "desktop" | "web"`), `hub_auto_start`, `hub_idle_shutdown_sec`, `hub_profile` and `hub_boot_timeout_sec` are read from `~/.config/dsh-crew/config.json` and overridable per session through `dsh_worker_config`. `hub_target` names the KIND of hub wanted — `auto` follows the DSH Desktop discovery record first and then a managed web hub, `desktop` pins the Desktop / manual record and never auto-starts anything, `web` uses a managed or manual web hub only.
+- **Global singleton fence + on-disk leases**: a managed hub is created at most once per machine. A `hub-boot.lock` boot lease serialises concurrent cold-starts (a loser waits on the winner instead of racing it into a second `dsh web`), and `managed-hub.json` records the live `{ pid, url, profile, started_at }` so any later caller — including another MCP server process — discovers the running hub instead of spawning a rival.
+- **Deterministic idle shutdown**: an auto-started managed hub shuts itself down after `hub_idle_shutdown_sec` idle seconds (default `300`, `0` disables), counted only while `activeWaiters`, `runningJobs` and `activePersistentSessions` are all empty. A hub is therefore never reaped mid-dispatch, mid-long-poll, or while a persistent session still holds context.
+- **`503 HUB_SHUTTING_DOWN` draining guard**: a hub that has begun shutting down answers `503` with `code: "HUB_SHUTTING_DOWN"` instead of dropping connections. The client recognises that code (`isHubShuttingDownError`) and retries through `withDrainingRetry`, re-resolving the route after the hub exits, so a draining hub is a re-arm rather than a lost round.
+- **Per-job / per-session URL pinning**: once a dispatch resolves a hub, the job and its follow-up turns are pinned to that hub's URL. Re-resolution is deliberately skipped for a pinned session — a persistent session can never migrate between hubs mid-life, and a jump to a hub that never heard of the session would fail with `unknown session`.
+- **Read-only zero-auto-start guarantee**: `hub_target` / `hub_profile` / `hub_boot_timeout_sec` only describe where a hub is looked for. Every read-only tool (`dsh_worker_status`, `dsh_worker_result`, `dsh_worker_config`, `dsh_worker_probe`) resolves with `allowAutoStart: false`, so inspecting configuration can never boot a `dsh web` process. Only the dispatch path may cold-start one, and only while `hub_auto_start` is `true`.
+- **`dsh-watch.mjs --hub-url`**: the watcher accepts `--hub-url <url>` to pin a follow-up watch to the hub that owns the job (loopback-validated). `watch_cmd` and `next_watch_cmd` carry the flag automatically when the dispatch was routed to a non-default hub, so a re-arm never drifts to another instance.
+
+### 🪟 Windows `auto` Permission ACL + `approval/asked` Fallback Fix
+
+- **`approval/asked` no longer aborts the ACL degradation** (`src/hub/index.mjs`): previously, on Windows with `permission: "auto"`, a tool failing with `SetNamedSecurityInfoW failed (Win32 5)` recorded the ACL failure but the model's very next move — an `approval/asked` escalation to `danger-full-access` — hit the `on_approval: "abort"` fast path, settled the job as `approval_required` and set `_aborting`. `runAttempt` / `runPersistentAttempt` then saw `job.settled || job._aborting` and returned `{ aclFailed: false }`, so `createTempWorktree` degradation never ran and the task died for good. One narrow exception now applies: when the attempt may still degrade AND an ACL failure is on record, an `approval/asked` cancels only THIS attempt (`_aclDegrading`) so the runner can move the work onto a temporary git worktree. Every other shape keeps the exact fail-closed `approval_required` behaviour, including the second attempt after a degrade (no retry loop).
+
+### ⚙️ Settings UI — Managed Headless Web Hub & Routing
+
+- **New runtime configuration card** (`src/client/index.tsx`): a bilingual (zh / en) "Headless Web Hub & Routing" / "无头 Web Hub 托管与路由" card under the runtime group exposes all five settings — `hub_target` as a select with the three behaviours spelled out, `hub_auto_start` as a checkbox (checked unless explicitly `false`, matching the `true` default), `hub_idle_shutdown_sec` as a numeric field validated to `0..86400` with an explicit "0 disables idle shutdown" hint, `hub_profile` as a non-empty trimmed text field, and `hub_boot_timeout_sec` validated to `1..120`. Each numeric / text draft is validated on blur or Enter with an inline error, Escape reverts, and every save goes through `applyPatch` / `field` so the existing `configSaveChainRef` serialisation (save/probe race protection) is preserved.
+
+---
+
 ## [0.3.1] - 2026-12-06
 
 ### 🪟 Windows Compatibility & Spawn Safety

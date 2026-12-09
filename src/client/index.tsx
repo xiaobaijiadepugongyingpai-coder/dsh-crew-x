@@ -256,6 +256,23 @@ const COPY = {
     sessionCloseErrorDismiss: '知道了',
     sessionTagTip: (id: string, turn: any) => `持久会话 ${id} 的第 ${turn} 轮`,
     sessionGroupTurns: (n: number) => `${n} 轮`,
+    // Managed headless web hub & orthogonal routing (v0.4.0 Batch 4)
+    cardHub: { t: '无头 Web Hub 托管与路由', d: '选择派发先找哪一类 Hub：「auto」先看 DSH Desktop 的发现记录，找不到再按需拉起托管的 Web Hub；「desktop」只用 Desktop / 手动起的 Hub，永不自动启动；「web」只用托管 / 手动起的 Web Hub。下面其余项只影响「按需自动拉起托管 Web Hub」这一个动作。' },
+    hubTarget: 'Hub 目标',
+    hubTargetDesc: { auto: 'auto · 先 Desktop，再托管 Web', desktop: 'desktop · 仅 Desktop / 手动，不自动启动', web: 'web · 仅托管 / 手动 Web Hub' },
+    hubTargetHint: '只决定"去哪里找 Hub"，不会启动任何东西；查询类工具永远传 allowAutoStart=false。',
+    hubAutoStart: '允许按需自动启动托管 Hub',
+    hubAutoStartHint: 'hub_auto_start：派发时若没有可达 Hub，允许冷启一个托管的 `dsh --profile <hub_profile> web`；关闭后只使用已运行的 Hub（auto 模式下会自动退化为 standalone）。',
+    hubIdleShutdown: '空闲自动关停（秒，0 = 关闭）',
+    hubIdleShutdownHint: 'hub_idle_shutdown_sec：被自动拉起的托管 Hub 在没有活跃等待者、运行中任务与活跃持久会话时，空闲超过该秒数会自行退出；填 0 表示永不自动关停。',
+    hubIdleInvalid: (min: number, max: number) => `请输入 ${min}..${max} 之间的整数秒数（0 = 关闭）`,
+    hubProfile: 'Hub Profile',
+    hubProfileHint: 'hub_profile：自动拉起托管 Hub 时传给 DSH 的 profile 名（`dsh --profile <name> web`）。留空无效。',
+    hubProfileEmpty: '⚠ Profile 名不能为空',
+    hubBootTimeout: '启动等待上限（秒，1..120）',
+    hubBootTimeoutHint: 'hub_boot_timeout_sec：等待托管 Hub 就绪的最长秒数，超时按「Hub 不可达」处理（retryable）。',
+    hubBootInvalid: (min: number, max: number) => `请输入 ${min}..${max} 之间的整数秒数`,
+    hubPinningHint: '路由一旦确定，单个任务 / 持久会话会钉在同一个 Hub 上（后续轮次不会改路由）；自动拉起的 Hub 关停中会返回 503 HUB_SHUTTING_DOWN，客户端自动重试。',
   },
   en: {
     label: 'DSH Crew X',
@@ -413,6 +430,23 @@ const COPY = {
     sessionCloseErrorDismiss: 'Dismiss',
     sessionTagTip: (id: string, turn: any) => `Turn ${turn} of persistent session ${id}`,
     sessionGroupTurns: (n: number) => `${n} turn${n === 1 ? '' : 's'}`,
+    // Managed headless web hub & orthogonal routing (v0.4.0 Batch 4)
+    cardHub: { t: 'Headless Web Hub & Routing', d: 'Which kind of hub a dispatch looks for: "auto" follows the DSH Desktop discovery record first and falls back to starting a managed web hub; "desktop" uses the Desktop / manual hub only and never auto-starts one; "web" uses a managed or manual web hub only. The other fields below only affect that one action — cold-starting a managed web hub.' },
+    hubTarget: 'Hub target',
+    hubTargetDesc: { auto: 'auto · Desktop first, then managed web', desktop: 'desktop · desktop / manual only, never auto-starts', web: 'web · managed / manual web hub only' },
+    hubTargetHint: 'Chooses where a hub is LOOKED FOR; it never starts anything — read-only tools always pass allowAutoStart=false.',
+    hubAutoStart: 'Allow on-demand managed hub start',
+    hubAutoStartHint: 'hub_auto_start: when a dispatch finds no reachable hub, allow cold-starting a managed `dsh --profile <hub_profile> web`; while off, only an already-running hub is used (auto mode degrades to standalone).',
+    hubIdleShutdown: 'Idle shutdown (seconds, 0 = off)',
+    hubIdleShutdownHint: 'hub_idle_shutdown_sec: an auto-started managed hub shuts itself down after this many idle seconds, counted only while it has no active waiters, no running jobs and no active persistent sessions. 0 disables idle shutdown.',
+    hubIdleInvalid: (min: number, max: number) => `Enter a whole number of seconds between ${min} and ${max} (0 = off)`,
+    hubProfile: 'Hub profile',
+    hubProfileHint: 'hub_profile: the DSH profile passed to `dsh --profile <name> web` when auto-starting a managed hub. Must not be empty.',
+    hubProfileEmpty: '⚠ Profile name must not be empty',
+    hubBootTimeout: 'Boot timeout (seconds, 1..120)',
+    hubBootTimeoutHint: 'hub_boot_timeout_sec: how long to wait for an auto-started managed hub to become ready before reporting it as unreachable (retryable).',
+    hubBootInvalid: (min: number, max: number) => `Enter a whole number of seconds between ${min} and ${max}`,
+    hubPinningHint: 'Once resolved, a job / persistent session stays pinned to that hub (later turns never re-route); a managed hub that is draining answers 503 HUB_SHUTTING_DOWN and the client retries.',
   },
 };
 
@@ -549,6 +583,19 @@ function WorkersPanel({ ctx }: { ctx: any }) {
   // the saved config value.
   const [idleMinutesDraft, setIdleMinutesDraft] = useState<string | null>(null);
   const [idleMinutesError, setIdleMinutesError] = useState('');
+
+  // Managed web hub routing (v0.4.0 Batch 4). Three drafts, one per numeric/text
+  // field: an out-of-range value is refused on commit instead of being written to
+  // the config file. null = follow the saved value.
+  //   hubIdleDraft     hub_idle_shutdown_sec   integer 0..86400 (0 disables)
+  //   hubProfileDraft  hub_profile             trimmed non-empty string
+  //   hubBootDraft     hub_boot_timeout_sec    integer 1..120
+  const [hubIdleDraft, setHubIdleDraft] = useState<string | null>(null);
+  const [hubIdleError, setHubIdleError] = useState('');
+  const [hubProfileDraft, setHubProfileDraft] = useState<string | null>(null);
+  const [hubProfileError, setHubProfileError] = useState('');
+  const [hubBootDraft, setHubBootDraft] = useState<string | null>(null);
+  const [hubBootError, setHubBootError] = useState('');
 
   const [jobsLoaded, setJobsLoaded] = useState(false); // first OK snapshot arrived
   const [hoverTask, setHoverTask] = useState<{ id: string; text: string; right: number; top: number; bottom: number; flip: boolean } | null>(null);
@@ -796,6 +843,75 @@ function WorkersPanel({ ctx }: { ctx: any }) {
     if (n === idleMinutesSaved) return;
     setConfig((c: any) => ({ ...c, persistent_session_idle_timeout_minutes: n }));
     applyPatch({ persistent_session_idle_timeout_minutes: n });
+  };
+
+  // --- managed headless web hub & routing (v0.4.0) -------------------------
+  /** `hub_idle_shutdown_sec` bounds the hub clamps to; anything else is refused here. */
+  const HUB_IDLE_MIN = 0;
+  const HUB_IDLE_MAX = 86400;
+  const hubIdleSaved = (() => {
+    const raw = config?.hub_idle_shutdown_sec;
+    if (raw === null || raw === undefined || raw === '') return 300;
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : 300;
+  })();
+  const commitHubIdle = () => {
+    if (hubIdleDraft === null) return;
+    const raw = hubIdleDraft.trim();
+    setHubIdleDraft(null);
+    if (raw === '') { setHubIdleError(''); return; } // empty draft = revert
+    const n = Number(raw);
+    if (!Number.isInteger(n) || n < HUB_IDLE_MIN || n > HUB_IDLE_MAX) {
+      setHubIdleError(copy.hubIdleInvalid(HUB_IDLE_MIN, HUB_IDLE_MAX));
+      return;
+    }
+    setHubIdleError('');
+    if (n === hubIdleSaved) return;
+    setConfig((c: any) => ({ ...c, hub_idle_shutdown_sec: n }));
+    applyPatch({ hub_idle_shutdown_sec: n });
+  };
+
+  /** `hub_boot_timeout_sec` window (the schema's 1..120); refused here when outside it. */
+  const HUB_BOOT_MIN = 1;
+  const HUB_BOOT_MAX = 120;
+  const hubBootSaved = (() => {
+    const raw = config?.hub_boot_timeout_sec;
+    if (raw === null || raw === undefined || raw === '') return 25;
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : 25;
+  })();
+  const commitHubBoot = () => {
+    if (hubBootDraft === null) return;
+    const raw = hubBootDraft.trim();
+    setHubBootDraft(null);
+    if (raw === '') { setHubBootError(''); return; }
+    const n = Number(raw);
+    if (!Number.isInteger(n) || n < HUB_BOOT_MIN || n > HUB_BOOT_MAX) {
+      setHubBootError(copy.hubBootInvalid(HUB_BOOT_MIN, HUB_BOOT_MAX));
+      return;
+    }
+    setHubBootError('');
+    if (n === hubBootSaved) return;
+    setConfig((c: any) => ({ ...c, hub_boot_timeout_sec: n }));
+    applyPatch({ hub_boot_timeout_sec: n });
+  };
+
+  /** `hub_profile` is a `dsh --profile <name>` argument: empty is not a legal value. */
+  const hubProfileSaved = typeof config?.hub_profile === 'string' && config.hub_profile.trim() !== ''
+    ? config.hub_profile
+    : 'web';
+  const commitHubProfile = () => {
+    if (hubProfileDraft === null) return;
+    const trimmed = hubProfileDraft.trim();
+    setHubProfileDraft(null);
+    if (trimmed === '') {
+      setHubProfileError(copy.hubProfileEmpty);
+      return;
+    }
+    setHubProfileError('');
+    if (trimmed === hubProfileSaved) return;
+    setConfig((c: any) => ({ ...c, hub_profile: trimmed }));
+    applyPatch({ hub_profile: trimmed });
   };
 
   const refreshProviders = useCallback(async () => {
@@ -1495,6 +1611,7 @@ function WorkersPanel({ ctx }: { ctx: any }) {
           </label>
         </>), false)}
 
+        <div style={S.group}>{copy.groupRuntime}</div>
         {block(copy.cardRuntime, (<>
           <div style={S.blockGrid}>
             <label style={S.field}><span style={S.fieldLabel}>{copy.mode}</span>
@@ -1513,6 +1630,66 @@ function WorkersPanel({ ctx }: { ctx: any }) {
           <div style={{ fontSize: 11.5, opacity: 0.55 }}>
             {copy.hubDiscoveryHint(typeof window !== 'undefined' && window.location?.origin ? window.location.origin : 'http://127.0.0.1')}
           </div>
+        </>), false)}
+
+        {block(copy.cardHub, (<>
+          <div style={S.blockGrid}>
+            <label style={S.field} title={copy.hubTargetHint}>
+              <span style={S.fieldLabel}>{copy.hubTarget}</span>
+              <CustomSelect value={config.hub_target ?? 'auto'} onChange={(v) => field('hub_target', v)}
+                options={(['auto', 'desktop', 'web'] as const).map((t) => ({ value: t, label: copy.hubTargetDesc[t] }))} />
+            </label>
+            <label style={{ ...S.field, flexDirection: 'row' as const, alignItems: 'center', gap: 6, paddingBottom: 5 }} title={copy.hubAutoStartHint}>
+              <input type="checkbox" checked={config.hub_auto_start !== false}
+                onChange={(e) => field('hub_auto_start', e.target.checked)} />
+              <span style={{ fontSize: 12 }}>{copy.hubAutoStart}</span>
+            </label>
+            <label style={S.field} title={copy.hubIdleShutdownHint}>
+              <span style={S.fieldLabel}>{copy.hubIdleShutdown}</span>
+              <input style={{ ...S.input, width: '100%', boxSizing: 'border-box' as const, ...S.mono }}
+                type="number" min={HUB_IDLE_MIN} max={HUB_IDLE_MAX} step={1}
+                value={hubIdleDraft ?? String(hubIdleSaved)}
+                onChange={(e) => { setHubIdleDraft(e.target.value); setHubIdleError(''); }}
+                onBlur={commitHubIdle}
+                onKeyDown={(e: any) => {
+                  if (e.key === 'Enter') { e.preventDefault(); e.currentTarget.blur(); }
+                  if (e.key === 'Escape') { e.preventDefault(); setHubIdleDraft(null); setHubIdleError(''); }
+                }} />
+              {hubIdleError !== '' && (
+                <span style={{ fontSize: 11.5, color: '#f85149' }}>{hubIdleError}</span>
+              )}
+            </label>
+            <label style={S.field} title={copy.hubBootTimeoutHint}>
+              <span style={S.fieldLabel}>{copy.hubBootTimeout}</span>
+              <input style={{ ...S.input, width: '100%', boxSizing: 'border-box' as const, ...S.mono }}
+                type="number" min={HUB_BOOT_MIN} max={HUB_BOOT_MAX} step={1}
+                value={hubBootDraft ?? String(hubBootSaved)}
+                onChange={(e) => { setHubBootDraft(e.target.value); setHubBootError(''); }}
+                onBlur={commitHubBoot}
+                onKeyDown={(e: any) => {
+                  if (e.key === 'Enter') { e.preventDefault(); e.currentTarget.blur(); }
+                  if (e.key === 'Escape') { e.preventDefault(); setHubBootDraft(null); setHubBootError(''); }
+                }} />
+              {hubBootError !== '' && (
+                <span style={{ fontSize: 11.5, color: '#f85149' }}>{hubBootError}</span>
+              )}
+            </label>
+          </div>
+          <label style={S.field} title={copy.hubProfileHint}>
+            <span style={S.fieldLabel}>{copy.hubProfile}</span>
+            <input style={{ ...S.input, width: '100%', boxSizing: 'border-box' as const, ...S.mono }}
+              value={hubProfileDraft ?? hubProfileSaved} placeholder="web"
+              onChange={(e) => { setHubProfileDraft(e.target.value); setHubProfileError(''); }}
+              onBlur={commitHubProfile}
+              onKeyDown={(e: any) => {
+                if (e.key === 'Enter') { e.preventDefault(); e.currentTarget.blur(); }
+                if (e.key === 'Escape') { e.preventDefault(); setHubProfileDraft(null); setHubProfileError(''); }
+              }} />
+            {hubProfileError !== '' && (
+              <span style={{ fontSize: 11.5, color: '#f85149' }}>{hubProfileError}</span>
+            )}
+          </label>
+          <div style={{ fontSize: 11.5, opacity: 0.55 }}>{copy.hubPinningHint}</div>
         </>), false)}
 
         <div style={S.group}>{copy.groupMultimodal}</div>
