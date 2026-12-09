@@ -26,6 +26,14 @@
 // Exit codes: 0 = settled (or partially settled + missing), 2 = deadline,
 // 1 = bad CLI arguments / every requested id missing / hub unreachable.
 //
+// Transport (v0.4.0): `--hub-url <url>` PINS the watcher to the hub that
+// accepted the jobs. Discovery keeps moving while a batch runs (DSH Desktop
+// opens and publishes an ephemeral port, a managed hub drains and a new one
+// starts), so an unpinned watcher can read another hub's job list and report
+// perfectly healthy jobs as "missing". The orchestrator therefore stamps
+// `--hub-url` into every watch_cmd and into `next_watch_cmd`, and the value is
+// validated with the same loopback rule the hub discovery file uses.
+//
 // The hub client (`hub.waitJobs` / `hub.get(id, 0)`) is the same one the MCP
 // server uses. A 404 from `/jobs/wait` means "old hub" and latches the legacy
 // fallback; a 404 from `/jobs/:id` means "no such job", reported as the
@@ -35,6 +43,7 @@ import { pathToFileURL, fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { hub } from '../src/hub-client.mjs';
+import { normalizeLoopbackHubUrl } from '../src/hub-discovery.mjs';
 
 /** Exit-code contract, exported so tests and callers share one source. */
 export const EXIT_CODES = Object.freeze({ settled: 0, unreachable: 1, badArgs: 1, deadline: 2 });
@@ -78,6 +87,9 @@ const ERROR_CLIP_CHARS = 120;
  * accepts `0 <= sec <= 30`; `--poll` is clamped to 1..30 s. `DSH_WATCH_POLL_MS`
  * (positive integer milliseconds) overrides the interval so unit tests can run
  * a whole watch in tens of ms.
+ * `--hub-url` pins the watch to one hub base URL; it must survive
+ * `normalizeLoopbackHubUrl` (loopback http(s) with an explicit port), else the
+ * whole invocation is `bad_args`. Omitted means "use dynamic discovery".
  */
 export function parseWatchArgs(argv = [], env = process.env) {
   const list = Array.isArray(argv) ? argv : [];
@@ -164,6 +176,16 @@ export function parseWatchArgs(argv = [], env = process.env) {
     else setError('invalid --mode');
   }
 
+  // A pinned hub must be a loopback http(s) base: the value ends up in a shell
+  // command line (`next_watch_cmd`) and in an outbound request, so garbage is
+  // refused here rather than surfacing as a confusing "unreachable" later.
+  let hubUrl = null;
+  if (values.has('--hub-url')) {
+    const normalized = normalizeLoopbackHubUrl(String(values.get('--hub-url')));
+    if (normalized === null) setError('invalid --hub-url');
+    else hubUrl = normalized;
+  }
+
   let pollMs = Math.round(pollSec * 1000);
   // `DSH_WATCH_POLL_MS` (positive integer milliseconds) takes priority over
   // `--poll` so unit tests can drive a whole watch at a 10–20 ms cadence
@@ -188,13 +210,14 @@ export function parseWatchArgs(argv = [], env = process.env) {
     deadlineSec,
     pollSec,
     pollMs,
+    hubUrl,
     scriptPath: scriptPathForCli(),
   };
   if (error !== null) return withAliases({ ok: false, r: 'bad_args', error, ...base });
   return withAliases({ ok: true, ...base });
 }
 
-const KNOWN_OPTIONS = new Set(['--job', '--deadline', '--poll', '--mode', '--coalesce']);
+const KNOWN_OPTIONS = new Set(['--job', '--deadline', '--poll', '--mode', '--coalesce', '--hub-url']);
 
 /** The absolute path of THIS script, as `node <path>` would re-invoke it. */
 function scriptPathForCli() {
@@ -221,8 +244,9 @@ function scriptPathForCli() {
  * Wait until the settle condition (mode any/all) or a stop condition (deadline,
  * every id missing, hub unreachable) holds. Never writes to stdout.
  *
- * Injected for tests: `hub` (an object exposing `waitJobs` and/or `get`), `sleep`,
- * `now`, `pollMs`, `coalesceMs`, `deadlineMs`, `scriptPath`.
+ * Injected for tests: `hub` (an object exposing `waitJobs` and/or `get`), `hubUrl`
+ * (pin to one hub base), `sleep`, `now`, `pollMs`, `coalesceMs`, `deadlineMs`,
+ * `scriptPath`.
  *
  * @returns {Promise<{ok:boolean,
  *   r:'settled'|'deadline'|'missing'|'unreachable'|'bad_args',
@@ -238,8 +262,15 @@ export async function runWatch(options = {}) {
   );
   if (ids.length === 0) return { ok: false, r: 'bad_args', e: 'missing --job' };
 
+  // A bad pin is an argument error, like a missing --job: the caller asked for
+  // something this watcher cannot do, so it must not quietly watch a hub the
+  // caller did not name.
+  const wantHubUrl = opts.hubUrl !== undefined && opts.hubUrl !== null && String(opts.hubUrl).trim() !== '';
+  const normalizedHubUrl = wantHubUrl ? normalizeLoopbackHubUrl(String(opts.hubUrl)) : null;
+  if (wantHubUrl && normalizedHubUrl === null) return { ok: false, r: 'bad_args', e: 'invalid --hub-url' };
+
   const mode = normalizeMode(opts.mode);
-  const client = resolveClient(opts.hub);
+  const client = resolveClient(opts.hub, normalizedHubUrl);
   const sleep = typeof opts.sleep === 'function' ? opts.sleep : (ms) => delay(ms);
   const now = typeof opts.now === 'function' ? opts.now : () => Date.now();
   const deadlineMs = resolveDeadlineMs(opts);
@@ -284,6 +315,7 @@ export async function runWatch(options = {}) {
         mode,
         coalesceSec: coalesceMs / 1000,
         deadlineSec: Number.isFinite(deadlineMs) ? deadlineMs / 1000 : 0,
+        hubUrl: normalizedHubUrl,
         scriptPath,
       });
     }
@@ -576,7 +608,7 @@ function leanRecord(rec) {
 }
 
 /** The ready-to-run command that continues watching exactly `ids`. */
-function buildNextWatchCmd({ ids, mode, coalesceSec, deadlineSec, scriptPath }) {
+function buildNextWatchCmd({ ids, mode, coalesceSec, deadlineSec, hubUrl, scriptPath }) {
   const parts = [
     'node',
     quoteForShell(scriptPath),
@@ -585,6 +617,9 @@ function buildNextWatchCmd({ ids, mode, coalesceSec, deadlineSec, scriptPath }) 
     '--coalesce', String(coalesceSec),
     '--deadline', String(deadlineSec),
   ];
+  // Carry the pin forward: the relayed watch must stay on the SAME hub, or it
+  // would read another hub's job list and report live jobs as missing.
+  if (typeof hubUrl === 'string' && hubUrl !== '') parts.push('--hub-url', quoteForShell(hubUrl));
   return parts.join(' ');
 }
 
@@ -613,6 +648,7 @@ async function main() {
     coalesceMs: parsed.coalesceMs,
     deadlineSec: parsed.deadlineSec,
     pollMs: parsed.pollMs,
+    hubUrl: parsed.hubUrl,
     scriptPath: parsed.scriptPath,
   });
 
@@ -736,10 +772,24 @@ function normalizeMode(mode) {
   return String(mode ?? '').trim().toLowerCase() === 'any' ? 'any' : 'all';
 }
 
-function resolveClient(injected) {
-  if (!injected) return hub;
-  if (typeof injected.get === 'function' || typeof injected.waitJobs === 'function') return injected;
-  if (injected.hub && (typeof injected.hub.get === 'function' || typeof injected.hub.waitJobs === 'function')) return injected.hub;
+/**
+ * Which client should carry the watch?
+ *
+ * Order matters, and is the documented contract:
+ *   1. An injected client wins outright (tests pass a double, and a caller that
+ *      already holds a client knows better than a URL string does).
+ *   2. Otherwise an explicit `--hub-url` PINS the watch through
+ *      `hub.forBase(url)` — no discovery, no candidate probing, no failover.
+ *   3. Otherwise the shared dynamic client follows discovery as it always has.
+ */
+function resolveClient(injected, pinnedUrl) {
+  if (injected) {
+    if (typeof injected.get === 'function' || typeof injected.waitJobs === 'function') return injected;
+    if (injected.hub && (typeof injected.hub.get === 'function' || typeof injected.hub.waitJobs === 'function')) return injected.hub;
+  }
+  if (typeof pinnedUrl === 'string' && pinnedUrl !== '' && typeof hub.forBase === 'function') {
+    return hub.forBase(pinnedUrl);
+  }
   return hub;
 }
 

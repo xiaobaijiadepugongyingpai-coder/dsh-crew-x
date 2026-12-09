@@ -380,7 +380,12 @@ test('a read-only batch may overlap one cwd and one HTTP batch is used', async (
         assert.equal(spec.permission, 'read-only');
         assert.match(spec.cwd, /swarm-ro/);
       }
-      assert.match(r.payload.watch_cmd, /dsh-watch\.mjs --job hub-1-swarm,hub-2-swarm --mode any --coalesce 0 --deadline 0$/);
+      // v0.4.0: an all-hub batch pins the watcher to the hub that accepted it,
+      // so `watch_cmd` carries a trailing `--hub-url <hub>`.
+      assert.match(
+        r.payload.watch_cmd,
+        /dsh-watch\.mjs --job hub-1-swarm,hub-2-swarm --mode any --coalesce 0 --deadline 0 --hub-url http:\/\/127\.0\.0\.1:\d+$/,
+      );
     });
   } finally {
     rmSync(cwd, { recursive: true, force: true });

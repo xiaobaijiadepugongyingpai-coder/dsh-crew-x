@@ -125,6 +125,12 @@ function makeStubHub({ spawnResponse, turnResponse, closeResponse } = {}) {
  *
  * `env` is layered over the isolated-home default so a test can point the
  * server at a stub hub, or at nothing at all.
+ *
+ * v0.4.0: the server may now COLD-START a managed web hub when `hub_auto_start`
+ * is on and nothing is reachable. That is the right production behaviour and
+ * exactly what a unit test must never do, so the "no hub at all" cases pin
+ * DSHPLUGIN_CREW_HUB at a closed port (an explicit override is exclusive: it
+ * never falls through to a launch) instead of leaving resolution unconstrained.
  */
 async function startServer({ env = {}, stubPort } = {}) {
   const child = spawn(process.execPath, [join(ROOT, 'src', 'server.mjs')], {
@@ -133,7 +139,8 @@ async function startServer({ env = {}, stubPort } = {}) {
       ...process.env,
       HOME: ISOLATED_HOME,
       USERPROFILE: ISOLATED_HOME,
-      ...(stubPort ? { DSHPLUGIN_CREW_HUB: `http://127.0.0.1:${stubPort}` } : {}),
+      // Port 1 is never a DSH hub, and an explicit pin suppresses auto-start.
+      DSHPLUGIN_CREW_HUB: `http://127.0.0.1:${stubPort ?? 1}`,
       ...env,
     },
     stdio: ['pipe', 'pipe', 'pipe'],

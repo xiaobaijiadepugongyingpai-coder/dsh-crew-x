@@ -738,6 +738,10 @@ test('MCP server exposes permission & preset schemas and enforces ceiling/concur
       HOME: ISOLATED_HOME,
       USERPROFILE: ISOLATED_HOME,
       DSH_CREW_MAX_PERMISSION: 'read-only',
+      // v0.4.0: resolution may cold-start a managed hub on the dispatch path.
+      // This test never wants one, and an explicit pin is exclusive (it never
+      // falls through to a launch), so point it at a port nothing listens on.
+      DSHPLUGIN_CREW_HUB: 'http://127.0.0.1:1',
     },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
@@ -817,8 +821,8 @@ test('server dispatches always cap child maxPermission to perm.childMaxPermissio
   // All Hub single/batch and Standalone dispatch sites consume one shared
   // payload/adapter; that shared construction must cap the child permission.
   assert.ok(serverSource.includes('maxPermission: perm.childMaxPermission'));
-  assert.ok(serverSource.includes('hub.spawnBatch(prepared.map((item) => hubPayload(item)))'));
-  assert.ok(serverSource.includes('hub.spawn(hubPayload(item))'));
+  assert.ok(serverSource.includes('client.spawnBatch(prepared.map((item) => hubPayload(item)))'));
+  assert.ok(serverSource.includes('client.spawn(hubPayload(item))'));
   assert.ok(serverSource.includes('const startLocalJob = async (item) =>'));
 
   let receivedPayload = null;

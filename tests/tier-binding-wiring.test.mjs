@@ -22,8 +22,12 @@ test('the shared hub and batch payload carries the validated tier binding', () =
   assert.ok(server.includes('binding = bindingForTier(tier)'));
   assert.ok(server.includes('isBindingAllowed(binding, globalConfig)'));
   assert.ok(server.includes('...item.binding,'));
-  assert.ok(server.includes('hub.spawnBatch(prepared.map((item) => hubPayload(item)))'));
-  assert.ok(server.includes('hub.spawn(hubPayload(item))'));
+  // v0.4.0 routes every dispatch through the hub this call resolved, so the
+  // spawn sites take the PINNED client rather than the dynamic singleton — but
+  // the payload builder is still the one shared shape (`hubPayload(item)`).
+  assert.ok(server.includes('client.spawnBatch(prepared.map((item) => hubPayload(item)))'));
+  assert.ok(server.includes('client.spawn(hubPayload(item))'));
+  assert.ok(server.includes('const hubPayload = (item'));
 });
 
 test('standalone dispatch carries the same validated binding', () => {

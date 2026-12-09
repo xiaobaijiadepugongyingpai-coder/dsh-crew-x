@@ -4,7 +4,13 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { startJob, waitJob, cancelJob, listJobs, getJob, jobView } from './jobs.mjs';
-import { hubAvailable, hub, getActiveHubUrl, redactHubUrl } from './hub-client.mjs';
+import {
+  hub,
+  getActiveHubUrl,
+  redactHubUrl,
+  resolveHubTarget,
+  withDrainingRetry,
+} from './hub-client.mjs';
 import { startCliJob } from './cli-workers.mjs';
 import { listProfiles, resolveProfile } from './worker-profiles.mjs';
 import { readInheritedOrigin, extendOrigin, DEFAULT_ORIGIN_DEPTH_LIMIT } from './origin-guard.mjs';
@@ -82,6 +88,18 @@ function buildSessionConfig(base, overrides) {
     pro_model: base.pro_model ?? '',
     // WPC9: max worker→worker nesting depth before a dispatch is refused.
     origin_depth_limit: base.origin_depth_limit ?? DEFAULT_ORIGIN_DEPTH_LIMIT,
+    // ---------- hub routing (v0.4.0) ----------
+    // WHERE a dispatch looks for a hub, and whether it may cold-start one.
+    // `hub_target` names the KIND of hub wanted ('auto' = Desktop first, then a
+    // managed web hub; 'desktop' = never a managed hub and never an auto-start;
+    // 'web' = managed/manual web hubs only). `hub_auto_start` is the permission
+    // bit: read-only tools always pass allowAutoStart:false regardless, so
+    // inspecting configuration can never spawn a `dsh web` process.
+    hub_target: base.hub_target ?? 'auto',
+    hub_auto_start: base.hub_auto_start ?? true,
+    hub_idle_shutdown_sec: base.hub_idle_shutdown_sec ?? 300,
+    hub_profile: base.hub_profile ?? 'web',
+    hub_boot_timeout_sec: base.hub_boot_timeout_sec ?? 25,
     // Opt-in persistent DSH sessions (hub mode only). Off unless the global
     // config turns it on, so an existing install keeps its one-shot behaviour.
     persistent_sessions: base.persistent_sessions ?? false,
@@ -210,6 +228,75 @@ const depthLimitNow = () => sessionConfig.origin_depth_limit ?? DEFAULT_ORIGIN_D
 const hubOrigins = new Map();
 const hubDispatchMeta = new Map();
 
+// ---------- v0.4.0: hub route pinning ----------
+//
+// A job (or persistent session) belongs to the hub that ACCEPTED it. Discovery
+// keeps moving while a session lives — DSH Desktop opens and publishes an
+// ephemeral port, a managed web hub drains and a fresh one starts — so every
+// later read has to be pinned to the original hub instead of following whichever
+// base discovery names now. These two maps are that pin, and they are bounded:
+// a long-lived MCP server can otherwise accumulate an entry per job forever.
+const MAX_ROUTE_ENTRIES = 2000;
+const hubJobRoutes = new Map();     // jobId -> { url, kind }
+const hubSessionRoutes = new Map(); // sessionId -> { url, kind }
+
+/** Record (or refresh) the hub a job came from. Oldest entry evicted at the cap. */
+function recordJobRoute(jobId, hubInfo) {
+  if (typeof jobId !== 'string' || jobId === '') return;
+  if (!hubInfo || typeof hubInfo.url !== 'string' || hubInfo.url === '') return;
+  if (hubJobRoutes.size >= MAX_ROUTE_ENTRIES && !hubJobRoutes.has(jobId)) {
+    const oldest = hubJobRoutes.keys().next().value;
+    if (oldest !== undefined) hubJobRoutes.delete(oldest);
+  }
+  hubJobRoutes.set(jobId, { url: hubInfo.url, kind: hubInfo.kind ?? null });
+}
+
+/** Record (or refresh) the hub a persistent session lives on. */
+function recordSessionRoute(sessionId, hubInfo) {
+  if (typeof sessionId !== 'string' || sessionId === '') return;
+  if (!hubInfo || typeof hubInfo.url !== 'string' || hubInfo.url === '') return;
+  if (hubSessionRoutes.size >= MAX_ROUTE_ENTRIES && !hubSessionRoutes.has(sessionId)) {
+    const oldest = hubSessionRoutes.keys().next().value;
+    if (oldest !== undefined) hubSessionRoutes.delete(oldest);
+  }
+  hubSessionRoutes.set(sessionId, { url: hubInfo.url, kind: hubInfo.kind ?? null });
+}
+
+/**
+ * The `resolveHubTarget` options this session's config implies.
+ *
+ * `allowAutoStart` is a per-CALL decision, never a config one: only a dispatch
+ * that genuinely needs a hub to run work may spawn one. Read-only / control
+ * tools pass `false`, so asking for configuration can never cold-start a hub.
+ */
+function resolveHubOptions(allowAutoStart) {
+  return {
+    target: sessionConfig.hub_target,
+    autoStart: sessionConfig.hub_auto_start,
+    profile: sessionConfig.hub_profile,
+    bootTimeoutSec: sessionConfig.hub_boot_timeout_sec,
+    idleShutdownSec: sessionConfig.hub_idle_shutdown_sec,
+    allowAutoStart,
+  };
+}
+
+/**
+ * The client for a job's OWN hub, falling back to a freshly resolved one.
+ *
+ * Used by the read/control tools, which must NEVER auto-start anything: an
+ * unresolvable hub falls back to the dynamic client (`hub`) exactly as before,
+ * so those tools keep their documented "hub not reachable" answers.
+ *
+ * @returns {Promise<{client: object, url: string|null, resolved: object|null}>}
+ */
+async function pinnedJobClient(jobId) {
+  const pinnedUrl = hubJobRoutes.get(jobId)?.url ?? null;
+  if (pinnedUrl) return { client: hub.forBase(pinnedUrl), url: pinnedUrl, resolved: null };
+  const resolved = await resolveHubTarget(resolveHubOptions(false));
+  if (resolved) return { client: hub.forBase(resolved.url), url: resolved.url, resolved };
+  return { client: hub, url: null, resolved: null };
+}
+
 function attachOrigin(view, jobId) {
   if (!view || typeof view !== 'object') return view;
   const o = hubOrigins.get(jobId);
@@ -292,7 +379,18 @@ async function holderIsStale(holder) {
     // asked about anything, and the spawn's own catch releases the lock.
     if (!holder.jobId) return false;
     try {
-      if ((await hub.get(holder.jobId, 0)).status !== 'running') return true;
+      // Ask the job's OWN hub when the route is known; otherwise resolve without
+      // ever auto-starting (a staleness probe must not boot a new hub just to
+      // find out whether an old lock is garbage).
+      const pinnedUrl = hubJobRoutes.get(holder.jobId)?.url ?? null;
+      let client = hub;
+      if (pinnedUrl) {
+        client = hub.forBase(pinnedUrl);
+      } else {
+        const resolved = await resolveHubTarget(resolveHubOptions(false));
+        if (resolved) client = hub.forBase(resolved.url);
+      }
+      if ((await client.get(holder.jobId, 0)).status !== 'running') return true;
       return false;
     } catch (err) {
       // A 404 / "no such job" is the hub's explicit "this job does not exist"
@@ -421,9 +519,19 @@ function modelNotAllowedRefusal(binding, globalConfig, extra = {}) {
   };
 }
 
-function watchCommand(ids) {
+/**
+ * The ready-to-run watcher command.
+ *
+ * `pinnedUrl` stamps `--hub-url` so the watcher follows the SAME hub that
+ * accepted the jobs. Without it a batch dispatched to a managed hub is watched
+ * against whatever discovery prefers later — which, right after a Desktop
+ * instance opens or a draining hub is replaced, is a different hub that has
+ * never heard of these job ids and answers "missing" for every one of them.
+ */
+function watchCommand(ids, pinnedUrl) {
   const script = /[\s"]/u.test(WATCH_SCRIPT) ? `"${WATCH_SCRIPT.replaceAll('"', '\\"')}"` : WATCH_SCRIPT;
-  return `node ${script} --job ${ids.join(',')} --mode any --coalesce 0 --deadline 0`;
+  const pin = typeof pinnedUrl === 'string' && pinnedUrl !== '' ? ` --hub-url ${pinnedUrl}` : '';
+  return `node ${script} --job ${ids.join(',')} --mode any --coalesce 0 --deadline 0${pin}`;
 }
 
 function isHubBusinessError(err) {
@@ -459,20 +567,48 @@ function hubBusinessRefusal(err) {
   return { error: err?.message ?? String(err), ...(err?.code ? { code: err.code } : {}) };
 }
 
-function hubUnreachable(err) {
+/**
+ * The "hub is gone" answer.
+ *
+ * `hubUrl` names the hub that was actually asked, which for a pinned job is the
+ * hub that STARTED it — not whatever discovery happens to prefer right now.
+ * Reporting the dynamic base there would send the caller looking at the wrong
+ * process.
+ */
+function hubUnreachable(err, hubUrl) {
   return {
     error: 'hub not reachable',
     retryable: true,
     cause: err?.message ?? String(err),
-    hub_url: redactHubUrl(getActiveHubUrl()),
+    hub_url: redactHubUrl(hubUrl ?? getActiveHubUrl()),
   };
 }
 
-async function resolveMode() {
-  if (sessionConfig.mode === 'standalone') return 'standalone';
-  const up = await hubAvailable();
-  if (sessionConfig.mode === 'hub' && !up) throw new Error('session mode is "hub" but the DSH workers hub is not reachable');
-  return up ? 'hub' : 'standalone';
+/**
+ * Choose the hub (if any) this dispatch runs on, honouring `hub_target` /
+ * `hub_auto_start` / the session's `mode`.
+ *
+ * Three cases, in order:
+ *   1. `mode: "standalone"` never touches a hub.
+ *   2. A follow-up turn on a session this process already routed is LOCKED to
+ *      the hub that owns it. Re-resolving here would be a correctness bug: a
+ *      session cannot move between hubs mid-life, and `resolveHubTarget` may now
+ *      legitimately prefer a hub that has never heard of that session.
+ *   3. Otherwise resolve normally and let the caller decide (`allowAutoStart`
+ *      is `true` only on the dispatch path, so a read-only tool can never boot
+ *      a hub as a side effect of asking where one is).
+ *
+ * @returns {Promise<{url: string, kind: string|null, managed: boolean}|null>}
+ *   the resolved hub, or null when this dispatch must run standalone.
+ */
+async function resolveDispatchHub(persistentSessionId, sessionPinned) {
+  if (sessionConfig.mode === 'standalone') return null;
+  if (sessionPinned) return hubSessionRoutes.get(persistentSessionId) ?? null;
+  const resolved = await resolveHubTarget(resolveHubOptions(true));
+  if (sessionConfig.mode === 'hub' && !resolved) {
+    throw new Error('session mode is "hub" but no DSH hub is reachable');
+  }
+  return resolved;
 }
 
 const swarmSharedShape = {
@@ -550,10 +686,70 @@ const swarmWorkerTool = server.registerTool('dsh_swarm_worker', {
   syncSessionConfig();
   const rawItems = batch ? args.tasks : [{ ...args, tasks: undefined, wait: undefined, persistent: undefined, session_id: undefined }];
   const needsDshMode = rawItems.some((item) => !hasWorker(item.worker !== undefined ? item.worker : args.worker));
-  const dispatchMode = needsDshMode ? await resolveMode() : 'cli';
+
+  // ---------- v0.4.0 hub routing ----------
+  // `activeHub` is the hub this dispatch talks to (null = standalone), and
+  // `targetClient` is the PINNED client for it. Everything below goes through
+  // those two, so nothing in this handler can drift onto a different hub
+  // halfway through a batch.
+  //
+  // A follow-up turn on an already-routed session NEVER re-resolves: a session
+  // lives on one hub, and resolveHubTarget may now legitimately prefer a hub
+  // that has never heard of it (a freshly opened Desktop instance).
+  const sessionPinned = persistentMode && sessionId !== null && hubSessionRoutes.has(sessionId);
+  let activeHub = null;
+  let dispatchMode = 'cli';
+  if (needsDshMode) {
+    activeHub = await resolveDispatchHub(sessionId, sessionPinned);
+    dispatchMode = activeHub ? 'hub' : 'standalone';
+  }
   if (persistentMode && dispatchMode !== 'hub') {
     return codedRefusal(PERSISTENT_STANDALONE_UNSUPPORTED, 'PERSISTENT_STANDALONE_UNSUPPORTED');
   }
+  // Mutable on purpose: a draining-hub retry re-resolves and REBINDS both the
+  // hub and its pinned client, so every later read follows the new target.
+  let targetClient = activeHub ? hub.forBase(activeHub.url) : null;
+  const bindHub = (hubInfo) => {
+    activeHub = hubInfo;
+    targetClient = hubInfo ? hub.forBase(hubInfo.url) : null;
+    return hubInfo;
+  };
+
+  /**
+   * Run a NEW dispatch against the active hub, surviving a draining hub once.
+   *
+   * An idle managed hub drains before it exits: `/ping` still answers while
+   * every write is refused with `503 HUB_SHUTTING_DOWN`. Re-resolving after a
+   * reset finds the replacement managed hub, so the dispatch lands instead of
+   * failing because the hub it picked was in the middle of leaving.
+   *
+   * Deliberately NOT used for a follow-up `sessionTurn`: a pinned session cannot
+   * move to a different hub, so retrying elsewhere would run the turn on a hub
+   * that does not have the session.
+   */
+  const runWithFreshTarget = (fn) => {
+    // The first resolveTarget() answers with the hub this dispatch already
+    // picked; the SECOND one (only reached after a draining 503) MUST
+    // re-discover, otherwise it would hand back the same draining hub and the
+    // retry would fail identically for no reason.
+    let reused = false;
+    return withDrainingRetry(
+      async () => {
+        if (activeHub && !reused) {
+          reused = true;
+          return { client: targetClient, hub: activeHub };
+        }
+        const fresh = await resolveHubTarget(resolveHubOptions(true));
+        if (!fresh) return null;
+        bindHub(fresh);
+        return { client: targetClient, hub: fresh };
+      },
+      async (target) => {
+        if (!target) throw new Error('no DSH hub is reachable');
+        return fn(target.client, target.hub);
+      },
+    );
+  };
 
   const depthLimit = depthLimitNow();
   const prepared = [];
@@ -651,8 +847,16 @@ const swarmWorkerTool = server.registerTool('dsh_swarm_worker', {
     };
   };
 
-  const registerHubJob = (item, view) => {
+  /**
+   * Register a job the hub just accepted, and PIN it to that hub.
+   *
+   * `hubInfo` is the hub that actually answered — after a draining-hub retry it
+   * may differ from the one this dispatch started out with, and the job belongs
+   * to whichever hub accepted it.
+   */
+  const registerHubJob = (item, view, hubInfo = activeHub) => {
     updateCwdLockHolder({ cwd: item.workDir, jobId: view.id });
+    recordJobRoute(view.id, hubInfo);
     hubOrigins.set(view.id, item.origin);
     hubDispatchMeta.set(view.id, {
       permission: item.perm.permission,
@@ -662,6 +866,16 @@ const swarmWorkerTool = server.registerTool('dsh_swarm_worker', {
     });
     return attachOrigin(view, view.id);
   };
+
+  /**
+   * The hub fields every `dsh_swarm_worker` answer carries when the work really
+   * ran on a hub. Naming the target and the URL is what lets a caller tell
+   * "the managed hub I cold-started" from "the Desktop hub I already had", and
+   * `watch_cmd` can then pin the watcher to the right one.
+   */
+  const hubFields = (hubInfo = activeHub) => (hubInfo
+    ? { hub_target: hubInfo.kind ?? null, hub_url: redactHubUrl(hubInfo.url) }
+    : {});
 
   const resultOptions = (item) => ({
     inline_limit: item.merged.inline_limit,
@@ -683,13 +897,20 @@ const swarmWorkerTool = server.registerTool('dsh_swarm_worker', {
       };
       // A follow-up that omitted preset must not send even the resolved default.
       if (sessionId !== null && item.presetExplicit === null) delete dispatch.preset;
-      spawned = sessionId !== null ? await hub.sessionTurn(sessionId, dispatch) : await hub.spawn(dispatch);
+      // A follow-up turn is PINNED to the session's own hub — never retried
+      // elsewhere, because the session cannot move between hubs.
+      spawned = sessionId !== null
+        ? await targetClient.sessionTurn(sessionId, dispatch)
+        : await runWithFreshTarget((client) => client.spawn(dispatch));
       turnSessionId = spawned?.sessionId ?? spawned?.session_id ?? turnSessionId;
+      // Pin the session the moment its id is known: every later turn and the
+      // eventual dsh_session_close must find the hub that owns it.
+      if (turnSessionId) recordSessionRoute(turnSessionId, activeHub);
       if (!spawned?.id) {
         return { refusal: text({ error: 'the hub accepted the persistent dispatch but returned no job id', code: 'SESSION_RESUME_FAILED', session_id: turnSessionId }) };
       }
-      registerHubJob(item, spawned);
-      const got = await hub.get(spawned.id, item.timeout);
+      registerHubJob(item, spawned, activeHub);
+      const got = await targetClient.get(spawned.id, item.timeout);
       attachOrigin(got, spawned.id);
       if (!Object.hasOwn(got, 'result') && Object.hasOwn(spawned, 'result')) got.result = spawned.result;
       if (got.status === 'running') keepLockUntilSettled = true;
@@ -699,7 +920,7 @@ const swarmWorkerTool = server.registerTool('dsh_swarm_worker', {
       // state without waiting; only a non-running answer permits lock release.
       if (spawned?.id) {
         try {
-          if ((await hub.get(spawned.id, 0)).status === 'running') keepLockUntilSettled = true;
+          if ((await targetClient.get(spawned.id, 0)).status === 'running') keepLockUntilSettled = true;
         } catch { /* unknown state: conservatively keep this turn's lock */ keepLockUntilSettled = true; }
       }
       const code = typeof err?.code === 'string' && /^(SESSION_|INVALID_PERSISTENT|MODEL_NOT_ALLOWED)/.test(err.code) ? err.code : null;
@@ -726,10 +947,10 @@ const swarmWorkerTool = server.registerTool('dsh_swarm_worker', {
     if (item.backend === 'hub') {
       let spawned;
       try {
-        spawned = await hub.spawn(hubPayload(item));
+        spawned = await runWithFreshTarget((client) => client.spawn(hubPayload(item)));
         if (!spawned?.id) return { refusal: text({ error: 'the hub accepted the dispatch but returned no job id', code: 'DISPATCH_NO_JOB_ID' }) };
-        registerHubJob(item, spawned);
-        const got = await hub.get(spawned.id, item.timeout);
+        registerHubJob(item, spawned, activeHub);
+        const got = await targetClient.get(spawned.id, item.timeout);
         if (!Object.hasOwn(got, 'result') && Object.hasOwn(spawned, 'result')) got.result = spawned.result;
         attachOrigin(got, spawned.id);
         if (got.status === 'running') keepLockUntilSettled = true;
@@ -737,7 +958,7 @@ const swarmWorkerTool = server.registerTool('dsh_swarm_worker', {
       } catch (err) {
         if (spawned?.id) {
           try {
-            if ((await hub.get(spawned.id, 0)).status === 'running') keepLockUntilSettled = true;
+            if ((await targetClient.get(spawned.id, 0)).status === 'running') keepLockUntilSettled = true;
           } catch { /* no confirmed running holder: release below */ }
         }
         if (err?.code === 'MODEL_NOT_ALLOWED') return { refusal: text(modelNotAllowedRefusal(item.binding, readGlobalConfig(), { tier: item.tier })) };
@@ -765,9 +986,13 @@ const swarmWorkerTool = server.registerTool('dsh_swarm_worker', {
     if (res.refusal) return res.refusal;
     const withSession = { ...res.view, session_id: res.sessionId ?? null };
     if (withSession.status === 'running') {
-      return text({ ...withSession, note: `still running after ${prepared[0].timeout}s; fetch dsh_worker_result, then continue this session with session_id` });
+      return text({
+        ...withSession,
+        ...hubFields(),
+        note: `still running after ${prepared[0].timeout}s; fetch dsh_worker_result, then continue this session with session_id`,
+      });
     }
-    return text(finalizeWorkerResult(withSession, resultOptions(prepared[0])));
+    return text({ ...finalizeWorkerResult(withSession, resultOptions(prepared[0])), ...hubFields() });
   }
 
   /** Start one task WITHOUT waiting for it. The lock stays reserved for the job. */
@@ -776,12 +1001,13 @@ const swarmWorkerTool = server.registerTool('dsh_swarm_worker', {
       const job = await startLocalJob(item);
       return jobView(job);
     }
-    const spawned = await hub.spawn(hubPayload(item));
+    // A brand-new dispatch may survive a draining hub by re-resolving.
+    const spawned = await runWithFreshTarget((client) => client.spawn(hubPayload(item)));
     if (!spawned?.id) {
       releaseItemLock(item);
       throw Object.assign(new Error('the hub accepted the dispatch but returned no job id'), { code: 'DISPATCH_NO_JOB_ID' });
     }
-    return registerHubJob(item, spawned);
+    return registerHubJob(item, spawned, activeHub);
   };
 
   if (!batch && !wait) {
@@ -794,7 +1020,16 @@ const swarmWorkerTool = server.registerTool('dsh_swarm_worker', {
       return text({ error: err?.message ?? String(err), ...(err?.code ? { code: err.code } : {}) });
     }
     const ids = [view.id];
-    return text({ ok: true, jobs: [view], job_ids: ids, watch_cmd: watchCommand(ids), id: view.id, job: view });
+    const payload = {
+      ok: true,
+      jobs: [view],
+      job_ids: ids,
+      // Pin the watcher to the hub that accepted the job.
+      watch_cmd: watchCommand(ids, prepared[0].backend === 'hub' ? activeHub?.url : undefined),
+      id: view.id,
+      job: view,
+    };
+    return text(prepared[0].backend === 'hub' ? { ...payload, ...hubFields() } : payload);
   }
 
   if (!batch) {
@@ -802,7 +1037,10 @@ const swarmWorkerTool = server.registerTool('dsh_swarm_worker', {
     let res = await runOnce(item);
     if (res.refusal) return res.refusal;
     let job = res.view;
-    if (job.status === 'running') return text({ ...job, note: `still running after ${item.timeout}s; fetch dsh_worker_result` });
+    if (job.status === 'running') {
+      const payload = { ...job, note: `still running after ${item.timeout}s; fetch dsh_worker_result` };
+      return text(item.backend === 'hub' ? { ...payload, ...hubFields() } : payload);
+    }
     if (job.status === 'failed' && sessionConfig.escalate_on_failure && !item.worker
         && item.tier === 'flash' && sessionConfig.tier_policy !== 'flash-only') {
       syncSessionConfig();
@@ -832,19 +1070,29 @@ const swarmWorkerTool = server.registerTool('dsh_swarm_worker', {
       res = await runOnce(proItem);
       if (res.refusal) return res.refusal;
       job = res.view;
-      if (job.status === 'running') return text({ ...job, escalated: true, note: `escalated to pro, still running after ${item.timeout}s; fetch dsh_worker_result` });
-      return text(finalizeWorkerResult({ ...job, escalated: true, flash_failure: String(firstError).slice(0, 200) }, resultOptions(proItem)));
+      if (job.status === 'running') {
+        const payload = { ...job, escalated: true, note: `escalated to pro, still running after ${item.timeout}s; fetch dsh_worker_result` };
+        return text(item.backend === 'hub' ? { ...payload, ...hubFields() } : payload);
+      }
+      const escalated = finalizeWorkerResult({ ...job, escalated: true, flash_failure: String(firstError).slice(0, 200) }, resultOptions(proItem));
+      return text(item.backend === 'hub' ? { ...escalated, ...hubFields() } : escalated);
     }
-    return text(finalizeWorkerResult(job, resultOptions(item)));
+    const done = finalizeWorkerResult(job, resultOptions(item));
+    return text(item.backend === 'hub' ? { ...done, ...hubFields() } : done);
   }
 
   const allHub = prepared.every((item) => item.backend === 'hub');
   let started;
   if (allHub) {
     try {
-      started = prepared.length === 1
-        ? [await hub.spawn(hubPayload(prepared[0]))]
-        : await hub.spawnBatch(prepared.map((item) => hubPayload(item)));
+      // The whole batch lands on ONE hub, so it needs one draining-hub retry —
+      // not one per item. `activeHub` is rebound to whichever hub accepted it.
+      started = await runWithFreshTarget(async (client) => {
+        const views = prepared.length === 1
+          ? [await client.spawn(hubPayload(prepared[0]))]
+          : await client.spawnBatch(prepared.map((item) => hubPayload(item)));
+        return views;
+      });
       if (!Array.isArray(started) || started.length !== prepared.length || started.some((view) => !view?.id)) {
         releaseAllLocks();
         return text({ error: 'the hub accepted the batch but returned an incomplete job list', code: 'DISPATCH_NO_JOB_ID' });
@@ -854,7 +1102,7 @@ const swarmWorkerTool = server.registerTool('dsh_swarm_worker', {
       if (err?.code) return text({ error: err.message, code: err.code });
       throw err;
     }
-    started = started.map((view, index) => registerHubJob(prepared[index], view));
+    started = started.map((view, index) => registerHubJob(prepared[index], view, activeHub));
   } else {
     // Mixed CLI / standalone / hub batches start only after the WHOLE batch has
     // passed validation and lock reservation. Local adapters receive
@@ -867,7 +1115,7 @@ const swarmWorkerTool = server.registerTool('dsh_swarm_worker', {
           // `jobId: undefined` into the lock table, and no later release path
           // (result/cancel/status) could ever match that entry — the cwd would
           // be pinned forever. Release the reservation now instead.
-          const spawned = await hub.spawn(hubPayload(item));
+          const spawned = await runWithFreshTarget((client) => client.spawn(hubPayload(item)));
           if (!spawned?.id) {
             releaseItemLock(item);
             return {
@@ -876,7 +1124,7 @@ const swarmWorkerTool = server.registerTool('dsh_swarm_worker', {
               cwd: item.workDir,
             };
           }
-          return registerHubJob(item, spawned);
+          return registerHubJob(item, spawned, activeHub);
         }
         const job = await startLocalJob(item);
         return jobView(job);
@@ -888,15 +1136,19 @@ const swarmWorkerTool = server.registerTool('dsh_swarm_worker', {
     }));
   }
 
+  // Every job started here may sit on a DIFFERENT hub in a mixed batch, so the
+  // watcher command is pinned only when the whole batch shares one hub.
   const ids = started.map((view) => view?.id).filter((id) => typeof id === 'string' && id !== '');
+  const sharedHubUrl = prepared.every((item) => item.backend === 'hub') && activeHub ? activeHub.url : null;
   if (!wait) {
-    return text({
+    const payload = {
       ok: true,
       jobs: started,
       job_ids: ids,
-      watch_cmd: watchCommand(ids),
+      watch_cmd: watchCommand(ids, sharedHubUrl),
       ...(started.length === 1 ? { id: started[0]?.id, job: started[0] } : {}),
-    });
+    };
+    return text(activeHub ? { ...payload, ...hubFields() } : payload);
   }
 
   if (allHub) {
@@ -909,10 +1161,14 @@ const swarmWorkerTool = server.registerTool('dsh_swarm_worker', {
       }
     };
     try {
+      // Every job in this branch lives on the SAME hub: `activeHub` (possibly
+      // rebound by the draining retry above). Reading through the pinned client
+      // keeps the wait on that hub even if discovery moves meanwhile.
+      const waitClient = activeHub ? hub.forBase(activeHub.url) : hub;
       while ([...latest.values()].some((view) => view.status === 'running') && Date.now() < deadline) {
         const remaining = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
         const sliceSec = Math.max(1, Math.min(MAX_POLL_SLICE_SECONDS, remaining));
-        const waited = await hub.waitJobs({ ids, mode: 'all', wait: sliceSec });
+        const waited = await waitClient.waitJobs({ ids, mode: 'all', wait: sliceSec });
         for (const view of waited?.settled ?? []) {
           if (view?.id) latest.set(view.id, attachOrigin(view, view.id));
         }
@@ -926,9 +1182,10 @@ const swarmWorkerTool = server.registerTool('dsh_swarm_worker', {
     } catch (err) {
       // Reconcile before releasing anything: network uncertainty must never
       // unlock a writer that is still running on the hub.
+      const probeClient = activeHub ? hub.forBase(activeHub.url) : hub;
       const probed = await Promise.all(ids.map(async (id) => {
         try {
-          return await hub.get(id, 0);
+          return await probeClient.get(id, 0);
         } catch (probeErr) {
           // The hub answered "no such job": the job provably does not exist, so
           // drop it from the table. `releaseSettled()` below then finds no
@@ -955,7 +1212,9 @@ const swarmWorkerTool = server.registerTool('dsh_swarm_worker', {
         ? { ...view, note: `still running after the batch deadline; fetch dsh_worker_result` }
         : finalizeWorkerResult(view, resultOptions(item));
     });
-    return text({ ok: true, results, job_ids: ids });
+    return text(activeHub
+      ? { ok: true, results, job_ids: ids, ...hubFields() }
+      : { ok: true, results, job_ids: ids });
   }
 
   /**
@@ -981,7 +1240,17 @@ const swarmWorkerTool = server.registerTool('dsh_swarm_worker', {
         return;
       }
       try {
-        const probed = await hub.get(jobId, 0);
+        // Ask the job's own hub when the route is known (a mixed batch can span
+        // hubs); with no route, resolve without ever auto-starting a new one.
+        const pinnedUrl = hubJobRoutes.get(jobId)?.url ?? null;
+        let probeClient = hub;
+        if (pinnedUrl) {
+          probeClient = hub.forBase(pinnedUrl);
+        } else {
+          const resolved = await resolveHubTarget(resolveHubOptions(false));
+          if (resolved) probeClient = hub.forBase(resolved.url);
+        }
+        const probed = await probeClient.get(jobId, 0);
         if (!probed || probed.status !== 'running') releaseItemLock(item);
       } catch (probeErr) {
         // A 404 here is the same positive proof the outer error may have
@@ -1004,8 +1273,15 @@ const swarmWorkerTool = server.registerTool('dsh_swarm_worker', {
       return view;
     }
     try {
+      // Follow the JOB's hub, not this process's notion of "the" hub: a mixed
+      // batch may have placed different items on different hubs. With no known
+      // route at all, the dynamic client is the documented fallback.
+      const jobPinnedUrl = item.backend === 'hub'
+        ? (hubJobRoutes.get(view.id)?.url ?? activeHub?.url ?? null)
+        : null;
+      const jobClient = jobPinnedUrl ? hub.forBase(jobPinnedUrl) : hub;
       const current = item.backend === 'hub'
-        ? await hub.get(view.id, item.timeout)
+        ? await jobClient.get(view.id, item.timeout)
         : (await waitJob(view.id, item.timeout * 1000), jobView(getJob(view.id), { withResult: true }));
       if (current.status !== 'running') releaseItemLock(item);
       return current.status === 'running'
@@ -1031,13 +1307,33 @@ server.registerTool('dsh_worker_probe', {
   const globalConfig = readGlobalConfig();
   const bound = bindingForTier(tier ?? sessionConfig.default_tier);
   const target = { provider: provider?.trim() || bound.provider, model: model?.trim() || bound.model };
-  // This gate intentionally precedes hubAvailable(): a denied route must cause
-  // zero hub traffic, including a probe used only to discover availability.
+  // This gate intentionally precedes ANY hub work — a resolution, a probe, or a
+  // cold start: a denied route must cause zero hub traffic AND zero hub launch.
   if (!isBindingAllowed(target, globalConfig)) {
     return text(modelNotAllowedRefusal(target, globalConfig, { tool_call_verified: false }));
   }
-  if (!(await hubAvailable())) return text({ status: 'hub_unavailable', tool_call_verified: false });
-  return text(await hub.probe(target));
+  // A probe is a deliberate, user-requested action against a live model route,
+  // so it IS allowed to cold-start a managed hub (allowAutoStart: true).
+  let activeHub = await resolveHubTarget(resolveHubOptions(true));
+  if (!activeHub) return text({ status: 'hub_unavailable', tool_call_verified: false });
+  // The first attempt reuses the hub resolved above; only a draining 503 makes
+  // the retry re-discover (and thus find a replacement managed hub).
+  let reused = false;
+  const result = await withDrainingRetry(
+    async () => {
+      if (activeHub && !reused) {
+        reused = true;
+        return activeHub;
+      }
+      activeHub = await resolveHubTarget(resolveHubOptions(true));
+      return activeHub;
+    },
+    async (hubInfo) => {
+      if (!hubInfo) throw new Error('no DSH hub is reachable');
+      return hub.forBase(hubInfo.url).probe(target);
+    },
+  );
+  return text({ ...result, hub_target: activeHub?.kind ?? null, hub_url: activeHub ? redactHubUrl(activeHub.url) : null });
 });
 
 const BINDING_OVERRIDE_KEYS = ['flash_provider', 'flash_model', 'pro_provider', 'pro_model'];
@@ -1067,6 +1363,12 @@ server.registerTool('dsh_worker_config', {
     max_output_tokens: maxOutputTokensSchema,
     inline_max_chars: inlineMaxCharsSchema,
     persistent_sessions: z.boolean().optional().describe('Enable opt-in persistent DSH sessions (default false; global config value otherwise).'),
+    // ---------- hub routing (v0.4.0) ----------
+    hub_target: z.enum(['auto', 'desktop', 'web']).optional().describe('Preferred DSH hub target: "auto" (desktop first, then managed web), "desktop" (non-managed only, never auto-starts), or "web" (managed/manual web hub).'),
+    hub_auto_start: z.boolean().optional().describe('Auto-start a managed headless web hub on demand when no hub is reachable (default true).'),
+    hub_idle_shutdown_sec: z.number().int().min(0).max(86400).optional().describe('Idle self-shutdown timeout in seconds for an auto-started managed web hub (default 300; 0 disables).'),
+    hub_profile: z.string().min(1).optional().describe('DSH profile passed to `dsh --profile <name> web` when auto-starting a managed web hub (default "web").'),
+    hub_boot_timeout_sec: z.number().int().min(1).max(120).optional().describe('Boot timeout in seconds when waiting for an auto-started managed web hub (default 25).'),
     reset: z.boolean().optional().describe('true = restore all global defaults first; the draft is validated before committing'),
   },
 }, async ({ reset, ...patch }) => {
@@ -1090,11 +1392,14 @@ server.registerTool('dsh_worker_config', {
   if (reset) for (const key of Object.keys(sessionOverrides)) delete sessionOverrides[key];
   Object.assign(sessionOverrides, draftOverrides);
   syncSessionConfig();
-  const reachable = await hubAvailable();
-  const activeHubUrl = reachable ? redactHubUrl(getActiveHubUrl()) : null;
+  // Read-only: inspects where the session WOULD dispatch, and must never start a
+  // managed hub as a side effect of being asked about configuration.
+  const resolved = await resolveHubTarget(resolveHubOptions(false));
+  const reachable = Boolean(resolved);
+  const activeHubUrl = reachable ? redactHubUrl(resolved.url) : null;
   // Null means the standalone process cannot enumerate host routes, not that
   // none exist. The allow list above, not this catalog, authorizes a route.
-  const available = reachable ? (await hub.providers()).providers : null;
+  const available = reachable ? (await hub.forBase(resolved.url).providers()).providers : null;
   const bindings = describeBindings(sessionConfig);
   const custom = Object.entries(bindings).filter(([, binding]) => binding.custom).map(([tier]) => tier);
   const unknown = available === null ? [] : custom.filter((tier) => !available.some((p) => p.id === bindings[tier].provider));
@@ -1102,6 +1407,9 @@ server.registerTool('dsh_worker_config', {
     ...sessionConfig,
     hub_reachable: reachable,
     hub_url: activeHubUrl,
+    // The KIND of hub that resolution landed on. Kept beside — never on top of —
+    // config's `hub_target`, which is the REQUEST ("auto"/"desktop"/"web").
+    active_hub_kind: resolved?.kind ?? null,
     bindings,
     allowed_bindings: configuredBindings(globalConfig),
     available_providers: available,
@@ -1125,20 +1433,46 @@ server.registerTool('dsh_worker_status', {
   description: 'List all DSH worker jobs in this session with live progress (turn/step, current tool, token usage) plus the cwd advisory locks (kind: "cwd-lock" entries show which workspace is held by which running job). Use it before dispatching into a busy workspace and to see whether spawned jobs are still running.',
   inputSchema: {},
 }, async () => {
-  const hubUp = await hubAvailable();
-  const remote = hubUp ? await hub.list().catch(() => null) : null;
-  const remoteJobs = remote ?? [];
-  if (remote !== null) {
-    // The list actually arrived: hub-held locks whose job is settled or gone
-    // release now. A failed fetch (remote === null) must NOT release locks —
-    // a down hub says nothing about whether its jobs still run.
-    const byId = new Map(remoteJobs.map((j) => [j.id, j]));
-    for (const l of getCwdLocks()) {
-      if (l.holder.mode !== 'hub') continue;
-      const j = byId.get(l.holder.jobId);
-      if (j === undefined || j.status !== 'running') releaseCwdLockByJobId(l.holder.jobId);
+  // Read-only: NEVER auto-starts a managed hub (allowAutoStart: false), even
+  // when hub_target says "web" — asking what is running must not start anything.
+  const resolved = await resolveHubTarget(resolveHubOptions(false));
+
+  // Jobs may live on several hubs: the one resolution picks now, plus every hub
+  // this session has dispatched to (a route survives a Desktop instance opening
+  // or a managed hub being replaced). One list per unique URL.
+  const urlsToQuery = [];
+  if (resolved?.url) urlsToQuery.push(resolved.url);
+  for (const entry of hubJobRoutes.values()) {
+    if (entry?.url && !urlsToQuery.includes(entry.url)) urlsToQuery.push(entry.url);
+  }
+
+  // `respondedByUrl` distinguishes "this hub answered with an empty/absent job"
+  // from "this hub could not be asked at all" — only the former is evidence that
+  // a hub-held cwd lock may be released.
+  const respondedByUrl = new Map();
+  const remoteJobsById = new Map();
+  for (const url of urlsToQuery) {
+    const list = await hub.forBase(url).list().catch(() => null);
+    respondedByUrl.set(url, list);
+    for (const job of Array.isArray(list) ? list : []) {
+      if (job && typeof job.id === 'string') remoteJobsById.set(job.id, job);
     }
   }
+  const remoteJobs = [...remoteJobsById.values()];
+
+  // Hub-held locks release only on POSITIVE evidence from the job's OWN hub: a
+  // different hub's job list says nothing about it, and a failed fetch says
+  // nothing at all.
+  for (const l of getCwdLocks()) {
+    if (l.holder.mode !== 'hub') continue;
+    const ownerUrl = hubJobRoutes.get(l.holder.jobId)?.url ?? resolved?.url ?? null;
+    if (ownerUrl === null) continue;
+    const answered = respondedByUrl.get(ownerUrl);
+    if (answered === null || answered === undefined) continue;
+    const j = remoteJobsById.get(l.holder.jobId);
+    if (j === undefined || j.status !== 'running') releaseCwdLockByJobId(l.holder.jobId);
+  }
+
   for (const j of remoteJobs) attachOrigin(j, j.id);
   // Local (standalone / cli) locks: their holders live in THIS process, so the
   // evidence is local and needs no hub — it is checked whether or not the hub
@@ -1174,15 +1508,17 @@ server.registerTool('dsh_worker_result', {
   syncSessionConfig();
   if (job_id.startsWith('hub-')) {
     let view;
+    // Read-only: resolve without ever auto-starting a managed hub.
+    const { client: jobClient, url: jobUrl } = await pinnedJobClient(job_id);
     try {
-      view = await hub.get(job_id, 0);
+      view = await jobClient.get(job_id, 0);
     } catch (err) {
       // Only a 404 / "no such job" proves the holder is gone (a restarted hub
       // forgets its jobs), so that — and only that — may free the cwd. A 5xx,
       // a timeout or a broken socket says nothing about the job: the worker may
       // still be writing, and unlocking here would admit a second writer.
       if (isHubJobNotFound(err)) releaseCwdLockByJobId(job_id);
-      return text(isHubBusinessError(err) ? hubBusinessRefusal(err) : hubUnreachable(err));
+      return text(isHubBusinessError(err) ? hubBusinessRefusal(err) : hubUnreachable(err, jobUrl));
     }
     attachOrigin(view, view.id);
     if (view.status === 'running') return text(view);
@@ -1204,15 +1540,17 @@ server.registerTool('dsh_worker_cancel', {
 }, async ({ job_id }) => {
   if (job_id.startsWith('hub-')) {
     let view;
+    // Read-only/control: same pinned-then-resolved lookup, never an auto-start.
+    const { client: jobClient, url: jobUrl } = await pinnedJobClient(job_id);
     try {
-      view = await hub.cancel(job_id);
+      view = await jobClient.cancel(job_id);
     } catch (err) {
       // As in dsh_worker_result: a job the hub no longer knows cannot be holding
       // its cwd, so its lock is garbage and is released. Every other failure
       // (5xx / timeout / disconnect) leaves the lock in place — the cancel may
       // never have reached the runtime, so the worker may still be running.
       if (isHubJobNotFound(err)) releaseCwdLockByJobId(job_id);
-      return text(isHubBusinessError(err) ? hubBusinessRefusal(err) : hubUnreachable(err));
+      return text(isHubBusinessError(err) ? hubBusinessRefusal(err) : hubUnreachable(err, jobUrl));
     }
     attachOrigin(view, view.id);
     releaseCwdLockByJobId(job_id); // cancelled = holder being disposed
@@ -1235,11 +1573,29 @@ server.registerTool('dsh_session_close', {
   if (!sessionConfig.persistent_sessions) return codedRefusal(PERSISTENT_SESSIONS_DISABLED, 'PERSISTENT_SESSIONS_DISABLED');
   const sessionId = sessionIdArgOf(session_id);
   if (sessionId === null) return codedRefusal('session_id is required', 'INVALID_PERSISTENT_ARGS');
-  if (!(await hubAvailable())) return codedRefusal(PERSISTENT_STANDALONE_UNSUPPORTED, 'PERSISTENT_STANDALONE_UNSUPPORTED');
+  // Close on the hub that OWNS the session. A session created on a managed hub
+  // stays there; falling back to discovery could target a hub that never heard
+  // of it and answer 404 while the session keeps running (and keeps its agent).
+  const pinnedUrl = hubSessionRoutes.get(sessionId)?.url ?? null;
+  let targetUrl = pinnedUrl;
+  if (!targetUrl) {
+    // Read-only: no auto-start. A session needing a fresh hub is not a session
+    // this server can close.
+    const resolved = await resolveHubTarget(resolveHubOptions(false));
+    if (!resolved) return codedRefusal(PERSISTENT_STANDALONE_UNSUPPORTED, 'PERSISTENT_STANDALONE_UNSUPPORTED');
+    targetUrl = resolved.url;
+  }
   try {
-    const result = await hub.closeSession(sessionId);
+    const result = await hub.forBase(targetUrl).closeSession(sessionId);
+    // The route is dead once the hub confirms the close: drop it, so the map
+    // cannot grow without bound and a reuse of the id hits the hub's tombstone
+    // instead of a stale route.
+    hubSessionRoutes.delete(sessionId);
     return text({ ...result, session_id: result?.session_id ?? sessionId });
   } catch (err) {
+    // A hub that answers 404 / SESSION_CLOSED has nothing left to close either,
+    // so the route is dropped there too — the caller's view is the same.
+    if (isHubJobNotFound(err) || err?.code === 'SESSION_CLOSED') hubSessionRoutes.delete(sessionId);
     // Closing is idempotent from the caller's point of view: an already-closed
     // (or never-seen) session leaves nothing behind, and the hub kept the
     // reason in its prose. Report it as an answer, not a crash.

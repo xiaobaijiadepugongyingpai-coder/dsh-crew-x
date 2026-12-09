@@ -4,7 +4,8 @@
 
 import { GLOBAL_CONFIG_DEFAULTS, readGlobalConfig } from './install/install.mjs';
 import { pluginEnv } from './plugin-env.mjs';
-import { isPidAlive, normalizeLoopbackHubUrl, readHubDiscovery } from './hub-discovery.mjs';
+import { isPidAlive, normalizeLoopbackHubUrl, readHubDiscovery, readManagedHubDiscovery } from './hub-discovery.mjs';
+import { ensureManagedWebHub } from './hub-launcher.mjs';
 
 const POSITIVE_PROBE_TTL_MS = 10_000;
 // A negative probe is only trusted for a moment. The hub can appear at any time
@@ -21,6 +22,8 @@ const PING_RETRY_DELAY_MS = 250;
 
 // Bounded backoff for an IDEMPOTENT GET that hit a transient transport error.
 const GET_RETRY_DELAYS_MS = [250, 750, 1_500];
+
+const HUB_PING_PATH = '/_dsh/dsh-crew/ping';
 
 const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
 
@@ -46,6 +49,32 @@ export function redactHubUrl(url) {
   } catch {
     return null;
   }
+}
+
+/**
+ * Normalize a PINNED hub URL (`hub.forBase(...)`), refusing anything that is not
+ * a usable http(s) endpoint.
+ *
+ * A pinned client sends every request to exactly one base, so a typo here would
+ * otherwise turn into an endlessly failing client with no way to tell "the hub
+ * is down" from "the caller passed garbage". Empty and non-http(s) values
+ * therefore throw instead of silently degrading to the dynamic client.
+ */
+function normalizePinnedUrl(raw) {
+  const cleaned = stripTrailingSlash(raw);
+  if (cleaned === '') {
+    throw new Error('hub.forBase requires a non-empty hub URL');
+  }
+  let parsed;
+  try {
+    parsed = new URL(cleaned);
+  } catch {
+    throw new Error(`hub.forBase requires a valid http(s) URL, got ${JSON.stringify(String(raw))}`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`hub.forBase requires an http(s) URL, got ${JSON.stringify(cleaned)}`);
+  }
+  return cleaned;
 }
 
 function isConnRefused(err) {
@@ -154,12 +183,68 @@ export function resolveHubCandidates({ env, config, discovery } = {}) {
 }
 
 /**
+ * Did a hub refuse this request because it is SHUTTING DOWN?
+ *
+ * An idle managed hub drains before it exits: `/ping` keeps answering (so it is
+ * still identifiable) while every write dispatch is refused with
+ * `503` + `HUB_SHUTTING_DOWN`. That is the one hub failure where "ask a
+ * different hub and try again" is the correct response — the old endpoint is
+ * about to disappear, and the work never started.
+ */
+export function isHubShuttingDownError(err) {
+  return Number(err?.status) === 503 && err?.code === 'HUB_SHUTTING_DOWN';
+}
+
+/**
+ * Run `fn(target)` against a resolved hub, and RETRY IT ONCE if the hub was
+ * draining.
+ *
+ * `resolveTarget()` is called before every attempt: the first call answers with
+ * the target the caller already had, and the retry call is expected to
+ * re-resolve the world (`reset` drops the client's cached base first, so a
+ * draining managed hub's now-deleted discovery record cannot be re-selected).
+ *
+ * A second `HUB_SHUTTING_DOWN`, a different failure, or a re-resolution that
+ * finds nothing rethrows the ORIGINAL error — the caller keeps the real reason
+ * instead of a synthesized "no hub" that hides it.
+ */
+async function withDrainingRetryUsing(reset, resolveTarget, fn) {
+  const first = await resolveTarget();
+  try {
+    return await fn(first);
+  } catch (err) {
+    if (!isHubShuttingDownError(err)) throw err;
+    try { reset(); } catch { /* a failed reset must not mask the real error */ }
+    const next = await resolveTarget();
+    if (!next) throw err;
+    return fn(next);
+  }
+}
+
+/**
+ * Module-level `withDrainingRetry`: resets the DEFAULT singleton's cached base.
+ */
+export async function withDrainingRetry(resolveTarget, fn) {
+  return withDrainingRetryUsing(resetHubClientState, resolveTarget, fn);
+}
+
+/**
  * Create a dynamic hub client (used as a singleton in production and directly
  * instantiated with injected readers in tests).
+ *
+ * v0.4.0 adds three things on top of the dynamic client:
+ *   - `probeBaseInfo(base)`: WHO a `/ping` answers as (managed? draining? kind?),
+ *     which is what lets routing tell a Desktop hub from a managed web one.
+ *   - `forBase(url)`: a client PINNED to one base. A dispatched job belongs to
+ *     the hub that accepted it; a later request must never wander to whichever
+ *     hub discovery happens to name now.
+ *   - `resolveHubTarget(...)`: pick a hub for `hub_target` auto/desktop/web, and
+ *     cold-start a managed web hub only where the caller allows it.
  */
 export function createHubClient({
   readConfig = readGlobalConfig,
   readDiscovery = readHubDiscovery,
+  readManagedDiscovery = readManagedHubDiscovery,
   env,
   fetchImpl = fetch,
 } = {}) {
@@ -179,28 +264,75 @@ export function createHubClient({
     discovery: safeRead(readDiscovery),
   });
 
-  async function pingBase(base) {
-    // One retry, and ONLY for a transient failure. A refused connection means
-    // the port is closed and answers instantly (or, on Windows, after the TCP
-    // SYN retry) — retrying it would double the cost of every offline probe and
-    // push `mode: "auto"` users past their patience before the standalone
-    // fallback even starts.
-    const ping = async () => {
-      const res = await fetchImpl(`${base}/_dsh/dsh-crew/ping`, { signal: AbortSignal.timeout(PING_TIMEOUT_MS) });
-      const body = await res.json();
-      return res.ok && body?.service === 'dsh-crew-hub';
-    };
+  /** One `/ping` round trip. Never retried — the policy lives in the caller. */
+  const pingOnce = async (base) => {
+    const res = await fetchImpl(`${base}${HUB_PING_PATH}`, { signal: AbortSignal.timeout(PING_TIMEOUT_MS) });
+    const body = await res.json();
+    return { res, body };
+  };
+
+  /**
+   * One `/ping`, with a SINGLE retry and only for a transient failure.
+   *
+   * A refused connection means the port is closed and answers instantly (or, on
+   * Windows, after the TCP SYN retry) — retrying it would double the cost of
+   * every offline probe and push `mode: "auto"` users past their patience
+   * before the standalone fallback even starts.
+   *
+   * @returns {Promise<{res: Response, body: any}|null>} null when the base did
+   *   not answer at all (refused port, exhausted retry, unreadable body).
+   */
+  const pingWithRetry = async (base) => {
     try {
-      return await ping();
+      return await pingOnce(base);
     } catch (err) {
-      if (isConnRefused(err) || !isTransientTransportError(err)) return false;
+      if (isConnRefused(err) || !isTransientTransportError(err)) return null;
       await sleep(PING_RETRY_DELAY_MS);
       try {
-        return await ping();
+        return await pingOnce(base);
       } catch {
-        return false;
+        return null;
       }
     }
+  };
+
+  /**
+   * Identify the hub at `base`, or `null` when nothing answers there.
+   *
+   * This is the routing primitive: `pingBase` only needs liveness, but a
+   * dispatcher has to know whether a candidate is a Desktop hub or a managed
+   * web hub (and whether it is already draining) before choosing it.
+   *
+   * @returns {Promise<{ok: true, url: string, managed: boolean, draining: boolean,
+   *   kind: string|null, profile: string|null}|null>}
+   */
+  async function probeBaseInfo(base) {
+    const baseUrl = stripTrailingSlash(base);
+    if (baseUrl === '') return null;
+    const answer = await pingWithRetry(baseUrl);
+    if (!answer) return null;
+    const { res, body } = answer;
+    if (!res?.ok || body?.service !== 'dsh-crew-hub') return null;
+    return {
+      ok: true,
+      url: baseUrl,
+      managed: Boolean(body?.managed),
+      draining: Boolean(body?.draining),
+      kind: body?.kind ?? (body?.managed ? 'web-managed' : null),
+      profile: body?.profile ?? null,
+    };
+  }
+
+  /**
+   * Is a usable hub answering at `base`?
+   *
+   * A DRAINING hub is not: it is still identifiable (and `probeBaseInfo` still
+   * reports it) but every dispatch would be refused, so callers must treat it
+   * as unavailable and route elsewhere.
+   */
+  async function pingBase(base) {
+    const info = await probeBaseInfo(base);
+    return Boolean(info && info.ok && !info.draining);
   }
 
   async function hubAvailable({ force = false } = {}) {
@@ -263,8 +395,39 @@ export function createHubClient({
     return entry.promise;
   }
 
-  async function call(path, init) {
-    const { timeoutMs = 30_000, ...restInit } = init ?? {};
+  /**
+   * One long-poll may never outlive the runtime's request timeouts. Node's
+   * fetch (undici) aborts a request whose response headers have not arrived
+   * within 300 s, and the hub sends nothing until the job settles — so a
+   * `?wait=2700` poll dies at five minutes with a bare "fetch failed" while the
+   * job keeps running server-side. Measured on 2026-08-19: dispatches of 2 s and
+   * 4 m 03 s returned normally; 14 m, 22 m, 35 m and 41 m all failed that way.
+   * Slicing the wait keeps every individual request short enough that no
+   * runtime, proxy or load balancer can cut it.
+   */
+  const MAX_POLL_SLICE_SECONDS = 60;
+
+  /**
+   * Fetch ONE request against `targetBase`, retrying transient blips on that
+   * SAME base.
+   *
+   * Two error families are treated differently, because they mean different
+   * things:
+   *
+   * - A transient failure (`TimeoutError`, `ECONNRESET`, `UND_ERR_SOCKET`,
+   *   an internal timeout abort) says the hub was busy or the socket blipped.
+   *   The first retries stay on `base`: a single slow response from a healthy
+   *   hub must not be read as "the hub moved". Doing that used to bump
+   *   `stateEpoch`, drop `activeBase` and force a full re-discovery — turning
+   *   a one-off timeout into a multi-second detour and, with several callers
+   *   in flight, into a probe storm.
+   * - `ECONNREFUSED` says the PORT is closed: the hub restarted on a new port
+   *   or died. Retrying the same dead port only burns the caller's deadline,
+   *   so it propagates at once and the caller re-discovers (which is exactly
+   *   the switch the situation needs, and what keeps `mode: "auto"` offline
+   *   fallback fast).
+   */
+  const attemptAgainst = async (targetBase, { path, restInit, timeoutMs, retryable, callerSignal }) => {
     const makeFetchInit = () => {
       const timeoutSignal = Number.isFinite(timeoutMs) && timeoutMs > 0
         ? AbortSignal.timeout(timeoutMs)
@@ -275,82 +438,27 @@ export function createHubClient({
       return signal ? { ...restInit, signal } : { ...restInit };
     };
 
-    const candidates = getCandidates();
-    if (!activeBase || candidates.join('|') !== lastProbe.candidatesKey) {
-      await hubAvailable();
-    }
-    let base = activeBase ?? candidates[0];
-    if (!base) throw new Error('DSH hub URL is not configured');
-
-    const callerSignal = restInit.signal;
-    const retryable = isIdempotentMethod(restInit.method);
-
-    /**
-     * Fetch ONE attempt against `targetBase`, retrying transient blips on that
-     * SAME base.
-     *
-     * Two error families are treated differently, because they mean different
-     * things:
-     *
-     * - A transient failure (`TimeoutError`, `ECONNRESET`, `UND_ERR_SOCKET`,
-     *   an internal timeout abort) says the hub was busy or the socket blipped.
-     *   The first retries stay on `base`: a single slow response from a healthy
-     *   hub must not be read as "the hub moved". Doing that used to bump
-     *   `stateEpoch`, drop `activeBase` and force a full re-discovery — turning
-     *   a one-off timeout into a multi-second detour and, with several callers
-     *   in flight, into a probe storm.
-     * - `ECONNREFUSED` says the PORT is closed: the hub restarted on a new port
-     *   or died. Retrying the same dead port only burns the caller's deadline,
-     *   so it propagates at once and the caller re-discovers (which is exactly
-     *   the switch the situation needs, and what keeps `mode: "auto"` offline
-     *   fallback fast).
-     */
-    const attemptAgainst = async (targetBase) => {
-      let lastErr = null;
-      for (let attempt = 0; attempt <= GET_RETRY_DELAYS_MS.length; attempt += 1) {
-        if (callerSignal?.aborted) throw lastErr ?? new Error('request aborted by caller');
-        try {
-          return await fetchImpl(`${targetBase}/_dsh/dsh-crew${path}`, makeFetchInit());
-        } catch (err) {
-          lastErr = err;
-          const transient = !isConnRefused(err)
-            && (isTransientTransportError(err) || isOwnTimeoutAbort(err, callerSignal));
-          // POSTs are never retried (the request may already have landed); a
-          // caller-initiated abort is final; a closed port is final here.
-          if (!retryable || !transient) throw err;
-          if (attempt === GET_RETRY_DELAYS_MS.length) throw err;
-          await sleep(GET_RETRY_DELAYS_MS[attempt]);
-        }
-      }
-      throw lastErr ?? new Error('hub request failed');
-    };
-
-    const attempted = base;
-    let res;
-    try {
-      res = await attemptAgainst(base);
-    } catch (err) {
-      // Re-discovery is the LAST resort, not the first response to a hiccup:
-      // only an exhausted same-base ladder (or an outright refusal) gets here.
-      // A CAS check keeps a stale caller from clobbering a base another request
-      // already moved on to.
-      if (activeBase === attempted) {
-        stateEpoch += 1;
-        activeBase = null;
-        lastProbe = { at: 0, ok: false, base: null, candidatesKey: null };
-      }
-      const callerAborted = Boolean(callerSignal?.aborted);
-      // A refused TCP port means the request never reached any server, so even
-      // a non-idempotent POST can safely re-discover a restarted hub port.
-      const safeToRetry = retryable || isConnRefused(err);
-      if (!callerAborted && safeToRetry && (await hubAvailable({ force: true })) && activeBase) {
-        base = activeBase;
-        res = await attemptAgainst(base);
-      } else {
-        throw err;
+    let lastErr = null;
+    for (let attempt = 0; attempt <= GET_RETRY_DELAYS_MS.length; attempt += 1) {
+      if (callerSignal?.aborted) throw lastErr ?? new Error('request aborted by caller');
+      try {
+        return await fetchImpl(`${targetBase}/_dsh/dsh-crew${path}`, makeFetchInit());
+      } catch (err) {
+        lastErr = err;
+        const transient = !isConnRefused(err)
+          && (isTransientTransportError(err) || isOwnTimeoutAbort(err, callerSignal));
+        // POSTs are never retried (the request may already have landed); a
+        // caller-initiated abort is final; a closed port is final here.
+        if (!retryable || !transient) throw err;
+        if (attempt === GET_RETRY_DELAYS_MS.length) throw err;
+        await sleep(GET_RETRY_DELAYS_MS[attempt]);
       }
     }
+    throw lastErr ?? new Error('hub request failed');
+  };
 
+  /** Parse one hub answer into its body, or throw a status/code-carrying Error. */
+  const interpretResponse = async (res) => {
     const raw = await res.text();
     let body = null;
     if (raw !== '') {
@@ -368,43 +476,108 @@ export function createHubClient({
       // A refusal carries a stable machine-readable code next to its prose
       // (SESSION_BUSY / SESSION_CLOSED / SESSION_CWD_MISMATCH /
       // SESSION_PRESET_MISMATCH / SESSION_RESUME_FAILED / INVALID_PERSISTENT_ARGS
-      // / PERSISTENT_SESSIONS_DISABLED ...), so callers can branch on the reason
-      // instead of matching English. Only attached when the hub actually sent
-      // one: `err.code` is otherwise undefined, never a stale/guessed value.
+      // / PERSISTENT_SESSIONS_DISABLED / HUB_SHUTTING_DOWN ...), so callers can
+      // branch on the reason instead of matching English. Only attached when the
+      // hub actually sent one: `err.code` is otherwise undefined, never a
+      // stale/guessed value.
       const code = body && typeof body === 'object' ? body.code : undefined;
       if (code !== undefined) err.code = code;
       throw err;
     }
     return body;
+  };
+
+  /**
+   * The DYNAMIC request path: probes candidates, follows a moved hub, and
+   * re-discovers on a refused port. Backs `hub`.
+   */
+  async function call(path, init) {
+    const { timeoutMs = 30_000, ...restInit } = init ?? {};
+
+    const candidates = getCandidates();
+    if (!activeBase || candidates.join('|') !== lastProbe.candidatesKey) {
+      await hubAvailable();
+    }
+    let base = activeBase ?? candidates[0];
+    if (!base) throw new Error('DSH hub URL is not configured');
+
+    const callerSignal = restInit.signal;
+    const retryable = isIdempotentMethod(restInit.method);
+    const request = (targetBase) => attemptAgainst(targetBase, {
+      path, restInit, timeoutMs, retryable, callerSignal,
+    });
+
+    const attempted = base;
+    let res;
+    try {
+      res = await request(base);
+    } catch (err) {
+      // Re-discovery is the LAST resort, not the first response to a hiccup:
+      // only an exhausted same-base ladder (or an outright refusal) gets here.
+      // A CAS check keeps a stale caller from clobbering a base another request
+      // already moved on to.
+      if (activeBase === attempted) {
+        stateEpoch += 1;
+        activeBase = null;
+        lastProbe = { at: 0, ok: false, base: null, candidatesKey: null };
+      }
+      const callerAborted = Boolean(callerSignal?.aborted);
+      // A refused TCP port means the request never reached any server, so even
+      // a non-idempotent POST can safely re-discover a restarted hub port.
+      const safeToRetry = retryable || isConnRefused(err);
+      if (!callerAborted && safeToRetry && (await hubAvailable({ force: true })) && activeBase) {
+        base = activeBase;
+        res = await request(base);
+      } else {
+        throw err;
+      }
+    }
+
+    return interpretResponse(res);
   }
 
   /**
-   * One long-poll may never outlive the runtime's request timeouts. Node's
-   * fetch (undici) aborts a request whose response headers have not arrived
-   * within 300 s, and the hub sends nothing until the job settles — so a
-   * `?wait=2700` poll dies at five minutes with a bare "fetch failed" while the
-   * job keeps running server-side. Measured on 2026-08-19: dispatches of 2 s and
-   * 4 m 03 s returned normally; 14 m, 22 m, 35 m and 41 m all failed that way.
-   * Slicing the wait keeps every individual request short enough that no
-   * runtime, proxy or load balancer can cut it.
+   * The PINNED request path: every request goes to `pinnedBase`, forever.
+   *
+   * No candidate lookup, no re-discovery, and — deliberately — no writes to
+   * `activeBase` / `lastProbe` / `stateEpoch`: reading a job on hub A must not
+   * move this process's notion of "the" hub, and a refused port must surface as
+   * an error the caller can report rather than a silent switch to a hub that
+   * never knew the job.
    */
-  const MAX_POLL_SLICE_SECONDS = 60;
+  function pinnedCall(pinnedBase) {
+    return async (path, init) => {
+      const { timeoutMs = 30_000, ...restInit } = init ?? {};
+      const res = await attemptAgainst(pinnedBase, {
+        path,
+        restInit,
+        timeoutMs,
+        retryable: isIdempotentMethod(restInit.method),
+        callerSignal: restInit.signal,
+      });
+      return interpretResponse(res);
+    };
+  }
 
-  const hub = {
-    probe: (binding) => call('/worker-probe', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(binding) }).then(b => b.result),
+  /**
+   * Build the full jobs/sessions API over one request function, so `hub` and a
+   * pinned client share the exact same surface and error handling.
+   */
+  const buildApi = (request) => ({
+    probe: (binding) => request('/worker-probe', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(binding) }).then(b => b.result),
     spawn: (spec) => {
       const payload = {
         ...spec,
         ...(spec?.permission !== undefined ? { permission: spec.permission } : {}),
         ...(spec?.preset !== undefined ? { preset: spec.preset } : {}),
       };
-      return call('/jobs', {
+      return request('/jobs', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(payload),
       }).then((b) => b.job);
     },
-    list: () => call('/jobs').then((b) => b.jobs),
+    list: () => request('/jobs').then((b) => b.jobs),
     /**
      * Event-driven multi-job wait (`GET /jobs/wait`).
      *
@@ -424,7 +597,7 @@ export function createHubClient({
       params.set('mode', mode);
       params.set('wait', String(wait));
       params.set('coalesce_ms', String(coalesceMs));
-      return call(`/jobs/wait?${params.toString()}`, {
+      return request(`/jobs/wait?${params.toString()}`, {
         timeoutMs: Math.max(30_000, wait * 1000 + 15_000),
         ...(signal === undefined ? {} : { signal }),
       });
@@ -436,7 +609,7 @@ export function createHubClient({
      * the batch with nothing left running — which is what makes a fan-out of
      * 8–10 workers safe to hand over at once.
      */
-    spawnBatch: (jobs) => call('/jobs/batch', {
+    spawnBatch: (jobs) => request('/jobs/batch', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ jobs }),
@@ -446,7 +619,7 @@ export function createHubClient({
     // MCP server is a separate process with no ctx.llm. Returns [] rather than
     // throwing when the hub is too old to serve the route, so a stale hub
     // degrades to "cannot enumerate" instead of breaking the config tool.
-    providers: () => call('/providers').then((b) => ({
+    providers: () => request('/providers').then((b) => ({
       providers: b.providers ?? [],
       bindings: b.bindings ?? null,
     })).catch(() => ({ providers: [], bindings: null })),
@@ -457,7 +630,7 @@ export function createHubClient({
       for (;;) {
         const remaining = Math.ceil((deadline - Date.now()) / 1000);
         const slice = waitSeconds <= 0 ? 0 : Math.max(1, Math.min(MAX_POLL_SLICE_SECONDS, remaining));
-        const job = await call(`/jobs/${id}?wait=${slice}`, { timeoutMs: (slice + 30) * 1000 }).then((b) => b.job);
+        const job = await request(`/jobs/${id}?wait=${slice}`, { timeoutMs: (slice + 30) * 1000 }).then((b) => b.job);
         if (job.status !== 'running' || waitSeconds <= 0 || Date.now() >= deadline) return job;
       }
     },
@@ -469,7 +642,7 @@ export function createHubClient({
     // (spawn / sessionTurn / closeSession / probe). Sending neither made every
     // MCP `dsh_worker_cancel` fail with 415 — a client-side regression, not a
     // guard bug.
-    cancel: (id) => call(`/jobs/${id}/cancel`, {
+    cancel: (id) => request(`/jobs/${id}/cancel`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({}),
@@ -480,18 +653,187 @@ export function createHubClient({
     // returns immediately with the job view (the turn itself runs in the hub),
     // so the caller waits through the ordinary `get(id, waitSeconds)` path.
     // The session id is path-encoded: it is opaque hub data, not a slug.
-    sessionTurn: (sessionId, spec) => call(`/sessions/${encodeURIComponent(sessionId)}/turns`, {
+    sessionTurn: (sessionId, spec) => request(`/sessions/${encodeURIComponent(sessionId)}/turns`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(spec ?? {}),
     }).then((b) => b.job),
-    listSessions: () => call('/sessions').then((b) => b.sessions ?? []),
-    closeSession: (sessionId) => call(`/sessions/${encodeURIComponent(sessionId)}/close`, {
+    listSessions: () => request('/sessions').then((b) => b.sessions ?? []),
+    closeSession: (sessionId) => request(`/sessions/${encodeURIComponent(sessionId)}/close`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({}),
     }).then(({ ok, ...rest }) => rest),
-  };
+  });
+
+  const hub = buildApi(call);
+
+  /**
+   * A client pinned to ONE base URL.
+   *
+   * Dispatched work belongs to the hub that accepted it. Discovery keeps
+   * moving (a Desktop instance opens, publishes its ephemeral port, a managed
+   * hub drains), so a follow-up `get` / `waitJobs` / `sessionTurn` must talk to
+   * the ORIGINAL hub — otherwise it reads someone else's job list and reports
+   * "no such job" for a job that is running perfectly well one port over.
+   *
+   * @param {string} pinnedUrl absolute http(s) hub base URL
+   */
+  function forBase(pinnedUrl) {
+    const base = normalizePinnedUrl(pinnedUrl);
+    const api = buildApi(pinnedCall(base));
+    return {
+      ...api,
+      /** The normalized base this client is pinned to. */
+      url: base,
+      /** Liveness of THIS base (a draining hub is not "available"). */
+      ping: () => pingBase(base),
+      /** Full identity of THIS base (`managed` / `draining` / `kind` / `profile`). */
+      probeInfo: () => probeBaseInfo(base),
+    };
+  }
+
+  hub.forBase = forBase;
+
+  /**
+   * Pick the hub a dispatch should use.
+   *
+   * `target` answers "which KIND of hub does the caller want":
+   *   - `desktop`: a non-managed (DSH Desktop / manual) hub only. NEVER starts
+   *     anything: a Desktop user who has not opened Desktop gets `null`, which
+   *     is the whole point of the option.
+   *   - `web`:    managed/manual web hubs only, and the ONLY target that may
+   *     cold-start a managed `dsh web`.
+   *   - `auto`:   Desktop first, then an alive managed hub, then (when the
+   *     caller allows it) a cold start.
+   *
+   * `allowAutoStart` is the per-call permission. Read-only / control tools pass
+   * `false` so inspecting configuration can never spawn a hub.
+   *
+   * @returns {Promise<{url: string, kind: string|null, managed: boolean, reused?: boolean}|null>}
+   */
+  async function resolveHubTarget(options = {}) {
+    const {
+      target = 'auto',
+      autoStart = true,
+      profile = 'web',
+      bootTimeoutSec = 25,
+      idleShutdownSec = 300,
+      allowAutoStart = false,
+      env: envOverride,
+      config,
+      discovery,
+      managedDiscovery,
+      ensureManaged = ensureManagedWebHub,
+    } = options && typeof options === 'object' ? options : {};
+
+    // `!== undefined` on purpose: an explicit `{}` means "no variables", which
+    // is a legitimate caller request; only an absent override inherits this
+    // client's env.
+    const effectiveEnv = envOverride !== undefined ? envOverride : env;
+    const cfg = config !== undefined ? config : safeRead(readConfig);
+    const disc = discovery !== undefined ? discovery : safeRead(readDiscovery);
+    const managedDisc = managedDiscovery !== undefined ? managedDiscovery : safeRead(readManagedDiscovery);
+
+    const envRaw = pluginEnv('CREW_HUB', effectiveEnv ? { env: effectiveEnv } : undefined);
+    const explicitEnvUrl = typeof envRaw === 'string' && stripTrailingSlash(envRaw) !== ''
+      ? stripTrailingSlash(envRaw)
+      : null;
+
+    const candidates = resolveHubCandidates({ env: effectiveEnv, config: cfg, discovery: disc });
+
+    /** The managed hub's own record, but only while its owner is alive. */
+    const managedRecordUrl = () => {
+      if (!managedDisc) return null;
+      if (isPidAlive(managedDisc.pid) === false) return null;
+      return stripTrailingSlash(normalizeLoopbackHubUrl(managedDisc.url) ?? '') || null;
+    };
+
+    /**
+     * Cold-start a managed web hub. A failed boot is reported as "no hub"
+     * rather than as a thrown error: every caller of this function is a tool
+     * that already has a documented "hub unavailable" answer, and turning a
+     * missing `dsh` binary into an exception would replace that answer with a
+     * crash (and, in `mode: "hub"`, with the wrong refusal code).
+     */
+    const launch = async () => {
+      if (!(allowAutoStart && autoStart)) return null;
+      try {
+        const launched = await ensureManaged({ profile, bootTimeoutSec, idleShutdownSec, env: effectiveEnv });
+        const url = stripTrailingSlash(launched?.url);
+        if (url === '') return null;
+        return {
+          url,
+          kind: launched.kind ?? 'web-managed',
+          managed: true,
+          reused: Boolean(launched.reused),
+        };
+      } catch {
+        return null;
+      }
+    };
+
+    if (target === 'desktop') {
+      // Non-managed only, and never a cold start: a managed web hub is NOT what
+      // `hub_target: 'desktop'` asked for.
+      for (const candidate of candidates) {
+        const info = await probeBaseInfo(candidate);
+        if (info?.ok && !info.draining && !info.managed) {
+          return { url: candidate, kind: info.kind ?? 'desktop', managed: false };
+        }
+      }
+      return null;
+    }
+
+    if (target === 'web') {
+      // An explicit DSHPLUGIN_CREW_HUB is a complete answer: probing anything
+      // else would silently ignore what the user pinned.
+      if (explicitEnvUrl) {
+        const info = await probeBaseInfo(explicitEnvUrl);
+        if (info?.ok && !info.draining) {
+          return {
+            url: explicitEnvUrl,
+            kind: info.managed ? 'web-managed' : 'web-manual',
+            managed: Boolean(info.managed),
+          };
+        }
+        return null;
+      }
+      const discUrl = managedRecordUrl();
+      if (discUrl) {
+        const info = await probeBaseInfo(discUrl);
+        if (info?.ok && !info.draining) return { url: discUrl, kind: 'web-managed', managed: true };
+      }
+      return launch();
+    }
+
+    // ---------- auto ----------
+    const probedUrls = new Set();
+    for (const candidate of candidates) {
+      probedUrls.add(candidate);
+      const info = await probeBaseInfo(candidate);
+      if (info?.ok && !info.draining) {
+        return {
+          url: candidate,
+          kind: info.kind ?? (info.managed ? 'web-managed' : 'desktop'),
+          managed: Boolean(info.managed),
+        };
+      }
+    }
+    // An explicit override that did not answer must NOT be replaced by a
+    // cold-started hub: `DSHPLUGIN_CREW_HUB` names ONE hub, and a caller that
+    // pointed it at a dead port (a test, a script, a mistaken export) gets
+    // "unavailable" — never an unrelated real `dsh web` boot.
+    if (explicitEnvUrl) return null;
+
+    const discUrl = managedRecordUrl();
+    if (discUrl && !probedUrls.has(discUrl)) {
+      const info = await probeBaseInfo(discUrl);
+      if (info?.ok && !info.draining) return { url: discUrl, kind: 'web-managed', managed: true };
+    }
+
+    return launch();
+  }
 
   const getActiveHubUrl = () => activeBase;
   const resetHubClientState = () => {
@@ -502,8 +844,28 @@ export function createHubClient({
     inFlightProbe = null;
   };
 
-  return { hubAvailable, hub, getActiveHubUrl, resetHubClientState };
+  return {
+    hubAvailable,
+    hub,
+    getActiveHubUrl,
+    resetHubClientState,
+    forBase,
+    probeBaseInfo,
+    pingBase,
+    resolveHubTarget,
+    /** Instance-bound draining retry: resets THIS client's cached base. */
+    withDrainingRetry: (resolveTarget, fn) => withDrainingRetryUsing(resetHubClientState, resolveTarget, fn),
+  };
 }
 
 const defaultClient = createHubClient();
-export const { hubAvailable, hub, getActiveHubUrl, resetHubClientState } = defaultClient;
+export const {
+  hubAvailable,
+  hub,
+  getActiveHubUrl,
+  resetHubClientState,
+  forBase,
+  probeBaseInfo,
+  pingBase,
+  resolveHubTarget,
+} = defaultClient;

@@ -959,6 +959,157 @@ test('runWatch: next_watch_cmd quotes a script path that contains spaces', async
 });
 
 // ---------------------------------------------------------------------------
+// 11. --hub-url: the watcher is PINNED to the hub that accepted the jobs
+// ---------------------------------------------------------------------------
+
+test('parseWatchArgs: --hub-url accepts a loopback URL in both spellings and normalizes it', () => {
+  const spaced = parseWatchArgs(['--job', 'a', '--hub-url', 'http://127.0.0.1:4567'], { DSH_WATCH_POLL_MS: '20' });
+  assert.equal(spaced.ok, true);
+  assert.equal(spaced.hubUrl, 'http://127.0.0.1:4567');
+
+  const equals = parseWatchArgs(['--job', 'a', '--hub-url=http://localhost:4568'], { DSH_WATCH_POLL_MS: '20' });
+  assert.equal(equals.ok, true);
+  assert.equal(equals.hubUrl, 'http://localhost:4568');
+
+  // Normalization is the hub-discovery rule, so a trailing slash and a
+  // wildcard bind host both come back canonical.
+  assert.equal(
+    parseWatchArgs(['--job', 'a', '--hub-url', 'http://0.0.0.0:4569/'], { DSH_WATCH_POLL_MS: '20' }).hubUrl,
+    'http://127.0.0.1:4569',
+  );
+
+  // Omitted -> null, never undefined-shaped garbage.
+  assert.equal(parseWatchArgs(['--job', 'a'], { DSH_WATCH_POLL_MS: '20' }).hubUrl, null);
+});
+
+test('parseWatchArgs: an invalid --hub-url is a bad_args error', () => {
+  for (const bad of ['http://evil.example:3080', 'not-a-url', 'http://127.0.0.1', 'ftp://127.0.0.1:3080', '']) {
+    const parsed = parseWatchArgs(['--job', 'a', '--hub-url', bad], { DSH_WATCH_POLL_MS: '20' });
+    assert.equal(parsed.ok, false, `--hub-url ${JSON.stringify(bad)} must be refused`);
+    assert.equal(parsed.r, 'bad_args');
+    assert.equal(parsed.error, 'invalid --hub-url');
+  }
+});
+
+test('runWatch({ hubUrl }) watches through a PINNED client and ignores discovery', async () => {
+  const pinned = await startStubHub({ jobs: { 'hub-pinned': [{ status: 'done', stopReason: 'completed', step: 4 }] } });
+  // The dynamic client would go here via DSHPLUGIN_CREW_HUB; the pin must win.
+  const other = await startStubHub({ jobs: {} });
+  const previousHub = process.env.DSHPLUGIN_CREW_HUB;
+  process.env.DSHPLUGIN_CREW_HUB = other.url;
+  try {
+    const result = await runWatch({ jobs: ['hub-pinned'], hubUrl: pinned.url });
+    assert.equal(result.ok, true);
+    assert.equal(result.r, 'settled');
+    assert.equal(result.settled[0].id, 'hub-pinned');
+    assert.ok(waitRequests(pinned).length >= 1, 'the pinned hub served the wait');
+    assert.equal(waitRequests(other).length, 0, 'the env-configured hub was never contacted');
+  } finally {
+    if (previousHub === undefined) delete process.env.DSHPLUGIN_CREW_HUB;
+    else process.env.DSHPLUGIN_CREW_HUB = previousHub;
+    await pinned.close();
+    await other.close();
+  }
+});
+
+test('runWatch: an invalid hubUrl is a bad_args refusal with no hub traffic', async () => {
+  const stub = await startStubHub({ jobs: { a: [{ status: 'done' }] } });
+  try {
+    const result = await runWatch({ jobs: ['a'], hubUrl: 'http://evil.example:3080' });
+    assert.equal(result.ok, false);
+    assert.equal(result.r, 'bad_args');
+    assert.equal(result.e, 'invalid --hub-url');
+    assert.equal(stub.requests.length, 0);
+  } finally {
+    await stub.close();
+  }
+});
+
+test('runWatch: an injected hub client still wins over hubUrl (test doubles keep working)', async () => {
+  let called = 0;
+  const result = await runWatch({
+    jobs: ['x'],
+    hubUrl: 'http://127.0.0.1:4567',
+    hub: {
+      waitJobs: async ({ ids }) => {
+        called += 1;
+        return { ok: true, settled: [settledView(ids[0])], running: [], missing: [] };
+      },
+    },
+  });
+  assert.equal(result.r, 'settled');
+  assert.equal(called, 1, 'the injected client carried the watch');
+});
+
+test('runWatch: next_watch_cmd carries --hub-url so the relay stays on the same hub', async () => {
+  const relay = await runWatch({
+    jobs: ['a', 'b'],
+    mode: 'any',
+    hubUrl: 'http://127.0.0.1:4567',
+    hub: { waitJobs: async () => ({ ok: true, settled: [settledView('a')], running: ['b'], missing: [] }) },
+  });
+  assert.equal(relay.r, 'settled');
+  assert.deepEqual(relay.run, ['b']);
+  assert.equal(
+    relay.next_watch_cmd,
+    `node ${WATCH_SCRIPT} --job b --mode any --coalesce 0 --deadline 0 --hub-url http://127.0.0.1:4567`,
+  );
+
+  // Without a pin the command is byte-identical to the pre-v0.4.0 form.
+  const unpinned = await runWatch({
+    jobs: ['a', 'b'],
+    mode: 'any',
+    hub: { waitJobs: async () => ({ ok: true, settled: [settledView('a')], running: ['b'], missing: [] }) },
+  });
+  assert.equal(unpinned.next_watch_cmd, `node ${WATCH_SCRIPT} --job b --mode any --coalesce 0 --deadline 0`);
+});
+
+test('CLI: --hub-url is honored end to end and survives into next_watch_cmd', { timeout: 20_000 }, async () => {
+  const pinned = await startStubHub({ jobs: { 'hub-p1': [{ status: 'running' }], 'hub-p2': [{ status: 'running' }] } });
+  const other = await startStubHub({ jobs: {} });
+  try {
+    const args = ['--job', 'hub-p1,hub-p2', '--mode', 'any', '--hub-url', pinned.url];
+    // The env points somewhere else on purpose: the flag must win.
+    const run = runCli(args, { DSHPLUGIN_CREW_HUB: other.url });
+    await waitFor(() => waitRequests(pinned).length >= 1);
+    pinned.setJobs({
+      'hub-p1': [{ status: 'done', stopReason: 'completed', step: 2 }],
+      'hub-p2': [{ status: 'running', step: 1 }],
+    });
+    pinned.releaseWaits();
+
+    const out = await run;
+    assert.equal(out.code, EXIT_CODES.settled);
+    const line = parseSingleLine(out.stdout);
+    assert.equal(line.r, 'settled');
+    assert.deepEqual(line.run, ['hub-p2']);
+    assert.equal(
+      line.next_watch_cmd,
+      `node ${WATCH_SCRIPT} --job hub-p2 --mode any --coalesce 0 --deadline 0 --hub-url ${pinned.url}`,
+    );
+    assert.equal(waitRequests(other).length, 0, 'the env hub was never used');
+  } finally {
+    await pinned.close();
+    await other.close();
+  }
+});
+
+test('CLI: an invalid --hub-url exits 1 with r === "bad_args"', { timeout: 20_000 }, async () => {
+  const stub = await startStubHub({ jobs: { a: [{ status: 'done' }] } });
+  try {
+    const out = await runCli(['--job', 'a', '--hub-url', 'http://evil.example:3080'], { DSHPLUGIN_CREW_HUB: stub.url });
+    assert.equal(out.code, EXIT_CODES.badArgs);
+    const line = parseSingleLine(out.stdout);
+    assert.equal(line.ok, false);
+    assert.equal(line.r, 'bad_args');
+    assert.match(line.e, /invalid --hub-url/);
+    assert.equal(stub.requests.length, 0, 'bad args must not reach any hub');
+  } finally {
+    await stub.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
 // helpers
 // ---------------------------------------------------------------------------
 
