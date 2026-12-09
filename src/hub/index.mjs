@@ -16,10 +16,17 @@ import { listProviderCatalog } from '../provider-catalog.mjs';
 import {
   normalizeLoopbackHubUrl,
   writeHubDiscovery,
+  writeManagedHubDiscovery,
   removeHubDiscoveryIfOwned,
+  removeManagedHubDiscoveryIfOwned,
   extractWebServerUrl,
   extractRequestLoopbackUrl,
 } from '../hub-discovery.mjs';
+import {
+  createManagedHubLifecycle,
+  isManagedHubEnv,
+  readManagedIdleShutdownSec,
+} from './managed-lifecycle.mjs';
 import {
   resolveWorkerPermission,
   resolveEffectivePreset,
@@ -70,6 +77,16 @@ export {
   resolveOptionalCount,
   resolveStallTimeoutSec,
   settleJob,
+};
+
+// The managed lifecycle helpers, re-exported for the same reason: the env
+// readers are useful to any caller that has to make the same decision
+// ("is this process a managed hub?") without importing the module twice (the
+// realm rule makes a second instance a symbol-identity hazard).
+export {
+  createManagedHubLifecycle,
+  isManagedHubEnv,
+  readManagedIdleShutdownSec,
 };
 
 // Persistent-session pool limits. The tombstone table is bounded so a
@@ -464,6 +481,13 @@ export class WorkerRegistry {
     // Setting this to `false` disables the hub-side report write entirely
     // (a test, or an operator who only wants the MCP-layer offload).
     this.offloadReports = options.offloadReports ?? true;
+    // Managed-lifecycle activity hook. A managed web hub retires itself after a
+    // period with NOTHING happening, so every entry point that starts or ends
+    // real work resets its idle clock through this. Optional and contained: the
+    // hook is observational, so a hook that throws must never cost a dispatch
+    // or a settlement. `null` on a manual Desktop / manual `dsh web` hub, where
+    // there is no lifecycle to feed.
+    this.onActivity = typeof options.onActivity === 'function' ? options.onActivity : null;
     if (Number.isFinite(this.reaperIntervalMs) && this.reaperIntervalMs > 0) {
       this.reaperTimer = setInterval(() => {
         if (!(this.reaperIntervalMs > 0)) return;
@@ -600,6 +624,10 @@ export class WorkerRegistry {
    * Called by `settleJob` through `registry.onJobSettled`. Returns the job.
    */
   onJobSettled(job) {
+    // A settlement is the other half of "work happened": a long turn that ends
+    // must restart the idle clock, or the managed hub could retire at the very
+    // moment its last result became readable.
+    this.notifyActivity();
     if (job === null || job === undefined) return job;
     job.settleSeq = ++this.settleSeq;
 
@@ -650,6 +678,19 @@ export class WorkerRegistry {
   }
 
   /**
+   * Tell the managed lifecycle that real work just happened.
+   *
+   * Contained on purpose: this is an OBSERVATION, so a lifecycle that is absent
+   * (a manual Desktop hub), that throws, or that is mid-shutdown must never
+   * change what a dispatch or a settlement does. An idle clock that misses one
+   * tick is harmless; a job that fails to start because telemetry threw is not.
+   */
+  notifyActivity() {
+    if (this.onActivity === null) return;
+    try { this.onActivity(); } catch { /* activity reporting must never break work */ }
+  }
+
+  /**
    * Dispatch one unit of work.
    *
    * `sessionId` resumes a persistent session (a later turn); `persistent: true`
@@ -657,6 +698,7 @@ export class WorkerRegistry {
    * the original one-shot job, unchanged.
    */
   async spawn(spec = {}) {
+    this.notifyActivity();
     const sessionId = nonBlank(spec?.sessionId);
     if (sessionId !== null) return this.spawnPersistentTurn({ ...spec, sessionId });
     if (spec?.persistent === true) return this.spawnPersistentSession(spec);
@@ -1300,6 +1342,7 @@ export class WorkerRegistry {
    * separate ones.
    */
   async spawnBatch(specs = []) {
+    this.notifyActivity();
     if (!Array.isArray(specs) || specs.length === 0) {
       throw new HubRequestError(
         'jobs must be a non-empty array',
@@ -2270,6 +2313,7 @@ export class WorkerRegistry {
 
   /** Append one turn to an existing persistent session. */
   async spawnPersistentTurn(spec = {}) {
+    this.notifyActivity();
     const sessionId = nonBlank(spec.sessionId);
     if (sessionId === null) {
       throw new HubRequestError('session_id is required', { status: 400, code: 'INVALID_PERSISTENT_ARGS' });
@@ -2653,6 +2697,26 @@ function requireJsonContentType(res, req) {
 }
 
 /**
+ * The uniform refusal for a WRITE dispatch that arrives while a managed hub is
+ * draining.
+ *
+ * 503 rather than 4xx on purpose: the request is well-formed and the caller did
+ * nothing wrong — this hub is retiring, so the honest answer is "not right now,
+ * ask someone else". `HUB_SHUTTING_DOWN` is the stable code the MCP layer
+ * branches on to re-discover a hub instead of surfacing a generic error.
+ *
+ * Only reachable on a managed hub: a manual Desktop or manual `dsh web` instance
+ * never drains, so this refusal cannot appear there.
+ */
+function sendShuttingDown(res) {
+  sendJson(res, 503, {
+    ok: false,
+    error: 'managed hub is shutting down',
+    code: 'HUB_SHUTTING_DOWN',
+  });
+}
+
+/**
  * Does this request come from loopback AND claim a loopback Host?
  *
  * Two independent checks, both required:
@@ -2824,10 +2888,93 @@ function readHubConfigSync() {
 
 export async function apply(ctx) {
   seedLangFromHost(ctx);
-  const hub = new WorkerRegistry(ctx);
+  // Config defaults come FIRST: the managed lifecycle below reads
+  // `hub_idle_shutdown_sec` out of that config, and every dispatch reads its
+  // tier binding out of it.
   await primeHubConfigDefaults();
+
+  const hub = new WorkerRegistry(ctx);
   hub.getConfig = () => readHubConfigSync();
+
   const disposers = [];
+  // The `inject(['webServer'])` scope owns its own route disposers. `webTeardown`
+  // is how the managed shutdown hook reaches them.
+  let webTeardown = null;
+  let teardownRan = false;
+
+  /**
+   * Tear this plugin down exactly once.
+   *
+   * BOTH the Cordis disposer (the function `apply` returns) and the managed
+   * shutdown hook call this, and on a retiring hub both really do run. Running
+   * the effects twice would drop each route twice and — worse — re-run
+   * `cleanupDiscovery` against a discovery record a successor hub may already
+   * own. `disposers.reverse()` is destructive too, so a second pass would walk
+   * an array the first pass already emptied.
+   */
+  const runTeardown = () => {
+    if (teardownRan) return;
+    teardownRan = true;
+    try { webTeardown?.(); } catch { /* a route that cannot detach must not block the rest */ }
+    for (const d of disposers.reverse()) { try { d(); } catch {} }
+  };
+
+  // ---------- managed hub lifecycle (opt-in, launcher-controlled) ----------
+  //
+  // Everything below is INERT unless THIS process was cold-started by the
+  // managed launcher (DSHPLUGIN_CREW_MANAGED_HUB=1). A DSH Desktop profile or a
+  // manually started `dsh web` therefore keeps every pre-v0.4.0 behaviour
+  // exactly: it never retires itself, and it always publishes `hub.json`.
+  const lifecycle = createManagedHubLifecycle({
+    enabled: isManagedHubEnv(process.env),
+    profile: process.env.DSHPLUGIN_CREW_HUB_PROFILE?.trim() || 'web',
+    idleShutdownSec: readManagedIdleShutdownSec(
+      process.env,
+      readHubConfigSync().hub_idle_shutdown_sec ?? 300,
+    ),
+    // What counts as "the hub is in use": a live one-shot/persistent turn, or a
+    // live persistent session pool member. A parked HTTP waiter is tracked by the
+    // lifecycle itself (enterWaiter / leaveWaiter).
+    getActivityCounts: () => ({
+      runningJobs: [...hub.jobs.values()].filter((j) => j.status === 'running').length,
+      activePersistentSessions: hub.persistentSessions.size,
+    }),
+    onShutdown: async () => {
+      // Stop serving first (routes, discovery, tools), then tear down runtimes:
+      // no client may observe a hub that answers without its discovery record,
+      // and no job may outlive the process that owns it.
+      runTeardown();
+      await hub.dispose();
+    },
+    logger: ctx.logger,
+  });
+  hub.onActivity = () => lifecycle.touchActivity();
+
+  // The singleton fence runs BEFORE any discovery write, any tool registration
+  // and any route mount: a duplicate must leave the incumbent's records and
+  // effects untouched. `hub.dispose()` releases the reaper timer the constructor
+  // already armed, so a refused duplicate leaks nothing.
+  if (lifecycle.isManaged()) {
+    let fence;
+    try {
+      fence = await lifecycle.checkSingletonFence();
+    } catch (err) {
+      // An inconclusive fence is NOT permission to boot a second hub — but it is
+      // also no reason to refuse to serve. The on-disk records still decide, and
+      // the launcher's own boot lock already serialised cold starts.
+      ctx.logger?.warn?.(`dsh-crew: managed hub singleton check failed: ${err?.message ?? err}`);
+      fence = { duplicate: false };
+    }
+    if (fence.duplicate) {
+      ctx.logger?.info?.(
+        `dsh-crew: managed hub ${process.pid} standing down; `
+        + `${fence.existing?.pid} already serves ${fence.existing?.url}`,
+      );
+      hub.onActivity = null;
+      await hub.dispose();
+      return () => {};
+    }
+  }
 
   // Multimodal bridge: register describe_image / generate_image for the DS
   // model. Config is read per call so settings-page edits apply live.
@@ -2860,9 +3007,27 @@ export async function apply(ctx) {
     const publishHubUrl = (candidate) => {
       const normalized = normalizeLoopbackHubUrl(candidate);
       if (!normalized || normalized === publishedHubUrl) return;
+      // A draining hub must not advertise itself again. The route handlers stay
+      // mounted until the process exits, so a request could otherwise re-publish
+      // a record AFTER `beginShutdown()` already removed it, and a client would
+      // be routed to a port that is closing.
+      if (lifecycle.isDraining()) return;
       try {
-        writeHubDiscovery({ url: normalized, pid: process.pid, startedAt: hubStartedAt });
+        if (lifecycle.isManaged()) {
+          // A managed hub publishes ONLY its own record. `hub.json` belongs to
+          // whatever DSH Desktop instance the user is running beside it, and
+          // overwriting that would hijack the Desktop instance's endpoint.
+          writeManagedHubDiscovery({
+            url: normalized,
+            pid: process.pid,
+            startedAt: hubStartedAt,
+            profile: lifecycle.profile,
+          });
+        } else {
+          writeHubDiscovery({ url: normalized, pid: process.pid, startedAt: hubStartedAt });
+        }
         publishedHubUrl = normalized;
+        lifecycle.setPublishedUrl(normalized);
       } catch (err) {
         ctx.logger?.warn?.(`dsh-crew: failed to write hub discovery file: ${err?.message ?? err}`);
       }
@@ -2874,10 +3039,17 @@ export async function apply(ctx) {
       publishHubUrl(extractRequestLoopbackUrl(req));
     };
 
+    const PING_ROUTE = `${ROUTE_BASE}/ping`;
+
     const register = (spec) => webServer.register({
       ...spec,
       handler: async (...args) => {
         captureRequestUrl(args[0]);
+        // Any real request means the hub is being used, so the idle clock
+        // restarts. `/ping` is excluded on purpose: the launcher and every
+        // reconnect probe it, so counting probes as activity would keep an
+        // otherwise idle hub alive forever and defeat the idle shutdown.
+        if (spec.path !== PING_ROUTE) lifecycle.touchActivity();
         return spec.handler(...args);
       },
     });
@@ -2893,6 +3065,16 @@ export async function apply(ctx) {
 
     const cleanupDiscovery = () => {
       if (!publishedHubUrl) return;
+      // Owner-safe in BOTH modes: a record another PID published is left alone,
+      // so a retiring hub can never delete a successor's endpoint.
+      if (lifecycle.isManaged()) {
+        removeManagedHubDiscoveryIfOwned({ pid: process.pid, url: publishedHubUrl });
+        // A managed hub only ever publishes the managed record, but an EARLIER
+        // release published the legacy one — clean it up when this pid still
+        // owns it, or a client would keep being routed to a dead port.
+        removeHubDiscoveryIfOwned({ pid: process.pid, url: publishedHubUrl });
+        return;
+      }
       removeHubDiscoveryIfOwned({ pid: process.pid, url: publishedHubUrl });
     };
     process.once('exit', cleanupDiscovery);
@@ -2910,6 +3092,7 @@ export async function apply(ctx) {
       handler: async (req, res) => {
         if (!isLoopbackRequest(req)) return sendJson(res, 403, { ok: false, error: 'loopback only' });
         if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'POST only' }, { allow: 'POST' });
+        if (lifecycle.isDraining()) return sendShuttingDown(res);
         if (requireJsonContentType(res, req)) return;
         try {
           const body = await readBody(req);
@@ -2938,7 +3121,17 @@ export async function apply(ctx) {
 
     disposers.push(register({
       kind: 'exact', path: `${ROUTE_BASE}/ping`,
-      handler: (req, res) => sendJson(res, 200, { ok: true, service: 'dsh-crew-hub' }),
+      // `/ping` stays a 200 even while draining: it is the liveness/identity
+      // probe, and a hub that is closing is still a hub (the launcher uses
+      // `draining` to decide whether to reuse or cold-start). A 503 here would
+      // make a draining hub look DEAD and start a competing one.
+      handler: (req, res) => sendJson(res, 200, {
+        ok: true,
+        service: 'dsh-crew-hub',
+        managed: lifecycle.isManaged(),
+        draining: lifecycle.isDraining(),
+        ...(lifecycle.isManaged() ? { kind: 'web-managed', profile: lifecycle.profile } : {}),
+      }),
     }));
 
     // WPC14: liveness probe for a ghost job's recorded pid. The panel probes
@@ -3044,6 +3237,10 @@ export async function apply(ctx) {
               if (!res.writableEnded) ac.abort();
             };
             res.on('close', onClose);
+            // A parked waiter is USE, not idleness. WITHOUT this a managed hub
+            // whose last job settled would count as idle and retire while a
+            // caller is still blocked in this very request.
+            lifecycle.enterWaiter();
             try {
               const result = await hub.waitMany({
                 ids,
@@ -3055,17 +3252,32 @@ export async function apply(ctx) {
               if (ac.signal.aborted && !res.writableEnded) return undefined;
               return sendJson(res, 200, result);
             } finally {
+              lifecycle.leaveWaiter();
               try { res.removeListener('close', onClose); } catch {}
             }
           }
           if (req.method === 'GET' && parts.length === 1) {
             const wait = parseWaitSeconds(url.searchParams.get('wait'));
             if (wait === null) return sendJson(res, 400, { ok: false, error: 'wait must be a non-negative integer number of seconds' });
-            const job = await hub.wait(parts[0], Math.min(wait, 600) * 1000);
+            // Only a REAL wait (`wait > 0`) parks this request, so only that form
+            // counts as use. A plain GET stays instant and never touches the
+            // waiter count (that path must not shift the idle clock either).
+            let job;
+            if (wait > 0) {
+              lifecycle.enterWaiter();
+              try {
+                job = await hub.wait(parts[0], Math.min(wait, 600) * 1000);
+              } finally {
+                lifecycle.leaveWaiter();
+              }
+            } else {
+              job = await hub.wait(parts[0], 0);
+            }
             if (!job) return sendJson(res, 404, { ok: false, error: 'no such job' });
             return sendJson(res, 200, { ok: true, job: hub.view(job, true) });
           }
           if (req.method === 'POST' && parts.length === 1 && parts[0] === 'batch') {
+            if (lifecycle.isDraining()) return sendShuttingDown(res);
             if (requireJsonContentType(res, req)) return undefined;
             // 1 MB rather than the 64 KB default: a fan-out of 8–10 self-contained
             // briefs routinely exceeds 64 KB, and the route must not fail on
@@ -3077,6 +3289,7 @@ export async function apply(ctx) {
             return sendJson(res, 200, { ok: true, jobs: spawned.map((j) => hub.view(j)) });
           }
           if (req.method === 'POST' && parts.length === 0) {
+            if (lifecycle.isDraining()) return sendShuttingDown(res);
             if (requireJsonContentType(res, req)) return undefined;
             const payload = await readBody(req);
             const job = await hub.spawn(payload);
@@ -3132,6 +3345,9 @@ export async function apply(ctx) {
             return sendJson(res, 200, { ok: true, sessions: hub.listPersistentSessions() });
           }
           if (req.method === 'POST' && parts.length === 2 && parts[1] === 'turns') {
+            // A turn is a WRITE dispatch: a draining hub refuses it outright
+            // rather than accepting work it will not be alive to finish.
+            if (lifecycle.isDraining()) return sendShuttingDown(res);
             if (requireJsonContentType(res, req)) return undefined;
             const sessionId = decodeURIComponent(parts[0]);
             const body = await readJsonBody(req);
@@ -3334,12 +3550,39 @@ export async function apply(ctx) {
       },
     }));
 
-    return () => { for (const d of disposers.reverse()) d(); };
+    // The managed shutdown hook and the plugin disposer BOTH need this teardown,
+    // and the host may also drop the `webServer` scope on its own. Run it once:
+    // a second pass would call every route disposer again (and re-run the
+    // discovery cleanup) against state the first pass already released.
+    let routesTornDown = false;
+    webTeardown = () => {
+      if (routesTornDown) return;
+      routesTornDown = true;
+      for (const d of disposers.reverse()) { try { d(); } catch {} }
+    };
+    // Cordis may inject `webServer` AFTER the plugin was already disposed (a
+    // host that is shutting down while the service graph settles). Then there is
+    // nobody left to call this teardown, and the routes would keep answering on
+    // a hub that is gone — so a late mount is torn down immediately.
+    if (teardownRan) webTeardown();
+    return webTeardown;
   });
 
-  ctx.logger?.info?.('dsh-crew hub mounted (jobs API + installer endpoints + multimodal tools)');
+  // A managed hub arms its idle self-shutdown only after the routes are mounted
+  // (a hub that retires before it can serve is not a hub). `0` disables it
+  // entirely, and a manual hub never arms it at all.
+  if (lifecycle.isManaged() && lifecycle.getStatus().idleShutdownSec > 0) lifecycle.start();
+
+  ctx.logger?.info?.(
+    lifecycle.isManaged()
+      ? `dsh-crew hub mounted (managed profile "${lifecycle.profile}", idle shutdown ${lifecycle.getStatus().idleShutdownSec}s)`
+      : 'dsh-crew hub mounted (jobs API + installer endpoints + multimodal tools)',
+  );
   return async () => {
-    for (const d of disposers.reverse()) { try { d(); } catch {} }
+    // Stop the idle timer FIRST: a shutdown that is already running owns the
+    // teardown now, and a second pass must not clear its grace timer.
+    lifecycle.stop();
+    runTeardown();
     await hub.dispose();
   };
 }
