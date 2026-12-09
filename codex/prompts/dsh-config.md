@@ -9,7 +9,7 @@ Parse the arguments given after this command into key=value pairs: `enabled=true
 | `hub_target` | `auto` | `auto` follows the DSH Desktop discovery record first and falls back to a managed web hub; `desktop` uses the Desktop / manual record only and never auto-starts; `web` uses a managed or manual web hub only. |
 | `hub_auto_start` | `true` | Permission bit for a dispatch to cold-start a managed web hub when nothing is reachable. While `false`, only an already-running hub is used and `auto` degrades to standalone. |
 | `hub_idle_shutdown_sec` | `300` | Idle seconds before an auto-started managed hub shuts itself down, counted only while it has no active waiters, no running jobs and no active persistent sessions. `0` disables idle shutdown. |
-| `hub_profile` | `web` | DSH profile passed as `dsh --profile <name> web` when auto-starting a managed hub. Non-empty string. |
+| `hub_profile` | `web` | DSH profile passed as `dsh --profile <name> --no-open --port 0` when auto-starting a managed hub. Non-empty string. |
 | `hub_boot_timeout_sec` | `25` | Seconds to wait for an auto-started managed hub to become ready; on expiry the hub is reported unreachable (`retryable`). `1..120`. |
 
 - A managed hub is created **at most once per machine**: `hub-boot.lock` serialises concurrent cold-starts and `managed-hub.json` records the live `{ pid, url, profile, started_at }`.

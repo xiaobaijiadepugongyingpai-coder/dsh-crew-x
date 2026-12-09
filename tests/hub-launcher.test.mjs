@@ -198,7 +198,7 @@ test('cold start uses a shell-free detached spec with DSHPLUGIN_ env only', asyn
     // prepareSpawnSpec may prepend an interpreter/script (unwrapped shim) or
     // collapse everything into one verbatim cmd.exe argument, so assert on the
     // command tail in either form.
-    const tail = ['--profile', 'web', 'web', '--no-open', '--port', '0'];
+    const tail = ['--profile', 'web', '--no-open', '--port', '0'];
     const profileIdx = args.indexOf('--profile');
     if (profileIdx >= 0) {
       assert.deepEqual(args.slice(profileIdx, profileIdx + tail.length), tail);

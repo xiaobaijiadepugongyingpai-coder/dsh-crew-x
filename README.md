@@ -312,7 +312,7 @@ Exit codes: `0` settled · `1` bad arguments or unreachable Hub · `2` deadline 
   "hub_target": "auto",                              // auto | desktop | web (where a dispatch looks for a hub)
   "hub_auto_start": true,                            // Allow cold-starting a managed web hub
   "hub_idle_shutdown_sec": 300,                      // Idle self-shutdown for a managed hub (0 disables)
-  "hub_profile": "web",                              // dsh --profile <name> web
+  "hub_profile": "web",                              // dsh --profile <name> --no-open --port 0
   "hub_boot_timeout_sec": 25                         // Seconds to wait for a managed hub to boot (1–120)
 }
 ```
@@ -322,9 +322,9 @@ Exit codes: `0` settled · `1` bad arguments or unreachable Hub · `2` deadline 
 | Key | Default | Behaviour |
 |---|---|---|
 | `hub_target` | `auto` | `auto` follows the DSH Desktop discovery record first, then a managed web hub; `desktop` pins the Desktop / manual record and never auto-starts; `web` uses a managed or manual web hub only. |
-| `hub_auto_start` | `true` | Permission bit: may a dispatch cold-start a managed `dsh --profile <profile> web`? While `false`, only an already-running hub is used and `auto` degrades to standalone. |
+| `hub_auto_start` | `true` | Permission bit: may a dispatch cold-start a managed `dsh --profile <profile> --no-open --port 0`? While `false`, only an already-running hub is used and `auto` degrades to standalone. |
 | `hub_idle_shutdown_sec` | `300` | Idle seconds before an auto-started managed hub exits, counted only while it has no active waiters, no running jobs and no active persistent sessions. `0` disables idle shutdown. |
-| `hub_profile` | `web` | DSH profile passed to `dsh --profile <name> web`. Non-empty. |
+| `hub_profile` | `web` | DSH profile passed to `dsh --profile <name> --no-open --port 0`. Non-empty. |
 | `hub_boot_timeout_sec` | `25` | Seconds to wait for a managed hub to become ready before reporting it unreachable (`retryable`). |
 
 - **At most one managed hub per machine**: `hub-boot.lock` serialises concurrent cold-starts (a loser waits on the winner) and `managed-hub.json` records the live `{ pid, url, profile, started_at }`, so a second MCP server discovers it instead of spawning a rival.

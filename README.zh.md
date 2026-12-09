@@ -312,7 +312,7 @@ node scripts/dsh-watch.mjs --job <id1[,id2...]> [--mode all|any] [--coalesce <se
   "hub_target": "auto",                              // auto | desktop | web（先去哪找 Hub）
   "hub_auto_start": true,                            // 是否允许按需冷启托管 Web Hub
   "hub_idle_shutdown_sec": 300,                      // 托管 Hub 空闲自动关停秒数（0 关闭）
-  "hub_profile": "web",                              // 传给 dsh --profile <name> web
+  "hub_profile": "web",                              // 传给 dsh --profile <name> --no-open --port 0
   "hub_boot_timeout_sec": 25                         // 等待托管 Hub 就绪的秒数（1–120）
 }
 ```
@@ -322,9 +322,9 @@ node scripts/dsh-watch.mjs --job <id1[,id2...]> [--mode all|any] [--coalesce <se
 | 键 | 默认值 | 行为 |
 |---|---|---|
 | `hub_target` | `auto` | `auto` 先看 DSH Desktop 的发现记录，找不到再按需拉起托管的 Web Hub；`desktop` 只钉 Desktop / 手动起的 Hub，永不自动启动；`web` 只用托管 / 手动起的 Web Hub。 |
-| `hub_auto_start` | `true` | 权限位：派发是否允许冷启一个托管的 `dsh --profile <profile> web`。关闭后只用已运行的 Hub，`auto` 退化为 standalone。 |
+| `hub_auto_start` | `true` | 权限位：派发是否允许冷启一个托管的 `dsh --profile <profile> --no-open --port 0`。关闭后只用已运行的 Hub，`auto` 退化为 standalone。 |
 | `hub_idle_shutdown_sec` | `300` | 自动拉起的托管 Hub 空闲多少秒后自行退出；仅在无活跃等待者、无运行中任务且无活跃持久会话时计时。填 `0` 永不自动关停。 |
-| `hub_profile` | `web` | 冷启托管 Hub 时传给 `dsh --profile <name> web` 的 profile 名，必填。 |
+| `hub_profile` | `web` | 冷启托管 Hub 时传给 `dsh --profile <name> --no-open --port 0` 的 profile 名，必填。 |
 | `hub_boot_timeout_sec` | `25` | 等待托管 Hub 就绪的最长秒数，超时按「Hub 不可达」（`retryable`）上报。 |
 
 - **单机最多一个托管 Hub**：`hub-boot.lock` 串行化并发冷启（落败方等待胜出方而非另起一个），`managed-hub.json` 记录存活的 `{ pid, url, profile, started_at }`，因此第二个 MCP server 会直接发现它，不会另起一个。

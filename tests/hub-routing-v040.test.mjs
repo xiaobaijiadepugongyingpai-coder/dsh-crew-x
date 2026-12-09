@@ -709,7 +709,7 @@ test('withDrainingRetry rethrows the ORIGINAL error when nothing re-resolves', a
  *
  * Auto-start detection must be an OBSERVATION, not an inference: this script
  * appends one line per invocation to `recordFile`. `ensureManagedWebHub` spawns
- * `dsh --profile <p> web ...` through `prepareSpawnSpec`, which resolves a bare
+ * `dsh --profile <p> --no-open --port 0` through `prepareSpawnSpec`, which resolves a bare
  * `dsh` on PATH — on Windows that means a `dsh.cmd` batch file (never
  * `shell: true`), which unwraps/spawns fine. The script itself just records and
  * exits non-zero, so the boot fails fast and the caller reports "unavailable".
@@ -1017,7 +1017,7 @@ test('dsh_worker_probe on an ALLOWED route surfaces hub_target and hub_url', asy
 
 test('dsh_swarm_worker DOES auto-start a managed web hub when allowed', { timeout: 60_000 }, async () => {
   // The dispatch path is the one place a cold start is legitimate, so it must
-  // actually reach `dsh --profile <p> web`. The fake `dsh` records the argv and
+  // actually reach `dsh --profile <p> --no-open --port 0`. The fake `dsh` records the argv and
   // exits non-zero, so the boot fails fast; `mode: "hub"` then refuses instead of
   // silently falling back to a standalone runtime this test never wants to run.
   const fakeDsh = makeFakeDshPath();
@@ -1040,7 +1040,7 @@ test('dsh_swarm_worker DOES auto-start a managed web hub when allowed', { timeou
 
     const invocations = fakeDsh.invocations();
     assert.ok(invocations.length >= 1, 'the dispatch path must have tried to start a hub');
-    assert.match(invocations[0], /--profile web web --no-open --port 0/);
+    assert.match(invocations[0], /--profile web --no-open --port 0/);
   } finally {
     await mcp.stop();
   }

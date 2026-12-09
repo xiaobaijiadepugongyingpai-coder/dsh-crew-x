@@ -1367,7 +1367,7 @@ server.registerTool('dsh_worker_config', {
     hub_target: z.enum(['auto', 'desktop', 'web']).optional().describe('Preferred DSH hub target: "auto" (desktop first, then managed web), "desktop" (non-managed only, never auto-starts), or "web" (managed/manual web hub).'),
     hub_auto_start: z.boolean().optional().describe('Auto-start a managed headless web hub on demand when no hub is reachable (default true).'),
     hub_idle_shutdown_sec: z.number().int().min(0).max(86400).optional().describe('Idle self-shutdown timeout in seconds for an auto-started managed web hub (default 300; 0 disables).'),
-    hub_profile: z.string().min(1).optional().describe('DSH profile passed to `dsh --profile <name> web` when auto-starting a managed web hub (default "web").'),
+    hub_profile: z.string().min(1).optional().describe('DSH profile passed to `dsh --profile <name> --no-open --port 0` when auto-starting a managed web hub (default "web").'),
     hub_boot_timeout_sec: z.number().int().min(1).max(120).optional().describe('Boot timeout in seconds when waiting for an auto-started managed web hub (default 25).'),
     reset: z.boolean().optional().describe('true = restore all global defaults first; the draft is validated before committing'),
   },

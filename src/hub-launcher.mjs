@@ -1,4 +1,4 @@
-// Managed web-hub launcher: cold-starts a `dsh --profile <profile> web` child
+// Managed web-hub launcher: cold-starts a `dsh --profile <profile> --no-open --port 0` child
 // when no live hub is reachable, and hands back its discovered endpoint.
 //
 // Everything here is best-effort and side-effect-bounded:
@@ -142,7 +142,7 @@ function entryMatchesBoot(entry, child, exitInfo) {
  * possible and cold-starting it otherwise.
  *
  * @param {object} [options]
- * @param {string} [options.profile]              DSH profile to boot (`dsh --profile <name> web`)
+ * @param {string} [options.profile]              DSH profile to boot (`dsh --profile <name> --no-open --port 0`)
  * @param {number} [options.bootTimeoutSec]       Overall boot deadline
  * @param {number} [options.idleShutdownSec]      Idle self-shutdown hint for the child
  * @param {string} [options.dshBin]               dsh executable name/path
@@ -246,7 +246,7 @@ export function ensureManagedWebHub(options = {}) {
       // Step 6: spawn detached (no shell, no console window) behind the log fd.
       const spec = prepareSpawnSpec(
         dshBin || 'dsh',
-        ['--profile', String(profile), 'web', '--no-open', '--port', '0'],
+        ['--profile', String(profile), '--no-open', '--port', '0'],
         { detached: true, windowsHide: true, stdio: ['ignore', logFd, logFd], env: childEnv },
         { env },
       );
