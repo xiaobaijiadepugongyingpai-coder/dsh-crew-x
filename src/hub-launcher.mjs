@@ -1,0 +1,323 @@
+// Managed web-hub launcher: cold-starts a `dsh --profile <profile> web` child
+// when no live hub is reachable, and hands back its discovered endpoint.
+//
+// Everything here is best-effort and side-effect-bounded:
+//
+//  - Reuse beats spawning. A live discovery record that also answers the ping
+//    endpoint short-circuits the whole boot path.
+//  - Exactly one boot at a time, both inside this process (a module-level
+//    single-flight map) and across processes (the file boot lock from
+//    hub-discovery). Losers of the cross-process race wait for the winner's
+//    discovery record instead of spawning a second hub.
+//  - The child is detached with its stdio pointed at a log file, so the hub
+//    outlives the caller and a boot failure is diagnosable from the log tail.
+//
+// Realm discipline: node:* builtins and sibling relative modules only. Nothing
+// here may import @deepseek-ai/* or any third-party package.
+
+import { spawn } from 'node:child_process';
+import { closeSync, existsSync, mkdirSync, openSync, readSync, statSync, truncateSync } from 'node:fs';
+import { dirname } from 'node:path';
+
+import { prepareSpawnSpec } from './win-spawn.mjs';
+import {
+  DEFAULT_HUB_BOOT_LOCK_FILE,
+  DEFAULT_MANAGED_DISCOVERY_FILE,
+  DEFAULT_MANAGED_HUB_LOG_FILE,
+  acquireBootLock,
+  isPidAlive,
+  readManagedHubDiscovery,
+} from './hub-discovery.mjs';
+
+/** How often the boot path re-polls discovery / re-tries the boot lock. */
+const POLL_MS = 120;
+
+/** Ping endpoint every hub exposes; duplicated here to stay dependency-free. */
+const PING_PATH = '/_dsh/dsh-crew/ping';
+
+/** In-process single-flight: one boot Promise per (lock file, profile) pair. */
+const inFlightBoots = new Map();
+
+/** Log files above this size are truncated before a new boot writes to them. */
+const MAX_LOG_BYTES = 256 * 1024;
+
+const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Read the last `maxBytes` of `logFile` as UTF-8, for boot-failure diagnostics.
+ * Missing, empty, or unreadable files (and a non-positive `maxBytes`) yield ''.
+ *
+ * @param {string} [logFile]
+ * @param {number} [maxBytes]
+ * @returns {string}
+ */
+export function readLogTail(logFile = DEFAULT_MANAGED_HUB_LOG_FILE, maxBytes = 2048) {
+  if (!Number.isFinite(maxBytes) || maxBytes <= 0) return '';
+  const limit = Math.floor(maxBytes);
+  try {
+    if (!existsSync(logFile)) return '';
+    const size = statSync(logFile).size;
+    if (!Number.isFinite(size) || size <= 0) return '';
+    const readLen = Math.min(limit, size);
+    const start = size - readLen;
+    const fd = openSync(logFile, 'r');
+    try {
+      const buffer = Buffer.alloc(readLen);
+      const bytesRead = readSync(fd, buffer, 0, readLen, start);
+      if (!bytesRead) return '';
+      return buffer.subarray(0, bytesRead).toString('utf8');
+    } finally {
+      try { closeSync(fd); } catch {}
+    }
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Default liveness probe: GET `<url>/_dsh/dsh-crew/ping` (2s timeout).
+ * Never throws; any network, status, or parse failure returns `null`.
+ */
+async function defaultPingUrl(url) {
+  try {
+    const base = String(url ?? '').replace(/\/+$/, '');
+    if (!base) return null;
+    const res = await fetch(`${base}${PING_PATH}`, {
+      method: 'GET',
+      signal: AbortSignal.timeout(2000),
+    });
+    if (!res?.ok) return null;
+    const body = await res.json();
+    if (body?.ok !== true) return null;
+    return {
+      ok: true,
+      draining: Boolean(body?.draining),
+      managed: Boolean(body?.managed),
+      kind: body?.kind,
+      profile: body?.profile,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Append the managed-hub log tail to a failure message (no trailing newline). */
+function withLogTail(message, logFile) {
+  const tail = readLogTail(logFile);
+  return tail.trim() === '' ? message : `${message}\n${tail}`.trim();
+}
+
+/** Shape a healthy-hub result. `reused` says whether we spawned it. */
+function hubResult(entry, info, profile, reused) {
+  return {
+    url: entry.url,
+    pid: entry.pid,
+    kind: info.kind ?? entry.kind ?? 'web-managed',
+    profile: info.profile ?? entry.profile ?? profile,
+    managed: true,
+    reused,
+  };
+}
+
+/**
+ * True when a discovery `entry` still belongs to the hub we are waiting for.
+ * When the child PID is known the record must match it (or the child must still
+ * be presumed alive), so a stale record from a previous hub cannot be mistaken
+ * for the one we just started.
+ */
+function entryMatchesBoot(entry, child, exitInfo) {
+  if (!entry) return false;
+  // A child that already exited cleanly may have handed off/re-exec'd; trust
+  // the recorded PID then.
+  if (exitInfo !== null && exitInfo.code === 0) return isPidAlive(entry.pid) !== false;
+  const childPid = Number.isInteger(child?.pid) && child.pid > 0 ? child.pid : null;
+  if (childPid !== null) {
+    return entry.pid === childPid || (exitInfo === null && isPidAlive(entry.pid) === true);
+  }
+  return isPidAlive(entry.pid) !== false;
+}
+
+/**
+ * Ensure a managed web hub is running for `profile`, reusing a live one when
+ * possible and cold-starting it otherwise.
+ *
+ * @param {object} [options]
+ * @param {string} [options.profile]              DSH profile to boot (`dsh --profile <name> web`)
+ * @param {number} [options.bootTimeoutSec]       Overall boot deadline
+ * @param {number} [options.idleShutdownSec]      Idle self-shutdown hint for the child
+ * @param {string} [options.dshBin]               dsh executable name/path
+ * @param {object} [options.env]                  Base environment for the child
+ * @param {string} [options.discoveryFile]        Managed discovery record path
+ * @param {string} [options.lockFile]             Cross-process boot lock path
+ * @param {string} [options.logFile]              Child stdio log path
+ * @param {(url: string) => Promise<object|null>} [options.pingUrl]
+ * @param {Function} [options.spawnImpl]
+ * @param {() => number} [options.now]
+ * @param {(ms: number) => Promise<void>} [options.sleep]
+ * @returns {Promise<{url: string, pid: number|null, kind: string, profile: string, managed: true, reused: boolean}>}
+ */
+export function ensureManagedWebHub(options = {}) {
+  const {
+    profile = 'web',
+    bootTimeoutSec = 25,
+    idleShutdownSec = 300,
+    dshBin = 'dsh',
+    env = process.env,
+    discoveryFile = DEFAULT_MANAGED_DISCOVERY_FILE,
+    lockFile = DEFAULT_HUB_BOOT_LOCK_FILE,
+    logFile = DEFAULT_MANAGED_HUB_LOG_FILE,
+    pingUrl,
+    spawnImpl = spawn,
+    now = Date.now,
+    sleep,
+  } = options;
+
+  const effectivePing = typeof pingUrl === 'function' ? pingUrl : defaultPingUrl;
+  const effectiveSleep = typeof sleep === 'function' ? sleep : defaultSleep;
+
+  // Step 1: in-process single-flight. Concurrent callers share one boot.
+  const flightKey = `${lockFile}\0${profile}`;
+  const existingFlight = inFlightBoots.get(flightKey);
+  if (existingFlight) return existingFlight;
+
+  const flight = (async () => {
+    /** Read + ping the managed record; resolves to the entry/info pair. */
+    const probeManaged = async () => {
+      const entry = readManagedHubDiscovery({ file: discoveryFile });
+      if (!entry) return { entry: null, info: null };
+      if (isPidAlive(entry.pid) === false) return { entry, info: null };
+      const info = await effectivePing(entry.url);
+      return { entry, info };
+    };
+
+    const reusable = ({ entry, info }) => Boolean(entry && info && info.ok && !info.draining);
+
+    // Step 2: fast reuse check, before touching the boot lock.
+    const fast = await probeManaged();
+    if (reusable(fast)) return hubResult(fast.entry, fast.info, profile, true);
+
+    // Step 3: cross-process boot lock, waiting out a live holder.
+    const deadlineMs = now() + bootTimeoutSec * 1000;
+    let lock = null;
+    for (;;) {
+      lock = acquireBootLock({ file: lockFile, staleMs: 30_000, now });
+      if (lock.acquired) break;
+
+      const peer = await probeManaged();
+      if (reusable(peer)) return hubResult(peer.entry, peer.info, profile, true);
+
+      if (now() >= deadlineMs) {
+        throw new Error(
+          `Timed out waiting for managed web hub boot lock (${bootTimeoutSec}s)\n${readLogTail(logFile)}`.trim(),
+        );
+      }
+      await effectiveSleep(POLL_MS);
+    }
+
+    let child = null;
+    let logFd = null;
+    let spawnError = null;
+    let exitInfo = null;
+    const onError = (err) => { spawnError = spawnError ?? err; };
+    const onExit = (code, signal) => { exitInfo = exitInfo ?? { code, signal }; };
+
+    try {
+      // Step 4: double-check under the lock — a peer may have finished between
+      // our step-2 probe and our lock acquisition.
+      const doubleCheck = await probeManaged();
+      if (reusable(doubleCheck)) return hubResult(doubleCheck.entry, doubleCheck.info, profile, true);
+
+      // Step 5: prepare the log file and the child environment.
+      mkdirSync(dirname(logFile), { recursive: true, mode: 0o700 });
+      try {
+        if (existsSync(logFile) && statSync(logFile).size > MAX_LOG_BYTES) truncateSync(logFile, 0);
+      } catch {}
+      logFd = openSync(logFile, 'a', 0o600);
+
+      // Every variable this launcher adds is DSHPLUGIN_-prefixed: the host's
+      // DSH_* namespace is reserved and must never be touched here.
+      const childEnv = {
+        ...env,
+        DSHPLUGIN_CREW_MANAGED_HUB: '1',
+        DSHPLUGIN_CREW_HUB_PROFILE: String(profile),
+        DSHPLUGIN_CREW_IDLE_SHUTDOWN_SEC: String(idleShutdownSec),
+      };
+
+      // Step 6: spawn detached (no shell, no console window) behind the log fd.
+      const spec = prepareSpawnSpec(
+        dshBin || 'dsh',
+        ['--profile', String(profile), 'web', '--no-open', '--port', '0'],
+        { detached: true, windowsHide: true, stdio: ['ignore', logFd, logFd], env: childEnv },
+        { env },
+      );
+      try {
+        child = spawnImpl(spec.command, spec.args, spec.options);
+        child?.unref?.();
+      } catch (err) {
+        throw new Error(
+          withLogTail(`Failed to spawn managed web hub: ${err?.message ?? err}`, logFile),
+          { cause: err },
+        );
+      } finally {
+        try { closeSync(logFd); } catch {}
+        logFd = null;
+      }
+
+      // Step 7: wait for readiness, an early failure, or the deadline.
+      if (typeof child?.on === 'function') {
+        child.on('error', onError);
+        child.on('exit', onExit);
+      }
+
+      for (;;) {
+        if (spawnError) {
+          throw new Error(
+            withLogTail(`Failed to spawn managed web hub: ${spawnError.message ?? spawnError}`, logFile),
+          );
+        }
+        if (exitInfo !== null && (exitInfo.code !== 0 || exitInfo.signal != null)) {
+          const how = exitInfo.signal != null
+            ? `signal ${exitInfo.signal}`
+            : `exit code ${exitInfo.code}`;
+          throw new Error(withLogTail(`Managed web hub exited before becoming ready (${how})`, logFile));
+        }
+
+        const entry = readManagedHubDiscovery({ file: discoveryFile });
+        if (entry) {
+          if (entryMatchesBoot(entry, child, exitInfo)) {
+            const info = await effectivePing(entry.url);
+            if (info && info.ok && !info.draining) return hubResult(entry, info, profile, false);
+          }
+          if (exitInfo !== null && exitInfo.code === 0) {
+            throw new Error(withLogTail('Managed web hub exited with code 0 before becoming ready', logFile));
+          }
+        } else if (exitInfo !== null && exitInfo.code === 0) {
+          throw new Error(withLogTail('Managed web hub exited with code 0 before becoming ready', logFile));
+        }
+
+        if (now() >= deadlineMs) {
+          throw new Error(
+            withLogTail(`Timed out after ${bootTimeoutSec}s waiting for the managed web hub to become ready`, logFile),
+          );
+        }
+        await effectiveSleep(POLL_MS);
+      }
+    } finally {
+      // Step 8: always drop the boot lock, even on a failed boot.
+      if (typeof child?.removeListener === 'function') {
+        try { child.removeListener('error', onError); } catch {}
+        try { child.removeListener('exit', onExit); } catch {}
+      }
+      if (logFd !== null) {
+        try { closeSync(logFd); } catch {}
+      }
+      try { lock?.release?.(); } catch {}
+    }
+  })().finally(() => {
+    // Comparing identity keeps a slow flight from deleting a newer one's slot.
+    if (inFlightBoots.get(flightKey) === flight) inFlightBoots.delete(flightKey);
+  });
+
+  inFlightBoots.set(flightKey, flight);
+  return flight;
+}

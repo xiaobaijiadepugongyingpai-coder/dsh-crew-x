@@ -163,6 +163,20 @@ export const GLOBAL_CONFIG_DEFAULTS = {
   // Inline result size threshold: >0 = char threshold, 0 = always offload
   // with a heading index, -1 = never offload.
   inline_max_chars: 20000,     // >0 threshold | 0 force offload | -1 force inline
+  // Hub discovery / managed-launcher defaults (v0.4.0 Batch 1). These only
+  // describe where a caller should look for a hub; nothing here starts one.
+  //   hub_target: 'auto' follows the DSH Desktop discovery record first and
+  //   falls back to a managed web hub, 'desktop' pins the Desktop record, and
+  //   'web' always uses the managed web hub.
+  hub_target: 'auto',          // 'auto' | 'desktop' | 'web'
+  // Whether a plugin caller may cold-start a managed web hub on its own.
+  hub_auto_start: true,
+  // Seconds an idle managed hub waits before shutting itself down.
+  hub_idle_shutdown_sec: 300,
+  // DSH profile a managed hub boots with (`dsh --profile <hub_profile> web`).
+  hub_profile: 'web',
+  // Seconds a managed-hub boot may take before it is reported as timed out.
+  hub_boot_timeout_sec: 25,
 };
 
 export function readGlobalConfig() {
