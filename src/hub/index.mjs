@@ -823,6 +823,19 @@ export class WorkerRegistry {
       lastEventMs: Date.now(),
       lastTool: null,
       blockedAction: null,
+      // Windows ACL auto-degradation state, one set per JOB (the persistent turn
+      // keeps the same three fields on its own job object). Under
+      // `permission: 'auto'` a worker that hits `SetNamedSecurityInfoW failed
+      // (Win32 5)` typically asks for escalation right afterwards; treating that
+      // request as an unanswerable escalation killed the very worktree fallback
+      // `auto` exists for. These flags are what let the approval fast path tell
+      // that case apart from a genuine one:
+      //   `aclDetected`       the sandbox really failed on ACLs,
+      //   `_allowAutoDegrade` this attempt may still be relocated to a worktree,
+      //   `_aclDegrading`     an escalation is being converted into exactly that.
+      aclDetected: false,
+      _allowAutoDegrade: false,
+      _aclDegrading: false,
       modifiedFiles: [],
       _modifiedFilesSet: new Set(),
       _pendingWriteCalls: new Map(),
@@ -848,13 +861,23 @@ export class WorkerRegistry {
       let attemptActive = true;
       let aclDetected = false;
       let handle = null;
+      // Reset the attempt-scoped ACL state. `_aclDegrading` in particular MUST
+      // start false: it is the flag that says "this attempt is being relocated,
+      // do not settle it", and a stale `true` would make the runner swallow an
+      // ordinary failure.
+      job.aclDetected = false;
+      job._allowAutoDegrade = Boolean(allowAutoDegrade && perm.permission === 'auto');
+      job._aclDegrading = false;
 
       const onEvent = (session, event) => {
         if (!attemptActive) return;
         // A settled or aborting job ignores late events: the transcript is
-        // already reported and a takeover is deciding the terminal state.
-        if (job.settled || job._aborting) return;
-        applyJobEvent(job, event, () => { aclDetected = true; });
+        // already reported and a takeover is deciding the terminal state. A
+        // DEGRADING job ignores them too — its runtime is being cancelled so the
+        // attempt can be relocated, and the events that cancellation produces
+        // must not repaint the transcript the retry will replace.
+        if (job.settled || job._aborting || job._aclDegrading) return;
+        applyJobEvent(job, event, () => { aclDetected = true; job.aclDetected = true; });
         this.touchStallWatchdog(job);
         // HARD BUDGETS are checked on the counters this event just moved.
         // Only a live, non-aborting job can trip them, and exactly one takeover
@@ -900,9 +923,11 @@ export class WorkerRegistry {
               if (!attemptActive) return;
               // Fix #1 (one-shot): an error arriving after the job settled must
               // not rewrite a terminal state that a cancel/stall/abort wrote.
-              if (job.settled || job._aborting) return;
+              // A degrading job is likewise off limits: the error it just
+              // produced is what triggered the relocation, not a new failure.
+              if (job.settled || job._aborting || job._aclDegrading) return;
               const err = payload?.error;
-              if (detectWindowsAclFailure(err)) aclDetected = true;
+              if (detectWindowsAclFailure(err)) { aclDetected = true; job.aclDetected = true; }
               if (job.status !== 'needs_input') job.error = err?.message ?? String(err);
             });
           },
@@ -945,6 +970,25 @@ export class WorkerRegistry {
         // it. `_aborting` covers the window between the takeover's decision and
         // its `settleJob`, in which `whenIdle()` above may already have woken.
         if (job.settled || job._aborting) return { aclFailed: false };
+        // A DEGRADING job is the third case: the worker hit a Windows ACL failure
+        // under `permission: 'auto'` and then asked for escalation, so the
+        // approval fast path cancelled this runtime instead of failing the job.
+        // That cancellation wakes `whenIdle()` right here. Writing a status now
+        // would report the discarded attempt, so the attempt is handed back to
+        // `run()`, which relocates it to a temporary git worktree. The flag is
+        // CLEARED first: the retry must be able to fail normally.
+        if (
+          !job.settled && !job._aborting && job.status !== 'cancelled'
+          && job._aclDegrading === true && allowAutoDegrade && perm.permission === 'auto'
+        ) {
+          attemptActive = false;
+          job._aclDegrading = false;
+          job._allowAutoDegrade = false;
+          job.blockedAction = null;
+          job.handle = null;
+          await this.disposeJobHandle(job, handle);
+          return { aclFailed: true };
+        }
         if (job.status !== 'needs_input' && job.status !== 'cancelled') {
           job.result = job.texts.at(-1) ?? '';
           job.status = job.stopReason === 'completed' ? 'done' : 'failed';
@@ -953,8 +997,15 @@ export class WorkerRegistry {
         await this.ctx.sessions.flush(handle.agent.session);
       } catch (err) {
         attemptActive = false;
-        if (detectWindowsAclFailure(err)) aclDetected = true;
-        const isAcl = aclDetected || detectWindowsAclFailure([job.error, job.reasonDetail]);
+        if (detectWindowsAclFailure(err)) { aclDetected = true; job.aclDetected = true; }
+        // `_aclDegrading` is included on its own: the cancellation the approval
+        // fast path issued surfaces HERE as an ordinary throw (a cancelled turn
+        // is a failed turn), and the failure that made us degrade is the one that
+        // must decide the outcome, not the shape of this error.
+        const isAcl = job._aclDegrading === true
+          || aclDetected
+          || job.aclDetected === true
+          || detectWindowsAclFailure([job.error, job.reasonDetail, err]);
         // A settled OR aborting job's handle was already claimed by whichever
         // path took it down (cancel / stall / approval abort): disposing it here
         // would be a second teardown of the same runtime.
@@ -964,19 +1015,35 @@ export class WorkerRegistry {
         }
         if (job.settled || job._aborting || job.status === 'cancelled') return { aclFailed: false };
         if (allowAutoDegrade && perm.permission === 'auto' && isAcl) {
+          job._aclDegrading = false;
+          job._allowAutoDegrade = false;
+          job.blockedAction = null;
           return { aclFailed: true };
         }
         throw err;
       }
 
       attemptActive = false;
-      const isAcl = aclDetected || detectWindowsAclFailure([job.error, job.reasonDetail]);
+      const isAcl = job._aclDegrading === true
+        || aclDetected
+        || job.aclDetected === true
+        || detectWindowsAclFailure([job.error, job.reasonDetail]);
       // Same rule as the persistent runner: only a FAILED turn may be retried on
       // a worktree. A completed turn already delivered its result in the
       // caller's workspace, and relocating it would discard that.
       // An aborting job is on its way to a terminal state owned by a takeover:
       // relocating it would revive a job nobody owns any more.
-      if (!job.settled && !job._aborting && job.status === 'failed' && allowAutoDegrade && perm.permission === 'auto' && isAcl) {
+      // `_aclDegrading` counts as "failed" for the same reason as in the catch
+      // above: an ACL-triggered escalation IS a failed attempt even when the
+      // cancelled turn managed to report a status of its own.
+      if (
+        !job.settled && !job._aborting && job.status !== 'cancelled'
+        && (job._aclDegrading === true || job.status === 'failed')
+        && allowAutoDegrade && perm.permission === 'auto' && isAcl
+      ) {
+        job._aclDegrading = false;
+        job._allowAutoDegrade = false;
+        job.blockedAction = null;
         job.handle = null;
         await this.disposeJobHandle(job, handle);
         return { aclFailed: true };
@@ -1023,6 +1090,12 @@ export class WorkerRegistry {
         job.currentTool = null;
         job.lastTool = null;
         job.blockedAction = null;
+        // The retry is a FRESH attempt on a worktree: any ACL state the failed
+        // attempt left behind is cleared, and degradation is NOT available again
+        // (the third argument to runAttempt below). A second degrade would loop.
+        job.aclDetected = false;
+        job._aclDegrading = false;
+        job._allowAutoDegrade = false;
         // The retry is a FRESH attempt: its write bookkeeping starts empty and
         // recorded files stay (they were really written before the retry).
         job._pendingWriteCalls.clear();
@@ -1525,6 +1598,10 @@ export class WorkerRegistry {
     const now = Date.now();
     job.lastEventMs = now;
     job.lastEventAt = new Date(now).toISOString();
+    // A job whose ACL degradation is in flight must not get a FRESH silence
+    // budget: the runtime is being cancelled and the next attempt re-arms its
+    // own. Re-arming here would count the relocation time against the worker.
+    if (job._aclDegrading === true) return;
     if (!job.settled && !job._aborting && job.stallTimeoutSec > 0) this.armStallWatchdog(job, rec);
   }
 
@@ -1641,6 +1718,20 @@ export class WorkerRegistry {
    * `job.modifiedFiles` and `job.texts` are deliberately preserved: the work
    * done before the escalation is the most useful thing the caller can get back,
    * and it is the whole reason `result` falls back to the last transcript entry.
+   *
+   * ONE EXCEPTION, and it is narrow on purpose: `permission: 'auto'` exists to
+   * keep a task alive when the Windows sandbox cannot grant ACLs. The worker
+   * model reacts to that failure by asking for `danger-full-access`, which is
+   * exactly the escalation this fail-closed path would otherwise turn into a
+   * dead job — killing the temporary-worktree fallback `auto` was created for.
+   * So when BOTH the auto-degrade budget is still available AND an ACL failure is
+   * on record, the escalation becomes a cancellation of THIS attempt instead of a
+   * terminal `approval_required`. `_aclDegrading` tells the runner to relocate the
+   * attempt; the job is deliberately NOT settled and `_aborting` stays false, so
+   * the runner (not this takeover) owns the transition. Everything else — a
+   * non-`auto` permission, an ordinary escalation with no ACL failure, or the
+   * retry on the worktree itself (`_allowAutoDegrade === false`) — keeps the
+   * fail-closed behaviour unchanged.
    */
   async handleApprovalAsked(job, event, rec = null) {
     if (!job) return;
@@ -1649,7 +1740,25 @@ export class WorkerRegistry {
       this.publish();
       return;
     }
-    if (job.settled || job._aborting) return;
+    if (job.settled || job._aborting || job._aclDegrading) return;
+    // The ACL-triggered case: evidence from THIS attempt (`aclDetected`, set by
+    // applyJobEvent / agent/error) or from the escalation's own payload.
+    const aclTriggered = job.aclDetected === true
+      || detectWindowsAclFailure([job.error, job.reasonDetail, event?.data?.reason]);
+    if (job._allowAutoDegrade === true && aclTriggered) {
+      // Cancel only: no `_aborting`, no `settleJob`. The runner sees `_aclDegrading`,
+      // wakes from `whenIdle()` (exactly as it already does for every other
+      // `agent.cancel()` in this file) and returns `{ aclFailed: true }`, which is
+      // what triggers the worktree. The recorded `blockedAction` is cleared there.
+      //
+      // The no-event watchdog is deliberately left ARMED. `cancel()` is expected
+      // to release the pending `whenIdle()`, but if a runtime does not answer it,
+      // this must not become a job that waits forever: the silence budget then
+      // reclaims the turn as `stalled`, which is the honest outcome.
+      job._aclDegrading = true;
+      try { job.handle?.agent?.cancel?.({ kind: 'hook', reason: 'windows_acl_degrade' }); } catch {}
+      return;
+    }
     job._aborting = true;
     this.clearStallWatchdog(job);
     try { job.handle?.agent?.cancel?.({ kind: 'hook', reason: 'approval_required' }); } catch {}
@@ -1707,8 +1816,11 @@ export class WorkerRegistry {
       const job = rec.activeJob;
       if (job === null || job === undefined || job.status !== 'running') return;
       // A settled or aborting job takes no further events: the terminal state is
-      // already written and a takeover is in progress.
-      if (job.settled || job._aborting) return;
+      // already written and a takeover is in progress. A DEGRADING job takes
+      // none either: its runtime is being cancelled so the turn can be relocated
+      // onto a worktree, and what the cancellation emits is not this turn's
+      // transcript.
+      if (job.settled || job._aborting || job._aclDegrading) return;
       applyJobEvent(job, event, () => { job.aclDetected = true; });
       this.touchStallWatchdog(job, rec);
       // Hard budgets, on the counters the event just moved. `rec` travels so a
@@ -1733,8 +1845,10 @@ export class WorkerRegistry {
     agentCtx.on('agent/error', (payload) => {
       const job = rec.activeJob;
       if (job === null || job === undefined || job.status !== 'running') return;
-      // A settled/aborting turn keeps the terminal state it already wrote.
-      if (job.settled || job._aborting) return;
+      // A settled/aborting turn keeps the terminal state it already wrote, and a
+      // degrading one is on its way to a worktree: its error is the evidence that
+      // caused the relocation, not a new failure to record.
+      if (job.settled || job._aborting || job._aclDegrading) return;
       const err = payload?.error;
       if (detectWindowsAclFailure(err)) job.aclDetected = true;
       if (job.status !== 'needs_input') job.error = err?.message ?? String(err);
@@ -1776,6 +1890,12 @@ export class WorkerRegistry {
     attemptCwd, attemptSessionId, presetId, perm, allowDegrade, reuseHandle, task,
   }) {
     let handle = reuseHandle ? rec.handle : null;
+    // Attempt-scoped ACL state (see the one-shot `runAttempt`): `_aclDegrading`
+    // must start false or an ordinary failure on this turn would be mistaken for
+    // a relocation in progress.
+    job.aclDetected = false;
+    job._allowAutoDegrade = Boolean(allowDegrade && perm.permission === 'auto');
+    job._aclDegrading = false;
     try {
       if (handle === null) {
         handle = await this.openAgentHandle(rec, { attemptCwd, attemptSessionId, presetId, turnJob: job });
@@ -1833,6 +1953,24 @@ export class WorkerRegistry {
       // `cancelled` status, and on a persistent session it could do so after a
       // SUCCESSOR turn had already claimed the record.
       if (!this.stillOwnsTurn(rec, job) || job.settled || job._aborting) return { aclFailed: false };
+      // A DEGRADING turn is the third case: the Windows ACL failure came first
+      // and the worker then asked for escalation, so the approval fast path
+      // cancelled this runtime instead of failing the turn. That cancellation
+      // wakes `whenIdle()` here; the turn is handed back to `run()`, which
+      // relocates it onto a temporary git worktree. Clear the flag FIRST so the
+      // retried attempt can fail normally.
+      if (
+        !job.settled && !job._aborting && job.status !== 'cancelled' && this.stillOwnsTurn(rec, job)
+        && job._aclDegrading === true && allowDegrade && perm.permission === 'auto'
+      ) {
+        job._aclDegrading = false;
+        job._allowAutoDegrade = false;
+        job.blockedAction = null;
+        if (rec.handle === handle) rec.handle = null;
+        job.handle = null;
+        await this.disposeJobHandle(job, handle);
+        return { aclFailed: true };
+      }
       if (job.status !== 'needs_input' && job.status !== 'cancelled') {
         job.result = job.texts.at(-1) ?? '';
         job.status = job.stopReason === 'completed' ? 'done' : 'failed';
@@ -1841,10 +1979,18 @@ export class WorkerRegistry {
       await this.ctx.sessions.flush(handle.agent.session);
     } catch (err) {
       if (detectWindowsAclFailure(err)) job.aclDetected = true;
-      const isAcl = job.aclDetected === true || detectWindowsAclFailure([job.error, job.reasonDetail, err]);
+      // `_aclDegrading` decides on its own: the cancellation the approval fast
+      // path issued arrives HERE as a plain throw, and the ACL failure that made
+      // us degrade is what must decide the outcome.
+      const isAcl = job._aclDegrading === true
+        || job.aclDetected === true
+        || detectWindowsAclFailure([job.error, job.reasonDetail, err]);
       if (job.settled || job._aborting || job.status === 'cancelled') return { aclFailed: false };
-      if (allowDegrade && perm.permission === 'auto' && isAcl) {
+      if (this.stillOwnsTurn(rec, job) && allowDegrade && perm.permission === 'auto' && isAcl) {
         // The caller rebuilds this turn on a worktree, so this runtime is done.
+        job._aclDegrading = false;
+        job._allowAutoDegrade = false;
+        job.blockedAction = null;
         if (rec.handle === handle) rec.handle = null;
         job.handle = null;
         await this.disposeJobHandle(job, handle);
@@ -1858,13 +2004,23 @@ export class WorkerRegistry {
       throw err;
     }
 
-    const isAcl = job.aclDetected === true || detectWindowsAclFailure([job.error, job.reasonDetail]);
+    const isAcl = job._aclDegrading === true
+      || job.aclDetected === true
+      || detectWindowsAclFailure([job.error, job.reasonDetail]);
     // A turn that COMPLETED successfully must NEVER be degraded into a worktree:
     // degradation discards the runtime and throws away everything the turn just
     // produced in the caller's workspace. Only a FAILED turn may be retried
     // elsewhere. (Before this guard, an `auto` turn that merely read a file
     // containing ACL source text and then completed was relocated.)
-    if (!job.settled && !job._aborting && job.status === 'failed' && allowDegrade && perm.permission === 'auto' && isAcl) {
+    // `_aclDegrading` counts as failed for the same reason as in the catch above.
+    if (
+      !job.settled && !job._aborting && job.status !== 'cancelled' && this.stillOwnsTurn(rec, job)
+      && (job._aclDegrading === true || job.status === 'failed')
+      && allowDegrade && perm.permission === 'auto' && isAcl
+    ) {
+      job._aclDegrading = false;
+      job._allowAutoDegrade = false;
+      job.blockedAction = null;
       if (rec.handle === handle) rec.handle = null;
       job.handle = null;
       await this.disposeJobHandle(job, handle);
@@ -1953,6 +2109,12 @@ export class WorkerRegistry {
       isolation: rec.isolation ?? null,
       degraded_from: rec.degradedFrom ?? null,
       status: 'running', turn: 0, step: 0, currentTool: null, toolCalls: 0, aclDetected: false,
+      // Same three ACL flags the one-shot job carries (see spawnOneShot): both
+      // runners and the approval fast path read them off the job, so the two
+      // dispatch paths must expose the SAME shape or one of them would treat
+      // `undefined` as "degradation allowed".
+      _allowAutoDegrade: false,
+      _aclDegrading: false,
       tokens: { input: 0, output: 0, reasoning: 0 },
       startedAt: new Date().toISOString(), endedAt: null,
       result: null, error: null, stopReason: null, handle: rec.handle, waiters: [], texts: [],
@@ -1995,7 +2157,7 @@ export class WorkerRegistry {
         attemptSessionId: rec.dshSessionId,
         presetId: rec.preset ?? undefined,
         perm,
-        allowDegrade: perm.permission === 'auto',
+        allowDegrade: perm.permission === 'auto' && rec.isolation !== 'git-worktree',
         reuseHandle: rec.handle !== null,
         task,
       });
@@ -2069,6 +2231,12 @@ export class WorkerRegistry {
       job.currentTool = null;
       job.lastTool = null;
       job.blockedAction = null;
+      // The retry is a FRESH attempt on a worktree: whatever ACL state the
+      // failed attempt left behind is cleared, and degradation is NOT offered
+      // again (`allowDegrade: false` below). A second degrade would loop.
+      job.aclDetected = false;
+      job._aclDegrading = false;
+      job._allowAutoDegrade = false;
       job._pendingWriteCalls.clear();
       job.texts = [];
       // The retry is a fresh runtime: its no-event budget restarts here.
