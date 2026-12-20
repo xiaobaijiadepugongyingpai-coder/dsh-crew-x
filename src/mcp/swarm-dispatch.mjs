@@ -224,7 +224,7 @@ export function createSwarmDispatcher({
   );
 
   const bindingForTier = (tier, cfg) => resolveTierBinding(tier, cfg);
-  const presetForTier = (tier, explicitPreset, cfg) => resolveEffectivePreset({ preset: explicitPreset, tier, config: cfg });
+  const presetForTier = (tier, explicitPreset, cfg, permission) => resolveEffectivePreset({ preset: explicitPreset, tier, permission, config: cfg });
   const applyTierPolicy = (tier, cfg) => {
     if (cfg.tier_policy === 'flash-only') return 'flash';
     if (cfg.tier_policy === 'pro-only') return 'pro';
@@ -349,7 +349,7 @@ export function createSwarmDispatcher({
         perm = resolveWorkerPermission({ permission: merged.permission, allowConcurrentCwd: allowConcurrent });
         taskWithContract = appendSummaryContract(task, { permission: perm.permission });
       }
-      const effectivePreset = worker ? null : presetForTier(tier, merged.preset, sessionConfig);
+      const effectivePreset = worker ? null : presetForTier(tier, merged.preset, sessionConfig, perm.permission);
       const presetExplicit = typeof merged.preset === 'string' && merged.preset.trim() !== '' ? merged.preset.trim() : null;
       validatedItems.push({
         index, task, taskWithContract, workDir, allowConcurrent, effort, timeout,
@@ -669,7 +669,7 @@ export function createSwarmDispatcher({
           ...item,
           tier: 'pro',
           binding: proBinding,
-          effectivePreset: presetForTier('pro', item.merged.preset, sessionConfig),
+          effectivePreset: presetForTier('pro', item.merged.preset, sessionConfig, item.perm?.permission),
           lock: null,
         };
         try {

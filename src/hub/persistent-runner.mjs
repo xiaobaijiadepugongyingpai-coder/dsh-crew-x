@@ -19,6 +19,7 @@ import {
 } from '../permission-policy.mjs';
 import { isKnownTier, resolveTierBinding } from '../tier-binding.mjs';
 import {
+  dshApprovalPolicyFor,
   resolveOnApproval,
   resolveOptionalCount,
   resolveStallTimeoutSec,
@@ -27,6 +28,7 @@ import {
 import {
   HubRequestError,
   createPersistentSessionRecord,
+  resolvePersistedApprovalPolicy,
   resolvePersistedSessionPreset,
   snapshotEvents,
   summarizePersistentSession,
@@ -204,6 +206,15 @@ export async function runPersistentAttempt(registry, rec, job, {
       }
     }
     await handle.agent.session.append('sandbox/mode', { mode: perm.effective_sandbox_mode });
+    const desiredApprovalPolicy = dshApprovalPolicyFor(job.onApproval);
+    const currentApprovalPolicy = rec.approvalPolicy ?? null;
+    if (
+      (desiredApprovalPolicy === 'never' && currentApprovalPolicy !== 'never')
+      || (desiredApprovalPolicy === 'ask' && currentApprovalPolicy === 'never')
+    ) {
+      await handle.agent.session.append('approval/policy', { policy: desiredApprovalPolicy });
+      rec.approvalPolicy = desiredApprovalPolicy;
+    }
     if (rec.status === 'closed') return { aclFailed: false };
     job.permission = perm.permission;
     job.effective_sandbox_mode = perm.effective_sandbox_mode;
@@ -369,6 +380,8 @@ export function startPersistentTurn(registry, rec, spec) {
     lastEventMs: Date.now(),
     lastTool: null,
     blockedAction: null,
+    approvalDenials: 0,
+    deniedApprovals: [],
     modifiedFiles: [],
     _modifiedFilesSet: new Set(),
     _pendingWriteCalls: new Map(),
@@ -423,6 +436,7 @@ export function startPersistentTurn(registry, rec, spec) {
     rec.isolation = 'git-worktree';
     rec.degradedFrom = perm.effective_sandbox_mode;
     rec.dshSessionId = `${rec.sessionId}-wt`;
+    rec.approvalPolicy = null;
     writeWorktreeMarker({
       worktreePath: rec.worktreePath,
       facts: {
@@ -456,6 +470,8 @@ export function startPersistentTurn(registry, rec, spec) {
     job.currentTool = null;
     job.lastTool = null;
     job.blockedAction = null;
+    job.approvalDenials = 0;
+    job.deniedApprovals = [];
     job.aclDetected = false;
     job._aclDegrading = false;
     job._allowAutoDegrade = false;
@@ -524,7 +540,7 @@ export async function spawnPersistentSession(registry, spec = {}) {
   assertBindingAllowed({ provider, model }, cfg);
   await registry.ctx.get('loader')?.await();
   const presets = registry.ctx.get('agentPresets');
-  const wanted = resolveEffectivePreset({ preset: spec.preset, tier, config: cfg });
+  const wanted = resolveEffectivePreset({ preset: spec.preset, tier, permission: perm.permission, config: cfg });
   const presetId = presets === undefined
     ? undefined
     : (await presets.resolve(!wanted || wanted === 'default' ? undefined : wanted)).id;
@@ -753,6 +769,7 @@ export async function recoverPersistentSessionOnce(registry, sessionId, spec = {
   rec.handle = handle;
   rec.turns = countSettledTurns(handle?.agent?.session);
   rec.preset = resolvePersistedSessionPreset(handle?.agent?.session) ?? rec.preset ?? null;
+  rec.approvalPolicy = resolvePersistedApprovalPolicy(handle?.agent?.session);
   rec.lastActiveAt = Date.now();
   if (persistedWorktree !== null) rec.recoveredDegradation = true;
   registry.persistentSessions.set(sessionId, rec);

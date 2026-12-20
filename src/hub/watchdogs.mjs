@@ -10,6 +10,7 @@
 import { detectWindowsAclFailure } from '../permission-policy.mjs';
 import {
   DISPOSE_TIMEOUT_WARNING,
+  MAX_DENIED_APPROVALS,
   WRITE_TOOLS,
   disposeHandleBounded,
   extractToolResultInfo,
@@ -143,6 +144,16 @@ export function applyJobEvent(job, event, markAcl) {
       const text = (event.data?.message?.content ?? [])
         .filter((c) => c?.type === 'text').map((c) => c.text).join('');
       if (text) job.texts.push(text);
+      break;
+    }
+    case 'approval/decided': {
+      if (job.blockedAction != null) {
+        const decidedId = event.data?.id;
+        const blockedId = /** @type {any} */ (job.blockedAction)?.id;
+        if (!decidedId || blockedId == null || decidedId === blockedId) {
+          job.blockedAction = null;
+        }
+      }
       break;
     }
     case 'turn/end':
@@ -354,7 +365,8 @@ export async function abortForBudget(registry, job, rec = null, reason = 'budget
  */
 export async function handleApprovalAsked(registry, job, event, rec = null) {
   if (!job) return;
-  job.blockedAction = describeBlockedAction(job, event);
+  const action = describeBlockedAction(job, event);
+  job.blockedAction = action;
   if (job.onApproval === 'wait') {
     registry.publish();
     return;
@@ -376,6 +388,16 @@ export async function handleApprovalAsked(registry, job, event, rec = null) {
     // reclaims the turn as `stalled`, which is the honest outcome.
     job._aclDegrading = true;
     try { job.handle?.agent?.cancel?.({ kind: 'hook', reason: 'windows_acl_degrade' }); } catch {}
+    return;
+  }
+  if (job.onApproval === 'deny') {
+    job.approvalDenials = (job.approvalDenials ?? 0) + 1;
+    if (!Array.isArray(job.deniedApprovals)) job.deniedApprovals = [];
+    job.deniedApprovals.push(action);
+    if (job.deniedApprovals.length > MAX_DENIED_APPROVALS) {
+      job.deniedApprovals.splice(0, job.deniedApprovals.length - MAX_DENIED_APPROVALS);
+    }
+    registry.publish();
     return;
   }
   job._aborting = true;

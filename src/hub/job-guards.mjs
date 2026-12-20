@@ -19,6 +19,12 @@ export const DEFAULT_DISPOSE_TIMEOUT_MS = 5_000;
 /** No session event for this long means the worker stalled. `0` disables. */
 export const DEFAULT_STALL_TIMEOUT_SEC = 180;
 
+/** @type {readonly ['abort', 'wait', 'deny']} */
+export const ON_APPROVAL_POLICIES = Object.freeze(['abort', 'wait', 'deny']);
+
+/** Maximum denied-approval audit records retained per job. */
+export const MAX_DENIED_APPROVALS = 20;
+
 /**
  * Operator-facing explanation for a dispose that overran its budget.
  *
@@ -126,7 +132,17 @@ export function resolveStallTimeoutSec(candidates, fallback = DEFAULT_STALL_TIME
 }
 
 /**
- * Resolve the approval policy: `'abort'` (default, fail-closed) or `'wait'`.
+ * Map a crew `on_approval` setting to DSH's durable `approval/policy` event value.
+ *
+ * @param {unknown} onApproval
+ * @returns {import('../types.d.ts').DshApprovalPolicy}
+ */
+export function dshApprovalPolicyFor(onApproval) {
+  return onApproval === 'deny' ? 'never' : 'ask';
+}
+
+/**
+ * Resolve the approval policy: `'abort'` (default, fail-closed), `'wait'`, or `'deny'`.
  *
  * An unrecognised value is NOT passed through — it degrades to the default, so
  * a typo can never turn an unattended escalation into an indefinite wait.
@@ -139,7 +155,7 @@ export function resolveOnApproval(candidates, fallback = 'abort') {
   for (const { value } of candidates) {
     if (typeof value !== 'string') continue;
     const mode = value.trim().toLowerCase();
-    if (mode === 'abort' || mode === 'wait') return mode;
+    if (mode === 'abort' || mode === 'wait' || mode === 'deny') return mode;
   }
   return fallback;
 }

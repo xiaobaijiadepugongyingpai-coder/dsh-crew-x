@@ -2,7 +2,7 @@ import type { Dispatch, RefObject, SetStateAction } from 'react';
 import type { Copy } from '../copy';
 import { TIMEOUT_MAX, TIMEOUT_MIN, type CrewConfigState } from '../hooks/useCrewConfig';
 import { S } from '../styles';
-import type { CrewConfig, CustomTierConfig, DefaultEffort, DefaultTier, TierPolicy } from '../types';
+import type { CrewConfig, CustomTierConfig, DefaultEffort, DefaultTier, OnApprovalPolicy, TierPolicy } from '../types';
 import {
   formatProbeOutcome,
   modelSelectOptions,
@@ -73,6 +73,11 @@ export function DispatchCard({
   } = cfg;
   if (!config) return null;
 
+  const readonlyPresetOptions: SelectOption[] = [
+    { value: '', label: copy.presetReadonlyFollowTier },
+    ...presetOptions,
+  ];
+
   return (
     <CardBlock
       text={copy.cardDispatch}
@@ -106,6 +111,18 @@ export function DispatchCard({
             <label style={S.field}>
               <span style={S.fieldLabel}>{copy.presetPro}</span>
               <CustomSelect value={config.preset_pro ?? 'default'} onChange={(v) => field('preset_pro', v)} options={presetOptions} />
+            </label>
+            <label style={S.field}>
+              <span style={S.fieldLabel}>{copy.presetReadonly}</span>
+              <CustomSelect value={config.preset_readonly ?? ''} onChange={(v) => field('preset_readonly', v)} options={readonlyPresetOptions} />
+            </label>
+            <label style={S.field} title={copy.onApprovalHint}>
+              <span style={S.fieldLabel}>{copy.onApproval}</span>
+              <CustomSelect<OnApprovalPolicy>
+                value={config.on_approval ?? 'abort'}
+                onChange={(v) => field('on_approval', v)}
+                options={(['abort', 'deny', 'wait'] as const).map((mode) => ({ value: mode, label: copy.onApprovalDesc[mode] }))}
+              />
             </label>
             <label style={S.field}>
               <span style={S.fieldLabel}>{copy.timeout}</span>

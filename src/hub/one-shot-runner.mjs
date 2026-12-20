@@ -25,6 +25,7 @@ import {
   resolveTierBinding,
 } from '../tier-binding.mjs';
 import {
+  dshApprovalPolicyFor,
   resolveOnApproval,
   resolveOptionalCount,
   resolveStallTimeoutSec,
@@ -249,7 +250,7 @@ export async function spawnOneShot(registry, {
   const sessionId = `session-${randomUUID()}`;
   const selection = { provider: resolvedProvider, model: resolvedModel, reasoningEffort: resolvedEffort };
   const presets = registry.ctx.get('agentPresets');
-  const wanted = resolveEffectivePreset({ preset, tier, config: cfg });
+  const wanted = resolveEffectivePreset({ preset, tier, permission: perm.permission, config: cfg });
   const presetId = presets === undefined
     ? undefined
     : (await presets.resolve(!wanted || wanted === 'default' ? undefined : wanted)).id;
@@ -297,6 +298,8 @@ export async function spawnOneShot(registry, {
     lastEventMs: Date.now(),
     lastTool: null,
     blockedAction: null,
+    approvalDenials: 0,
+    deniedApprovals: [],
     aclDetected: false,
     _allowAutoDegrade: false,
     _aclDegrading: false,
@@ -408,6 +411,9 @@ export async function spawnOneShot(registry, {
         }
       }
       await handle.agent.session.append('sandbox/mode', { mode: perm.effective_sandbox_mode });
+      if (dshApprovalPolicyFor(job.onApproval) === 'never') {
+        await handle.agent.session.append('approval/policy', { policy: 'never' });
+      }
       handle.agent.followup(userMessage(task));
       await handle.agent.whenIdle();
       if (job.settled || job._aborting) return { aclFailed: false };
@@ -507,6 +513,8 @@ export async function spawnOneShot(registry, {
       job.currentTool = null;
       job.lastTool = null;
       job.blockedAction = null;
+      job.approvalDenials = 0;
+      job.deniedApprovals = [];
       job.aclDetected = false;
       job._aclDegrading = false;
       job._allowAutoDegrade = false;
@@ -614,8 +622,9 @@ export async function spawnBatch(registry, specs = []) {
       );
     }
 
+    let perm;
     try {
-      resolveWorkerPermission({
+      perm = resolveWorkerPermission({
         permission: spec.permission,
         allowConcurrentCwd: Boolean(spec.allowConcurrentCwd ?? spec.allow_concurrent_cwd),
         maxPermission: spec.maxPermission ?? spec.max_permission,
@@ -626,7 +635,7 @@ export async function spawnBatch(registry, specs = []) {
     if (!isAbsoluteCwd(spec.cwd)) throw fail('cwd must be an absolute path', 'INVALID_CWD');
 
     if (presets !== undefined) {
-      const wanted = resolveEffectivePreset({ preset: spec.preset, tier, config: cfg });
+      const wanted = resolveEffectivePreset({ preset: spec.preset, tier, permission: perm.permission, config: cfg });
       await presets.resolve(!wanted || wanted === 'default' ? undefined : wanted);
     }
 

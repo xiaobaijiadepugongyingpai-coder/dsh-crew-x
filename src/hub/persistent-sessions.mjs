@@ -95,6 +95,23 @@ export function resolvePersistedSessionPreset(session) {
 }
 
 /**
+ * Latest persisted DSH `approval/policy` event value (`'never' | 'ask'`), or `null`.
+ *
+ * @param {any} session
+ * @returns {import('../types.d.ts').DshApprovalPolicy | null}
+ */
+export function resolvePersistedApprovalPolicy(session) {
+  const events = snapshotEvents(session);
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (event?.type !== 'approval/policy') continue;
+    const policy = typeof event.data?.policy === 'string' ? event.data.policy.trim().toLowerCase() : null;
+    return policy === 'never' || policy === 'ask' ? policy : null;
+  }
+  return null;
+}
+
+/**
  * One canonical form for cwd comparison.
  *
  * `D:\x`, `d:/x/` and `D:\\x\\.\\` must all compare equal on Windows, while a
@@ -257,6 +274,7 @@ export function createPersistentSessionRecord({
     lastActiveAt: lastActiveAt ?? now,
     handle: null,
     activeJob: null,
+    approvalPolicy: null,
     createdAt: createdAt ?? now,
   };
 }
