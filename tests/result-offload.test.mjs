@@ -25,6 +25,7 @@ const {
   shouldOffloadResult,
   buildReportIndex,
   ensureGitignoreHasReports,
+  formatReportMarkdown,
   offloadWorkerResult,
 } = await import('../src/result-offload.mjs');
 
@@ -919,4 +920,43 @@ test('MCP server integrates summary contract, offload, inline_max_chars, legacy 
     await new Promise((resolveExit) => child.once('exit', resolveExit));
     await new Promise((resolveClose) => hubServer.close(resolveClose));
   }
+});
+
+test('formatReportMarkdown renders approvalDenials and deniedApprovals only when approvalDenials > 0', () => {
+  const baseJob = {
+    id: 'hub-deny-md-1',
+    status: 'done',
+    stopReason: 'completed',
+    tier: 'flash',
+    model: 'm',
+    provider: 'p',
+    effort: 'high',
+    mode: 'hub',
+    permission: 'read-only',
+    effective_sandbox_mode: 'read-only',
+    preset: 'default',
+    cwd: ISOLATED_HOME,
+    tokens: { input: 10, output: 5, reasoning: 0 },
+    toolCalls: 1,
+    startedAt: '2026-12-20T00:00:00.000Z',
+    endedAt: '2026-12-20T00:00:01.000Z',
+    result: 'ok',
+  };
+
+  const clean = formatReportMarkdown({ ...baseJob, approvalDenials: 0, deniedApprovals: [] }, { summaryMissing: false });
+  assert.equal(clean.includes('approvalDenials'), false);
+  assert.equal(clean.includes('deniedApprovals'), false);
+
+  const withDenials = formatReportMarkdown({
+    ...baseJob,
+    approvalDenials: 2,
+    deniedApprovals: [
+      { id: 'req-1', toolName: 'fl_bash', callId: 'c1', reason: 'outside sandbox' },
+      { id: 'req-2', toolName: 'fl_bash', callId: 'c2', reason: 'network disabled' },
+    ],
+  }, { summaryMissing: false });
+  assert.match(withDenials, /- approvalDenials: 2/);
+  assert.match(withDenials, /- deniedApprovals:/);
+  assert.ok(withDenials.includes('"id":"req-1"'));
+  assert.ok(withDenials.includes('"id":"req-2"'));
 });

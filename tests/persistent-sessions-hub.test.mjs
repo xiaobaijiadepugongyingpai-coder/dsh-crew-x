@@ -24,13 +24,14 @@ process.env.HOME = ISOLATED_HOME;
 process.env.USERPROFILE = ISOLATED_HOME;
 
 const { WorkerRegistry } = await import('../src/hub/index.mjs');
+const psessMod = await import('../src/hub/persistent-sessions.mjs');
 const {
   HubRequestError,
   resolvePersistedSessionPreset,
   validateSessionTurnBinding,
   createPersistentSessionRecord,
   summarizePersistentSession,
-} = await import('../src/hub/persistent-sessions.mjs');
+} = psessMod;
 
 after(() => {
   if (ORIG_HOME === undefined) delete process.env.HOME;
@@ -84,8 +85,8 @@ function makeCtx({ onFollowup, onResume } = {}) {
       header: header ?? { cwd: record.cwd },
       events,
       async append(type, data) {
-        record.sandboxModes.push(data?.mode);
-        log.appends.push({ type, mode: data?.mode, sessionId: options.sessionId });
+        if (type === 'sandbox/mode') record.sandboxModes.push(data?.mode);
+        log.appends.push({ type, mode: data?.mode, policy: data?.policy, sessionId: options.sessionId });
       },
     };
     const emit = (type, data) => {
@@ -1628,4 +1629,186 @@ test('recoverPersistentSessionOnce accepts configured custom_tiers and rejects u
     (err) => err instanceof HubRequestError && err.status === 400 && err.code === 'INVALID_TIER',
   );
   assert.equal(resumeCalls, 1, 'revoked custom tier must fail before agents.resume()');
+});
+
+test('resolvePersistedApprovalPolicy reads the newest approval/policy event from snapshotEvents or events', () => {
+  assert.equal(typeof psessMod.resolvePersistedApprovalPolicy, 'function');
+  const resolvePolicy = psessMod.resolvePersistedApprovalPolicy;
+
+  assert.equal(resolvePolicy({
+    snapshotEvents() {
+      return [
+        { type: 'approval/policy', data: { policy: 'ask' } },
+        { type: 'turn/end', data: { reason: { kind: 'completed' } } },
+        { type: 'approval/policy', data: { policy: 'never' } },
+      ];
+    },
+  }), 'never');
+
+  assert.equal(resolvePolicy({
+    events: [
+      { type: 'approval/policy', data: { policy: 'never' } },
+      { type: 'approval/policy', data: { policy: 'ask' } },
+    ],
+  }), 'ask');
+
+  assert.equal(resolvePolicy({ events: [{ type: 'turn/end', data: {} }] }), null);
+  assert.equal(resolvePolicy({ events: [{ type: 'approval/policy', data: { policy: 'unknown' } }] }), null);
+  assert.equal(resolvePolicy(undefined), null);
+
+  const rec = createPersistentSessionRecord({ sessionId: 's-ap', cwd: ISOLATED_HOME });
+  assert.equal(rec.approvalPolicy, null);
+});
+
+test('persistent session transitions approval/policy across deny -> deny -> abort -> wait -> deny without redundant appends', async () => {
+  let turnNo = 0;
+  const fake = makeCtx({
+    async onFollowup({ emit }) {
+      turnNo += 1;
+      if (turnNo === 1) {
+        emit('approval/asked', { id: 'p-req-1', toolName: 'fl_bash', callId: 'pc1', reason: 'read-only bash' });
+        emit('approval/decided', { id: 'p-req-1', outcome: 'rejected' });
+      }
+      emit('assistant/message', { message: { content: [{ type: 'text', text: `turn-${turnNo}` }] } });
+      emit('turn/end', { reason: { kind: 'completed' } });
+    },
+  });
+  const registry = makeRegistry(fake);
+
+  const t1 = await registry.spawn({
+    task: 't1 deny',
+    cwd: ISOLATED_HOME,
+    permission: 'read-only',
+    on_approval: 'deny',
+    persistent: true,
+  });
+  await t1.promise;
+  const sessionId = t1.sessionId;
+  const rec = registry.persistentSessions.get(sessionId);
+
+  assert.equal(t1.status, 'done');
+  assert.equal(t1.blockedAction, null);
+  assert.equal(t1.approvalDenials, 1);
+  assert.equal(rec.approvalPolicy, 'never');
+
+  const policyAppends = () => fake.log.appends
+    .filter((a) => a.sessionId === sessionId && a.type === 'approval/policy')
+    .map((a) => a.policy);
+  assert.deepEqual(policyAppends(), ['never']);
+
+  const t2 = await registry.spawn({ task: 't2 deny', sessionId, on_approval: 'deny' });
+  await t2.promise;
+  assert.equal(t2.status, 'done');
+  assert.deepEqual(policyAppends(), ['never']);
+
+  const t3 = await registry.spawn({ task: 't3 abort', sessionId, on_approval: 'abort' });
+  await t3.promise;
+  assert.equal(t3.status, 'done');
+  assert.equal(rec.approvalPolicy, 'ask');
+  assert.deepEqual(policyAppends(), ['never', 'ask']);
+
+  const t4 = await registry.spawn({ task: 't4 wait', sessionId, on_approval: 'wait' });
+  await t4.promise;
+  assert.equal(t4.status, 'done');
+  assert.equal(rec.approvalPolicy, 'ask');
+  assert.deepEqual(policyAppends(), ['never', 'ask']);
+
+  const t5 = await registry.spawn({ task: 't5 deny again', sessionId, on_approval: 'deny' });
+  await t5.promise;
+  assert.equal(t5.status, 'done');
+  assert.equal(rec.approvalPolicy, 'never');
+  assert.deepEqual(policyAppends(), ['never', 'ask', 'never']);
+});
+
+test('recoverPersistentSessionOnce detects persisted approval/policy never and restores ask on the next abort turn', async () => {
+  const fake = makeCtx({
+    onResume({ options, buildAgent, setupCtx }) {
+      const events = options.resumeSessionId === 'session-persisted-never'
+        ? [
+            { type: 'sandbox/mode', data: { mode: 'read-only' } },
+            { type: 'approval/policy', data: { policy: 'never' } },
+            { type: 'turn/end', data: { reason: { kind: 'completed' } } },
+          ]
+        : [
+            { type: 'sandbox/mode', data: { mode: 'read-only' } },
+            { type: 'turn/end', data: { reason: { kind: 'completed' } } },
+          ];
+      const built = buildAgent(
+        { sessionId: options.resumeSessionId, meta: { cwd: ISOLATED_HOME } },
+        { cwd: ISOLATED_HOME, agentPreset: 'flash-preset' },
+        events,
+      );
+      return options.setup(setupCtx(built)).then(() => {
+        fake.log.creates.push(built.record);
+        return { agent: built.agent, async dispose() {} };
+      });
+    },
+  });
+  const registry = makeRegistry(fake);
+
+  const recNever = await registry.recoverPersistentSessionOnce('session-persisted-never', { cwd: ISOLATED_HOME });
+  assert.equal(recNever.approvalPolicy, 'never');
+
+  const resumedTurn = await registry.spawnPersistentTurn({
+    sessionId: 'session-persisted-never',
+    task: 'now default abort',
+    cwd: ISOLATED_HOME,
+    on_approval: 'abort',
+  });
+  await resumedTurn.promise;
+  assert.equal(resumedTurn.status, 'done');
+  assert.equal(recNever.approvalPolicy, 'ask');
+  assert.deepEqual(
+    fake.log.appends
+      .filter((a) => a.sessionId === 'session-persisted-never' && a.type === 'approval/policy')
+      .map((a) => a.policy),
+    ['ask'],
+  );
+
+  const recClean = await registry.recoverPersistentSessionOnce('session-persisted-clean', { cwd: ISOLATED_HOME });
+  assert.equal(recClean.approvalPolicy, null);
+  const cleanTurn = await registry.spawnPersistentTurn({
+    sessionId: 'session-persisted-clean',
+    task: 'still abort',
+    cwd: ISOLATED_HOME,
+    on_approval: 'abort',
+  });
+  await cleanTurn.promise;
+  assert.deepEqual(
+    fake.log.appends.filter((a) => a.sessionId === 'session-persisted-clean' && a.type === 'approval/policy'),
+    [],
+  );
+});
+
+test('spawnPersistentSession applies preset_readonly on turn 1 only when permission is read-only and preset is omitted', async () => {
+  const fake = makeCtx();
+  const registry = makeRegistry(fake, { config: { preset_readonly: 'readonly-audit-preset' } });
+
+  const ro = await registry.spawnPersistentSession({
+    task: 'ro persistent',
+    cwd: ISOLATED_HOME,
+    tier: 'pro',
+    permission: 'read-only',
+  });
+  await ro.promise;
+  assert.equal(ro.preset, 'readonly-audit-preset');
+
+  const rw = await registry.spawnPersistentSession({
+    task: 'rw persistent',
+    cwd: ISOLATED_HOME,
+    tier: 'pro',
+    permission: 'workspace-write',
+  });
+  await rw.promise;
+  assert.equal(rw.preset, 'pro-preset');
+
+  const explicit = await registry.spawnPersistentSession({
+    task: 'explicit persistent',
+    cwd: ISOLATED_HOME,
+    tier: 'pro',
+    permission: 'read-only',
+    preset: 'explicit-preset',
+  });
+  await explicit.promise;
+  assert.equal(explicit.preset, 'explicit-preset');
 });

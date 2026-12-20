@@ -114,7 +114,7 @@ function makeCtx({ onFollowup } = {}) {
       header: { cwd: record.cwd },
       events: [],
       async append(type, data) {
-        log.appends.push({ type, mode: data?.mode, sessionId: options.sessionId });
+        log.appends.push({ type, mode: data?.mode, policy: data?.policy, sessionId: options.sessionId });
       },
     };
     const emit = (type, data) => {
@@ -541,4 +541,101 @@ test('persistent auto after degrading on turn 1: turn 2 escalation in worktree f
   assert.match(turn2.error, /approval required for bash/);
   assert.equal(cancelReasons(fake).filter((r) => r === 'windows_acl_degrade').length, 1);
   assert.equal(cancelReasons(fake).at(-1), 'approval_required');
+});
+
+test("one-shot auto + on_approval: 'deny' degrades on ACL failure and re-applies approval/policy never on worktree retry", async () => {
+  const worktreePath = join(ISOLATED_HOME, 'wt-oneshot-deny');
+  const worktreeCalls = [];
+
+  const fake = makeCtx({
+    onFollowup: async ({ emit, record }) => {
+      if (samePath(record.cwd, worktreePath)) {
+        emit('tool/call', { name: 'fl_bash', callId: 'wt-1' });
+        emit('approval/asked', { id: 'req-wt-1', toolName: 'fl_bash', callId: 'wt-1', reason: 'network blocked' });
+        emit('approval/decided', { id: 'req-wt-1', outcome: 'rejected' });
+        emit('assistant/message', { message: { content: [{ type: 'text', text: 'finished in worktree under deny' }] } });
+        emit('turn/end', { reason: { kind: 'completed' } });
+        return;
+      }
+      emit('tool/call', { name: 'bash', callId: 'c1' });
+      emit('tool/result', { callId: 'c1', error: { name: 'Win32Error', message: ACL_MESSAGE } });
+      emit('approval/asked', { id: 'req-acl-1', toolName: 'bash', callId: 'c1', reason: 'need danger-full-access' });
+      emit('approval/decided', { id: 'req-acl-1', outcome: 'rejected' });
+      return never();
+    },
+  });
+  const registry = makeRegistry(fake);
+
+  const job = await registry.spawn({
+    task: 'patch under deny',
+    cwd: WORKSPACE,
+    permission: 'auto',
+    on_approval: 'deny',
+    createWorktree: worktreeMock(worktreePath, worktreeCalls),
+    stall_timeout_sec: 0,
+  });
+  await job.promise;
+  assert.equal(await until(() => job.settled, 4000), true);
+
+  assert.equal(worktreeCalls.length, 1);
+  assert.equal(fake.log.creates.length, 2);
+  assert.deepEqual(cancelReasons(fake), ['windows_acl_degrade']);
+  assert.equal(job.status, 'done', `expected done after worktree retry, got ${job.status}: ${job.error}`);
+  assert.equal(job.isolation, 'git-worktree');
+  assert.equal(job.blockedAction, null);
+  assert.equal(job.approvalDenials, 1);
+  assert.equal(job.deniedApprovals.length, 1);
+  assert.equal(job.deniedApprovals[0].id, 'req-wt-1');
+
+  const firstPolicyAppends = fake.log.appends.filter((a) => a.sessionId === fake.log.creates[0].sessionId && a.type === 'approval/policy');
+  const retryPolicyAppends = fake.log.appends.filter((a) => a.sessionId === fake.log.creates[1].sessionId && a.type === 'approval/policy');
+  assert.deepEqual(firstPolicyAppends.map((a) => a.policy), ['never']);
+  assert.deepEqual(retryPolicyAppends.map((a) => a.policy), ['never']);
+});
+
+test("persistent auto + on_approval: 'deny' degrades onto -wt session and re-applies approval/policy never", async () => {
+  const worktreePath = join(ISOLATED_HOME, 'wt-persistent-deny');
+  const worktreeCalls = [];
+
+  const fake = makeCtx({
+    onFollowup: async ({ emit, record }) => {
+      if (samePath(record.cwd, worktreePath)) {
+        emit('assistant/message', { message: { content: [{ type: 'text', text: 'persistent worktree ok' }] } });
+        emit('turn/end', { reason: { kind: 'completed' } });
+        return;
+      }
+      emit('tool/call', { name: 'bash', callId: 'pd1' });
+      emit('tool/result', { callId: 'pd1', error: { name: 'Win32Error', message: ACL_MESSAGE } });
+      emit('approval/asked', { id: 'req-pd1', toolName: 'bash', callId: 'pd1', reason: 'need danger-full-access' });
+      emit('approval/decided', { id: 'req-pd1', outcome: 'rejected' });
+      return never();
+    },
+  });
+  const registry = makeRegistry(fake);
+
+  const turn = await registry.spawn({
+    persistent: true,
+    task: 'persistent auto deny',
+    cwd: WORKSPACE,
+    permission: 'auto',
+    on_approval: 'deny',
+    createWorktree: worktreeMock(worktreePath, worktreeCalls),
+    turnTimeoutMs: 0,
+    stall_timeout_sec: 0,
+  });
+  await turn.promise;
+  assert.equal(await until(() => turn.settled, 4000), true);
+
+  assert.equal(worktreeCalls.length, 1);
+  assert.equal(turn.status, 'done', `expected done after persistent worktree retry: ${turn.error}`);
+  assert.equal(turn.isolation, 'git-worktree');
+  assert.equal(turn.approvalDenials, 0);
+  assert.equal(turn.blockedAction, null);
+
+  const rec = registry.persistentSessions.get(turn.sessionId);
+  assert.equal(rec.dshSessionId, `${turn.sessionId}-wt`);
+  assert.equal(rec.approvalPolicy, 'never');
+
+  const wtPolicyAppends = fake.log.appends.filter((a) => a.sessionId === `${turn.sessionId}-wt` && a.type === 'approval/policy');
+  assert.deepEqual(wtPolicyAppends.map((a) => a.policy), ['never']);
 });

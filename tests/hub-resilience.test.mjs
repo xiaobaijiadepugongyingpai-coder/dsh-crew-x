@@ -39,6 +39,7 @@ process.env.HOME = ISOLATED_HOME;
 process.env.USERPROFILE = ISOLATED_HOME;
 delete process.env.DSH_CREW_MAX_PERMISSION;
 
+const hubMod = await import('../src/hub/index.mjs');
 const {
   WorkerRegistry,
   DEFAULT_DISPOSE_TIMEOUT_MS,
@@ -53,7 +54,7 @@ const {
   resolveOptionalCount,
   resolveStallTimeoutSec,
   settleJob,
-} = await import('../src/hub/index.mjs');
+} = hubMod;
 // The same guards are also importable directly; the hub re-exports them so
 // callers (and these tests) keep one entry point.
 const guards = await import('../src/hub/job-guards.mjs');
@@ -126,7 +127,7 @@ function makeCtx({ onFollowup, dispose } = {}) {
       header: { cwd: record.cwd },
       events: [],
       async append(type, data) {
-        log.appends.push({ type, mode: data?.mode, sessionId: options.sessionId });
+        log.appends.push({ type, mode: data?.mode, policy: data?.policy, sessionId: options.sessionId });
       },
     };
     const emit = (type, data) => {
@@ -1502,4 +1503,117 @@ test('one-shot cancel() signals agent.cancel({ kind: "user" }) before dispose wh
   assert.equal(view.status, 'cancelled');
   assert.equal(view.dispose_timed_out, true);
   registry.clearStallWatchdog(job);
+});
+
+test('on_approval deny domain helpers map deny to never and abort/wait/unknown to ask', () => {
+  assert.deepEqual(guards.ON_APPROVAL_POLICIES, ['abort', 'wait', 'deny']);
+  assert.equal(hubMod.ON_APPROVAL_POLICIES, guards.ON_APPROVAL_POLICIES);
+  assert.equal(guards.MAX_DENIED_APPROVALS, 20);
+  assert.equal(typeof guards.dshApprovalPolicyFor, 'function');
+  assert.equal(hubMod.dshApprovalPolicyFor, guards.dshApprovalPolicyFor);
+
+  assert.equal(resolveOnApproval([{ value: 'deny' }]), 'deny');
+  assert.equal(resolveOnApproval([{ value: '  DENY ' }]), 'deny');
+  assert.equal(resolveOnApproval([{ value: 'unknown' }, { value: 'deny' }]), 'deny');
+  assert.equal(resolveOnApproval([{ value: 'ask' }]), 'abort');
+
+  assert.equal(guards.dshApprovalPolicyFor('deny'), 'never');
+  assert.equal(guards.dshApprovalPolicyFor('abort'), 'ask');
+  assert.equal(guards.dshApprovalPolicyFor('wait'), 'ask');
+  assert.equal(guards.dshApprovalPolicyFor('bogus'), 'ask');
+  assert.equal(guards.dshApprovalPolicyFor(undefined), 'ask');
+});
+
+test("one-shot on_approval: 'deny' appends approval/policy never, records bounded denials, clears blockedAction, and completes", async () => {
+  const fake = makeCtx({
+    onFollowup: async ({ emit }) => {
+      for (let i = 1; i <= 23; i += 1) {
+        emit('tool/call', { name: 'fl_bash', callId: `c-${i}` });
+        emit('approval/asked', { id: `req-${i}`, toolName: 'fl_bash', callId: `c-${i}`, reason: `escalation ${i}` });
+        emit('approval/decided', { id: `req-${i}`, outcome: 'rejected' });
+        emit('tool/result', { callId: `c-${i}`, error: 'approval rejected' });
+      }
+      emit('assistant/message', { message: { content: [{ type: 'text', text: 'completed with read tools' }] } });
+      emit('turn/end', { reason: { kind: 'completed' } });
+    },
+  });
+  const registry = makeRegistry(fake);
+
+  const job = await registry.spawn({
+    task: 'audit read-only',
+    cwd: WORKSPACE,
+    permission: 'read-only',
+    on_approval: 'deny',
+  });
+  await job.promise;
+
+  assert.equal(job.onApproval, 'deny');
+  assert.equal(job.status, 'done', `deny run must complete without aborting: ${job.error}`);
+  assert.equal(job.stopReason, 'completed');
+  assert.equal(fake.log.cancels.length, 0);
+  assert.deepEqual(
+    fake.log.appends.filter((a) => a.sessionId === job.sessionId).map((a) => ({ type: a.type, mode: a.mode, policy: a.policy })),
+    [
+      { type: 'sandbox/mode', mode: 'read-only', policy: undefined },
+      { type: 'approval/policy', mode: undefined, policy: 'never' },
+    ],
+  );
+
+  const view = registry.view(job, true);
+  assert.equal(view.blockedAction, undefined);
+  assert.equal(job.blockedAction, null);
+  assert.equal(view.approvalDenials, 23);
+  assert.equal(view.deniedApprovals.length, 20);
+  assert.equal(view.deniedApprovals[0].id, 'req-4');
+  assert.equal(view.deniedApprovals.at(-1).id, 'req-23');
+  assert.equal(view.result, 'completed with read tools');
+
+  const cleanFake = makeCtx();
+  const cleanRegistry = makeRegistry(cleanFake);
+  const cleanJob = await cleanRegistry.spawn({ task: 'no approvals', cwd: WORKSPACE, on_approval: 'deny' });
+  await cleanJob.promise;
+  const cleanView = cleanRegistry.view(cleanJob, true);
+  assert.equal(Object.hasOwn(cleanView, 'approvalDenials'), false);
+  assert.equal(Object.hasOwn(cleanView, 'deniedApprovals'), false);
+});
+
+test("approval/decided clears blockedAction in 'wait' (matching id only) while 'abort' preserves blockedAction and skips approval/policy", async () => {
+  let observedMidTurn = null;
+  const waitFake = makeCtx({
+    onFollowup: async ({ emit }) => {
+      emit('approval/asked', { id: 'req-w1', toolName: 'edit', callId: 'w1', reason: 'confirm edit' });
+      emit('approval/decided', { id: 'req-other', outcome: 'approved' });
+      observedMidTurn = soleJob(waitRegistry).blockedAction;
+      emit('approval/decided', { id: 'req-w1', outcome: 'approved' });
+      emit('assistant/message', { message: { content: [{ type: 'text', text: 'approved and done' }] } });
+      emit('turn/end', { reason: { kind: 'completed' } });
+    },
+  });
+  const waitRegistry = makeRegistry(waitFake);
+
+  const waitJob = await waitRegistry.spawn({ task: 'wait approval', cwd: WORKSPACE, on_approval: 'wait' });
+  await waitJob.promise;
+  assert.equal(waitJob.status, 'done');
+  assert.deepEqual(observedMidTurn, { id: 'req-w1', toolName: 'edit', callId: 'w1', reason: 'confirm edit' });
+  assert.equal(waitJob.blockedAction, null);
+  assert.equal(waitRegistry.view(waitJob, true).blockedAction, undefined);
+  assert.equal(waitFake.log.appends.some((a) => a.type === 'approval/policy'), false);
+
+  const abortFake = makeCtx({
+    onFollowup: async ({ emit }) => {
+      emit('approval/asked', { id: 'req-a1', toolName: 'bash', callId: 'a1', reason: 'needs root' });
+      emit('approval/decided', { id: 'req-a1', outcome: 'rejected' });
+      return never();
+    },
+  });
+  const abortRegistry = makeRegistry(abortFake);
+
+  const abortJob = await abortRegistry.spawn({ task: 'abort approval', cwd: WORKSPACE, on_approval: 'abort' });
+  assert.equal(await until(() => abortJob.settled, 4000), true);
+  assert.equal(abortJob.status, 'failed');
+  assert.equal(abortJob.stopReason, 'approval_required');
+  assert.deepEqual(abortRegistry.view(abortJob, true).blockedAction, {
+    id: 'req-a1', toolName: 'bash', callId: 'a1', reason: 'needs root',
+  });
+  assert.equal(abortFake.log.appends.some((a) => a.type === 'approval/policy'), false);
 });
