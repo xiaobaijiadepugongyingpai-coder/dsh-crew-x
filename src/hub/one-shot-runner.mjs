@@ -394,8 +394,11 @@ export async function spawnOneShot(registry, {
       try {
         const wsRegistry = registry.ctx.get('workspaceRegistry');
         if (wsRegistry !== undefined) {
-          const ws = (await wsRegistry.resolveByPath(attemptCwd)) ?? (await wsRegistry.create(attemptCwd));
-          await ws.attachSession(attemptSessionId);
+          let ws = await wsRegistry.resolveByPath(attemptCwd);
+          if (!attemptAborted()) {
+            if (!ws) ws = await wsRegistry.create(attemptCwd);
+            if (!attemptAborted() && ws) await ws.attachSession(attemptSessionId);
+          }
         }
       } catch (err) {
         registry.ctx.logger?.warn?.(`dsh-crew: workspace attach failed for ${attemptCwd}: ${err?.message ?? err}`);
@@ -458,6 +461,7 @@ export async function spawnOneShot(registry, {
       }
       if (job.settled || job._aborting || job.status === 'cancelled') return { aclFailed: false };
       if (allowAutoDegrade && perm.permission === 'auto' && isAcl) {
+        job.status = 'running';
         job._aclDegrading = false;
         job._allowAutoDegrade = false;
         job.blockedAction = null;
@@ -476,6 +480,7 @@ export async function spawnOneShot(registry, {
       && (job._aclDegrading === true || job.status === 'failed')
       && allowAutoDegrade && perm.permission === 'auto' && isAcl
     ) {
+      job.status = 'running';
       job._aclDegrading = false;
       job._allowAutoDegrade = false;
       job.blockedAction = null;

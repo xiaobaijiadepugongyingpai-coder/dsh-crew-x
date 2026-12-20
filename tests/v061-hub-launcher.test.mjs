@@ -1072,7 +1072,7 @@ test('log shrinking/rotation below logStartOffset still detects a newly printed 
         return true;
       },
     );
-    assert.deepEqual(probed, [rotatedOrigin]);
+    assert.deepEqual(probed, [rotatedOrigin, rotatedOrigin]);
     assert.equal(terminateCalls.length, 1);
   } finally {
     sb.cleanup();
@@ -1105,6 +1105,145 @@ test('ensureManagedWebHub rejects invalid profile names before touching discover
       assert.equal(existsSync(sb.logFile), false, `profile ${JSON.stringify(profile)} must not create log file`);
     } finally {
       sb.cleanup();
+    }
+  }
+});
+
+test('unrelated non-dsh-web loopback URL returning 401 before dsh web: does not kill a healthy hub', async () => {
+  const sb = makeSandbox();
+  const unrelatedRequests = [];
+  const unrelatedServer = createServer((req, res) => {
+    unrelatedRequests.push(req.url);
+    res.statusCode = 401;
+    res.setHeader('content-type', 'text/plain');
+    res.end('unauthorized');
+  });
+  await new Promise((resolve) => unrelatedServer.listen(0, '127.0.0.1', resolve));
+  const unrelatedOrigin = `http://127.0.0.1:${unrelatedServer.address().port}`;
+
+  const healthyServer = createServer((req, res) => {
+    res.setHeader('content-type', 'application/json');
+    if (req.url === PING_ROUTE) {
+      res.end(JSON.stringify({ ok: true, draining: false, managed: true, kind: 'web-managed', profile: 'web' }));
+      return;
+    }
+    res.statusCode = 404;
+    res.end(JSON.stringify({ ok: false }));
+  });
+  await new Promise((resolve) => healthyServer.listen(0, '127.0.0.1', resolve));
+  const healthyOrigin = `http://127.0.0.1:${healthyServer.address().port}`;
+
+  const terminateCalls = [];
+  let sleeps = 0;
+  try {
+    const result = await ensureManagedWebHub(baseOptions(sb, {
+      bootTimeoutSec: 5,
+      sleep: async () => {
+        sleeps += 1;
+        if (sleeps === 3) {
+          appendFileSync(sb.logFile, `dsh web: ${healthyOrigin}/?token=live-secret\n`);
+          writeManagedHubDiscovery({ url: healthyOrigin, pid: LIVE_PID, file: sb.discoveryFile });
+        }
+      },
+      spawnImpl: () => {
+        appendFileSync(sb.logFile, `local proxy listening on ${unrelatedOrigin}/status\n`);
+        return makeFakeChild(LIVE_PID);
+      },
+      terminateChild: async (c) => { terminateCalls.push(c); },
+    }));
+    assert.equal(result.reused, false);
+    assert.equal(result.url, healthyOrigin);
+    assert.ok(unrelatedRequests.length >= 2, 'unrelated non-dsh-web URL answered 401 on multiple polls');
+    assert.equal(terminateCalls.length, 0);
+  } finally {
+    unrelatedServer.closeAllConnections?.();
+    healthyServer.closeAllConnections?.();
+    await new Promise((resolve) => unrelatedServer.close(() => resolve()));
+    await new Promise((resolve) => healthyServer.close(() => resolve()));
+    sb.cleanup();
+  }
+});
+
+test('transient 1-probe 401 on dsh web: recovers cleanly while sustained 401/403 fast-fails', async () => {
+  const sbRecover = makeSandbox();
+  let pingCalls = 0;
+  const server = createServer((req, res) => {
+    res.setHeader('content-type', 'application/json');
+    if (req.url === PING_ROUTE) {
+      pingCalls += 1;
+      if (pingCalls === 1) {
+        res.statusCode = 401;
+        res.end(JSON.stringify({ ok: false, error: 'pre-mount auth' }));
+        return;
+      }
+      res.statusCode = 200;
+      res.end(JSON.stringify({ ok: true, draining: false, managed: true, kind: 'web-managed', profile: 'web' }));
+      return;
+    }
+    res.statusCode = 404;
+    res.end(JSON.stringify({ ok: false }));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const recoverTerminateCalls = [];
+  let sleeps = 0;
+  try {
+    const result = await ensureManagedWebHub(baseOptions(sbRecover, {
+      bootTimeoutSec: 5,
+      sleep: async () => {
+        sleeps += 1;
+        if (sleeps === 2) {
+          writeManagedHubDiscovery({ url: origin, pid: LIVE_PID, file: sbRecover.discoveryFile });
+        }
+      },
+      spawnImpl: () => {
+        writeFileSync(sbRecover.logFile, `dsh web: ${origin}/?token=transient-secret\n`);
+        return makeFakeChild(LIVE_PID);
+      },
+      terminateChild: async (c) => { recoverTerminateCalls.push(c); },
+    }));
+    assert.equal(result.reused, false);
+    assert.equal(result.url, origin);
+    assert.equal(recoverTerminateCalls.length, 0);
+    assert.ok(pingCalls >= 3);
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(() => resolve()));
+    sbRecover.cleanup();
+  }
+
+  for (const [label, sequence, expectedStatus] of [
+    ['reset streak then sustained 401', [401, 503, 401, 401], 401],
+    ['sustained 403', [403, 403], 403],
+  ]) {
+    const sbFail = makeSandbox();
+    const failOrigin = 'http://127.0.0.1:54398';
+    const terminateCalls = [];
+    let probeIndex = 0;
+    let clock = 1_000_000;
+    try {
+      await assert.rejects(
+        () => ensureManagedWebHub(baseOptions(sbFail, {
+          bootTimeoutSec: 5,
+          now: () => { clock += 250; return clock; },
+          spawnImpl: () => {
+            writeFileSync(sbFail.logFile, `dsh web: ${failOrigin}/?token=sustained-secret\n`);
+            return makeFakeChild(DEAD_PID);
+          },
+          probePingStatus: async () => sequence[probeIndex++] ?? expectedStatus,
+          terminateChild: async (c) => { terminateCalls.push(c); },
+        })),
+        (err) => {
+          assert.ok(err.message.includes(`Managed web hub at ${failOrigin} returned HTTP ${expectedStatus} on ${PING_ROUTE}`), label);
+          assert.match(err.message, /older or incompatible dsh-crew-x/, label);
+          assert.equal(err.message.includes('sustained-secret'), false, label);
+          return true;
+        },
+      );
+      assert.equal(probeIndex, sequence.length, `${label}: must fail on the second consecutive 401/403`);
+      assert.equal(terminateCalls.length, 1, label);
+    } finally {
+      sbFail.cleanup();
     }
   }
 });

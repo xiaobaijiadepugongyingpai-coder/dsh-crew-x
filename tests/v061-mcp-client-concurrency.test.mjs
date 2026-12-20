@@ -344,7 +344,6 @@ function writeCrewFiles({ config = null, discovery = null } = {}) {
   if (discovery !== null) writeFileSync(join(dir, 'hub.json'), JSON.stringify(discovery, null, 2));
 }
 
-/** Spawn the REAL src/server.mjs over stdio against an isolated HOME/config. */
 async function startMcp({
   config = null,
   discovery = null,

@@ -136,8 +136,16 @@ export async function openAgentHandle(registry, rec, { attemptCwd, attemptSessio
       registry.installRecordEventListeners(rec, agentCtx);
     },
   });
-  rec.handle = handle;
-  turnJob.handle = handle;
+  const turnLive = !turnJob.settled
+    && !turnJob._aborting
+    && turnJob.status !== 'cancelled'
+    && turnJob.status !== 'needs_input';
+  if (turnLive && rec.status !== 'closed' && registry.stillOwnsTurn(rec, turnJob)) {
+    rec.handle = handle;
+  }
+  if (turnLive) {
+    turnJob.handle = handle;
+  }
   return handle;
 }
 
@@ -182,8 +190,11 @@ export async function runPersistentAttempt(registry, rec, job, {
     try {
       const wsRegistry = registry.ctx.get('workspaceRegistry');
       if (wsRegistry !== undefined) {
-        const ws = (await wsRegistry.resolveByPath(attemptCwd)) ?? (await wsRegistry.create(attemptCwd));
-        await ws.attachSession(attemptSessionId);
+        let ws = await wsRegistry.resolveByPath(attemptCwd);
+        if (!turnAborted()) {
+          if (!ws) ws = await wsRegistry.create(attemptCwd);
+          if (!turnAborted() && ws) await ws.attachSession(attemptSessionId);
+        }
       }
     } catch (err) {
       registry.ctx.logger?.warn?.(`dsh-crew: workspace attach failed for ${attemptCwd}: ${err?.message ?? err}`);
@@ -243,6 +254,7 @@ export async function runPersistentAttempt(registry, rec, job, {
       || detectWindowsAclFailure([job.error, job.reasonDetail, err]);
     if (job.settled || job._aborting || job.status === 'cancelled') return { aclFailed: false };
     if (registry.stillOwnsTurn(rec, job) && allowDegrade && perm.permission === 'auto' && isAcl) {
+      job.status = 'running';
       job._aclDegrading = false;
       job._allowAutoDegrade = false;
       job.blockedAction = null;
@@ -267,6 +279,7 @@ export async function runPersistentAttempt(registry, rec, job, {
     && (job._aclDegrading === true || job.status === 'failed')
     && allowDegrade && perm.permission === 'auto' && isAcl
   ) {
+    job.status = 'running';
     job._aclDegrading = false;
     job._allowAutoDegrade = false;
     job.blockedAction = null;
@@ -398,6 +411,13 @@ export function startPersistentTurn(registry, rec, spec) {
   const worktreeFn = spec.createWorktree ?? registry.createWorktree ?? createTempWorktree;
 
   const run = async () => {
+    const turnLost = () => (
+      rec.status === 'closed'
+      || !registry.stillOwnsTurn(rec, job)
+      || job.settled
+      || job._aborting
+      || job.status === 'cancelled'
+    );
     const first = await registry.runPersistentAttempt(rec, job, {
       attemptCwd: rec.effectiveCwd,
       attemptSessionId: rec.dshSessionId,
@@ -407,7 +427,7 @@ export function startPersistentTurn(registry, rec, spec) {
       reuseHandle: rec.handle !== null,
       task,
     });
-    if (!first.aclFailed || job.settled || job._aborting || job.status === 'cancelled' || rec.isolation === 'git-worktree') return;
+    if (!first.aclFailed || turnLost() || rec.isolation === 'git-worktree') return;
 
     const firstAclError = job.error;
     if (!rec.worktreePath) {
@@ -415,10 +435,12 @@ export function startPersistentTurn(registry, rec, spec) {
       try {
         wt = await worktreeFn({ cwd: rec.cwd, jobId: rec.sessionId });
       } catch (wtErr) {
+        if (turnLost()) return;
         job.status = 'failed';
         job.error = firstAclError ? `${firstAclError}; ${wtErr?.message ?? wtErr}` : (wtErr?.message ?? String(wtErr));
         return;
       }
+      if (turnLost()) return;
       const worktreeCwd = wt?.cwd ?? wt?.worktreePath;
       if (!worktreeCwd) {
         job.status = 'failed';
@@ -428,6 +450,7 @@ export function startPersistentTurn(registry, rec, spec) {
       rec.worktreePath = wt.worktreePath;
       rec.effectiveCwd = worktreeCwd;
     }
+    if (turnLost()) return;
     rec.isolation = 'git-worktree';
     rec.degradedFrom = perm.effective_sandbox_mode;
     rec.dshSessionId = `${rec.sessionId}-wt`;
@@ -448,7 +471,7 @@ export function startPersistentTurn(registry, rec, spec) {
       rec.handle = null;
       await registry.disposeJobHandle(job, staleHandle);
     }
-    if (job.settled || job._aborting || job.status === 'cancelled') return;
+    if (turnLost()) return;
     job.worktree_path = rec.worktreePath;
     job.isolation = rec.isolation;
     job.degraded_from = rec.degradedFrom;

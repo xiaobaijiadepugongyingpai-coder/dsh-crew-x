@@ -1602,3 +1602,63 @@ test('cancelling a one-shot job during pre-turn whenIdle, model.select, or sessi
     assert.equal(log.disposes, 1, `${stage}: handle must be disposed exactly once`);
   }
 });
+
+test('cancelling a one-shot job during wsRegistry.resolveByPath or create skips downstream workspace calls and disposes once', async () => {
+  const defer = () => {
+    let resolve;
+    const promise = new Promise((r) => { resolve = r; });
+    return { promise, resolve };
+  };
+
+  for (const stage of ['resolveByPath', 'create']) {
+    const entered = defer();
+    const release = defer();
+    const wsLog = { resolves: 0, creates: 0, attaches: [] };
+    const fake = makeCtx();
+    const origGet = fake.ctx.get.bind(fake.ctx);
+    fake.ctx.get = (name) => {
+      if (name === 'workspaceRegistry') {
+        return {
+          async resolveByPath() {
+            wsLog.resolves += 1;
+            if (stage === 'resolveByPath') {
+              entered.resolve();
+              await release.promise;
+            }
+            return null;
+          },
+          async create() {
+            wsLog.creates += 1;
+            if (stage === 'create') {
+              entered.resolve();
+              await release.promise;
+            }
+            return {
+              async attachSession(sid) {
+                wsLog.attaches.push(sid);
+              },
+            };
+          },
+        };
+      }
+      return origGet(name);
+    };
+
+    const registry = makeRegistry(fake);
+    const job = await registry.spawn({ task: `cancel one-shot during ${stage}`, cwd: WORKSPACE });
+    await entered.promise;
+
+    await registry.cancel(job.id);
+    assert.equal(job.status, 'cancelled', stage);
+
+    release.resolve();
+    await job.promise;
+
+    assert.equal(wsLog.resolves, 1, stage);
+    assert.equal(wsLog.creates, stage === 'resolveByPath' ? 0 : 1, stage);
+    assert.deepEqual(wsLog.attaches, [], stage);
+    assert.equal(fake.log.followups.length, 0, stage);
+    assert.equal(fake.log.appends.length, 0, stage);
+    assert.equal(fake.log.disposes, 1, `${stage}: handle must be disposed exactly once`);
+  }
+});
