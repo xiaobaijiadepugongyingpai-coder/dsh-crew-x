@@ -14,6 +14,7 @@ export const HUB_IDLE_MIN = 0;
 export const HUB_IDLE_MAX = 86400;
 export const HUB_BOOT_MIN = 1;
 export const HUB_BOOT_MAX = 120;
+const HUB_PROFILE_RE = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$/;
 
 export interface UseCrewConfigArgs {
   copy: Copy;
@@ -177,6 +178,10 @@ export function useCrewConfig({ copy, post, setNotice }: UseCrewConfigArgs) {
     setHubProfileDraft(null);
     if (trimmed === '') {
       setHubProfileError(copy.hubProfileEmpty);
+      return;
+    }
+    if (!HUB_PROFILE_RE.test(trimmed) || trimmed.includes('..')) {
+      setHubProfileError(copy.hubProfileInvalid);
       return;
     }
     setHubProfileError('');

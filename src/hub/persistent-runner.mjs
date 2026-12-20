@@ -156,6 +156,14 @@ export async function runPersistentAttempt(registry, rec, job, {
   job.aclDetected = false;
   job._allowAutoDegrade = Boolean(allowDegrade && perm.permission === 'auto');
   job._aclDegrading = false;
+  const turnAborted = () => (
+    rec.status === 'closed'
+    || !registry.stillOwnsTurn(rec, job)
+    || job.settled
+    || job._aborting
+    || job.status === 'needs_input'
+    || job.status === 'cancelled'
+  );
   try {
     if (handle === null) {
       handle = await registry.openAgentHandle(rec, { attemptCwd, attemptSessionId, presetId, turnJob: job });
@@ -165,10 +173,7 @@ export async function runPersistentAttempt(registry, rec, job, {
     // The runtime can have been closed/cancelled WHILE create()/resume() was
     // awaiting. Nothing else will dispose THIS handle (close saw no handle
     // when it ran), so release it here instead of leaking the process.
-    if (
-      rec.status === 'closed' || !registry.stillOwnsTurn(rec, job) || job.settled || job._aborting
-      || job.status === 'needs_input' || job.status === 'cancelled'
-    ) {
+    if (turnAborted()) {
       if (rec.handle === handle) rec.handle = null;
       job.handle = null;
       await registry.disposeJobHandle(job, handle);
@@ -183,7 +188,9 @@ export async function runPersistentAttempt(registry, rec, job, {
     } catch (err) {
       registry.ctx.logger?.warn?.(`dsh-crew: workspace attach failed for ${attemptCwd}: ${err?.message ?? err}`);
     }
+    if (turnAborted()) return { aclFailed: false };
     await handle.agent.whenIdle();
+    if (turnAborted()) return { aclFailed: false };
     if (typeof handle?.agent?.session?.append !== 'function') {
       throw new Error('agent session does not support sandbox/mode append');
     }
@@ -201,10 +208,11 @@ export async function runPersistentAttempt(registry, rec, job, {
           model: selected.model,
           ...(selected.reasoningEffort === undefined ? {} : { reasoningEffort: selected.reasoningEffort }),
         });
+        if (turnAborted()) return { aclFailed: false };
       }
     }
     await handle.agent.session.append('sandbox/mode', { mode: perm.effective_sandbox_mode });
-    if (rec.status === 'closed') return { aclFailed: false };
+    if (turnAborted()) return { aclFailed: false };
     job.permission = perm.permission;
     job.effective_sandbox_mode = perm.effective_sandbox_mode;
     handle.agent.followup(userMessage(task));

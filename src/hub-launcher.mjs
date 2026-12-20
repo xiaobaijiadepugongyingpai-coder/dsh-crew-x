@@ -20,6 +20,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync, truncateSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
+import { HUB_PROFILE_ERROR, isValidHubProfile } from './config-store.mjs';
 import { resolveDshHome } from './plugin-env.mjs';
 import { prepareSpawnSpec } from './win-spawn.mjs';
 import {
@@ -62,22 +63,26 @@ export function redactLogText(text) {
 }
 
 /**
- * Read the last `maxBytes` of `logFile` as UTF-8, for boot-failure diagnostics.
- * Missing, empty, or unreadable files (and a non-positive `maxBytes`) yield ''.
- * Any secret in the returned tail is redacted.
+ * Read up to `maxBytes` from the tail of `logFile` starting no earlier than
+ * `minOffset` (falling back to 0 if the file shrank/rotated below `minOffset`).
  *
- * @param {string} [logFile]
+ * @param {string} logFile
+ * @param {number} [minOffset]
  * @param {number} [maxBytes]
  * @returns {string}
  */
-export function readLogTail(logFile = DEFAULT_MANAGED_HUB_LOG_FILE, maxBytes = 2048) {
+function readLogTailSince(logFile, minOffset = 0, maxBytes = 2048) {
   if (!Number.isFinite(maxBytes) || maxBytes <= 0) return '';
   const limit = Math.floor(maxBytes);
+  const normalizedMin = Number.isFinite(minOffset) && minOffset > 0 ? Math.floor(minOffset) : 0;
   try {
     if (!existsSync(logFile)) return '';
     const size = statSync(logFile).size;
     if (!Number.isFinite(size) || size <= 0) return '';
-    const readLen = Math.min(limit, size);
+    const floor = size < normalizedMin ? 0 : normalizedMin;
+    const available = size - floor;
+    if (available <= 0) return '';
+    const readLen = Math.min(limit, available);
     const start = size - readLen;
     const fd = openSync(logFile, 'r');
     try {
@@ -91,6 +96,19 @@ export function readLogTail(logFile = DEFAULT_MANAGED_HUB_LOG_FILE, maxBytes = 2
   } catch {
     return '';
   }
+}
+
+/**
+ * Read the last `maxBytes` of `logFile` as UTF-8, for boot-failure diagnostics.
+ * Missing, empty, or unreadable files (and a non-positive `maxBytes`) yield ''.
+ * Any secret in the returned tail is redacted.
+ *
+ * @param {string} [logFile]
+ * @param {number} [maxBytes]
+ * @returns {string}
+ */
+export function readLogTail(logFile = DEFAULT_MANAGED_HUB_LOG_FILE, maxBytes = 2048) {
+  return readLogTailSince(logFile, 0, maxBytes);
 }
 
 /**
@@ -347,6 +365,12 @@ export function ensureManagedWebHub(options = {}) {
     sleep,
   } = options;
 
+  if (!isValidHubProfile(profile)) {
+    return Promise.reject(
+      new Error(`Invalid managed web hub profile ${JSON.stringify(profile)}: ${HUB_PROFILE_ERROR}`),
+    );
+  }
+
   const effectivePing = typeof pingUrl === 'function' ? pingUrl : defaultPingUrl;
   const effectiveTerminateChild = typeof terminateChild === 'function' ? terminateChild : defaultTerminateChild;
   const effectiveDshHome = typeof dshHome === 'string' && dshHome.trim() !== ''
@@ -421,6 +445,10 @@ export function ensureManagedWebHub(options = {}) {
       try {
         if (existsSync(logFile) && statSync(logFile).size > MAX_LOG_BYTES) truncateSync(logFile, 0);
       } catch {}
+      let logStartOffset = 0;
+      try {
+        if (existsSync(logFile)) logStartOffset = statSync(logFile).size;
+      } catch {}
       logFd = openSync(logFile, 'a', 0o600);
 
       // Every variable this launcher adds is DSHPLUGIN_-prefixed: the host's
@@ -488,26 +516,35 @@ export function ensureManagedWebHub(options = {}) {
         }
 
         // Step 7b: dynamic early stop. A hub that is already listening but
-        // answers 404 on the ping endpoint cannot serve this plugin, so stop
-        // waiting (and let `finally` terminate the child) immediately.
-        const logOrigin = extractHubUrlFromStdout(readLogTail(logFile));
+        // answers 404 or 401/403 on the anonymous ping endpoint cannot serve
+        // this plugin, so stop waiting (and let `finally` terminate the child)
+        // immediately. Only log bytes written since this boot are scanned so a
+        // stale URL from an earlier boot cannot kill a healthy new hub.
+        const logOrigin = extractHubUrlFromStdout(readLogTailSince(logFile, logStartOffset));
         if (logOrigin) {
-          let notFound = false;
+          let status = null;
           if (typeof probePingStatus === 'function') {
             const probed = await probePingStatus(logOrigin);
-            const status = isPlainObject(probed) ? probed.status : probed;
-            notFound = status === 404;
+            status = isPlainObject(probed) ? probed.status : probed;
           } else if (typeof pingUrl !== 'function') {
             const probeTimeoutMs = Math.min(2000, Math.max(250, deadlineMs - now()));
-            notFound = (await defaultProbePingStatus(logOrigin, probeTimeoutMs)) === 404;
+            status = await defaultProbePingStatus(logOrigin, probeTimeoutMs);
           } else {
             const info = await effectivePing(logOrigin);
-            notFound = isPlainObject(info) && info.status === 404;
+            status = isPlainObject(info) ? info.status : null;
           }
-          if (notFound) {
+          if (status === 404) {
             throw new Error(
               withLogTail(
                 `Managed web hub at ${logOrigin} returned HTTP 404 on ${PING_PATH}; profile "${profile}" does not appear to include dsh-crew-x`,
+                logFile,
+              ),
+            );
+          }
+          if (status === 401 || status === 403) {
+            throw new Error(
+              withLogTail(
+                `Managed web hub at ${logOrigin} returned HTTP ${status} on ${PING_PATH}; profile "${profile}" appears to run an older or incompatible dsh-crew-x (upgrade dsh-crew-x in that profile)`,
                 logFile,
               ),
             );

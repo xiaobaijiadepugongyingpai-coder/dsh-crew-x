@@ -350,6 +350,22 @@ export async function spawnOneShot(registry, {
       registry.publish();
     };
 
+    const attemptAborted = () => (
+      job.settled
+      || job._aborting
+      || job.status === 'needs_input'
+      || job.status === 'cancelled'
+    );
+    const bailIfAborted = async () => {
+      if (!attemptAborted()) return false;
+      attemptActive = false;
+      if (job.handle === handle) {
+        job.handle = null;
+        await registry.disposeJobHandle(job, handle);
+      }
+      return true;
+    };
+
     try {
       handle = await registry.ctx.agents.create({
         sessionId: attemptSessionId,
@@ -374,11 +390,7 @@ export async function spawnOneShot(registry, {
         },
       });
       job.handle = handle;
-      if (job.settled || job._aborting || job.status === 'needs_input' || job.status === 'cancelled') {
-        job.handle = null;
-        await registry.disposeJobHandle(job, handle);
-        return { aclFailed: false };
-      }
+      if (await bailIfAborted()) return { aclFailed: false };
       try {
         const wsRegistry = registry.ctx.get('workspaceRegistry');
         if (wsRegistry !== undefined) {
@@ -388,7 +400,9 @@ export async function spawnOneShot(registry, {
       } catch (err) {
         registry.ctx.logger?.warn?.(`dsh-crew: workspace attach failed for ${attemptCwd}: ${err?.message ?? err}`);
       }
+      if (await bailIfAborted()) return { aclFailed: false };
       await handle.agent.whenIdle();
+      if (await bailIfAborted()) return { aclFailed: false };
       if (typeof handle?.agent?.session?.append !== 'function') {
         throw new Error('agent session does not support sandbox/mode append');
       }
@@ -405,9 +419,11 @@ export async function spawnOneShot(registry, {
             model: selection.model,
             ...(selection.reasoningEffort === undefined ? {} : { reasoningEffort: selection.reasoningEffort }),
           });
+          if (await bailIfAborted()) return { aclFailed: false };
         }
       }
       await handle.agent.session.append('sandbox/mode', { mode: perm.effective_sandbox_mode });
+      if (await bailIfAborted()) return { aclFailed: false };
       handle.agent.followup(userMessage(task));
       await handle.agent.whenIdle();
       if (job.settled || job._aborting) return { aclFailed: false };

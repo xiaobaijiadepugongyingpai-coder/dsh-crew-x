@@ -160,7 +160,16 @@ export function readGlobalConfig() {
 
 const CONTROL_CHARS_RE = /[\u0000-\u001F\u007F-\u009F]/u;
 /** `dsh --profile <name>` argument whitelist: 1..64 chars, no leading dot/dash. */
-const HUB_PROFILE_RE = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$/;
+export const HUB_PROFILE_RE = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$/;
+export const HUB_PROFILE_ERROR = 'hub_profile must be 1..64 characters matching [A-Za-z0-9_][A-Za-z0-9._-]* and must not contain ".."';
+
+/**
+ * @param {unknown} value
+ * @returns {value is string}
+ */
+export function isValidHubProfile(value) {
+  return typeof value === 'string' && HUB_PROFILE_RE.test(value) && !value.includes('..');
+}
 
 /** True for a JSON object: non-null, not an array, not a primitive. */
 function isPlainObject(value) {
@@ -297,9 +306,7 @@ function validateConfigValue(key, value) {
     case 'custom_tiers':
       return validateCustomTiers(value);
     case 'hub_profile':
-      if (typeof value !== 'string' || !HUB_PROFILE_RE.test(value) || value.includes('..')) {
-        throw invalid('hub_profile must be 1..64 characters matching [A-Za-z0-9_][A-Za-z0-9._-]* and must not contain ".."');
-      }
+      if (!isValidHubProfile(value)) throw invalid(HUB_PROFILE_ERROR);
       return value;
     default:
       return value;
