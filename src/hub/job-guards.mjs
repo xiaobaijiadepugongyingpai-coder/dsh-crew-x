@@ -322,6 +322,7 @@ export function settleJob(registry, job, { status, stopReason, error, result, re
   try { job._pendingWriteCalls?.clear?.(); } catch { /* not a Map yet */ }
 
   if (status !== undefined) job.status = status;
+  if (job.onApproval === 'deny' && job.status === 'done') job.blockedAction = null;
   if (stopReason !== undefined) job.stopReason = stopReason;
   if (error !== undefined) job.error = error;
   // The transcript's last assistant message is the best answer the job had,

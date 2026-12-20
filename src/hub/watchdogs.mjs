@@ -149,8 +149,8 @@ export function applyJobEvent(job, event, markAcl) {
     case 'approval/decided': {
       if (job.blockedAction != null) {
         const decidedId = event.data?.id;
-        const blockedId = /** @type {any} */ (job.blockedAction)?.id;
-        if (!decidedId || blockedId == null || decidedId === blockedId) {
+        const blockedId = job.blockedAction.id;
+        if (decidedId == null || blockedId == null || decidedId === blockedId) {
           job.blockedAction = null;
         }
       }
@@ -337,31 +337,20 @@ export async function abortForBudget(registry, job, rec = null, reason = 'budget
 }
 
 /**
- * Decide what an `approval/asked` SESSION event means for the turn.
+ * React to an `approval/asked` session event according to `job.onApproval`:
+ * - `'wait'`: record `blockedAction` and keep waiting for an external decision.
+ * - `'deny'`: DSH's `approval/policy: 'never'` auto-rejects in-band; record
+ *   the bounded denial audit (`approvalDenials`, `deniedApprovals`) and let
+ *   the worker continue with allowed tools.
+ * - `'abort'` (default, fail-closed): cancel and dispose the runtime and settle
+ *   with `stopReason: 'approval_required'`, preserving `modifiedFiles` and
+ *   partial `texts`.
  *
- * Nobody attends a worker session, so an escalation that waits for a human
- * waits forever — and the wall-clock watchdog would only rescue it much
- * later. Under the default `onApproval: 'abort'` the turn is taken down as
- * soon as the escalation is SEEN; `onApproval: 'wait'` records it and keeps
- * waiting for a caller/human that may still answer.
- *
- * `job.modifiedFiles` and `job.texts` are deliberately preserved: the work
- * done before the escalation is the most useful thing the caller can get back,
- * and it is the whole reason `result` falls back to the last transcript entry.
- *
- * ONE EXCEPTION, and it is narrow on purpose: `permission: 'auto'` exists to
- * keep a task alive when the Windows sandbox cannot grant ACLs. The worker
- * model reacts to that failure by asking for `danger-full-access`, which is
- * exactly the escalation this fail-closed path would otherwise turn into a
- * dead job — killing the temporary-worktree fallback `auto` was created for.
- * So when BOTH the auto-degrade budget is still available AND an ACL failure is
- * on record, the escalation becomes a cancellation of THIS attempt instead of a
- * terminal `approval_required`. `_aclDegrading` tells the runner to relocate the
- * attempt; the job is deliberately NOT settled and `_aborting` stays false, so
- * the runner (not this takeover) owns the transition. Everything else — a
- * non-`auto` permission, an ordinary escalation with no ACL failure, or the
- * retry on the worktree itself (`_allowAutoDegrade === false`) — keeps the
- * fail-closed behaviour unchanged.
+ * Exception: when `permission: 'auto'` still has its worktree fallback budget
+ * (`_allowAutoDegrade`) and a Windows ACL failure is on record, cancel ONLY
+ * this attempt with `_aclDegrading = true` (unsettled, `_aborting` false) so
+ * the runner relocates to a temporary git worktree instead of failing or
+ * merely denying the escalation.
  */
 export async function handleApprovalAsked(registry, job, event, rec = null) {
   if (!job) return;

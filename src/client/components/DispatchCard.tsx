@@ -73,9 +73,13 @@ export function DispatchCard({
   } = cfg;
   if (!config) return null;
 
+  const savedReadonlyPreset = typeof config.preset_readonly === 'string' ? config.preset_readonly.trim() : '';
   const readonlyPresetOptions: SelectOption[] = [
     { value: '', label: copy.presetReadonlyFollowTier },
     ...presetOptions,
+    ...(savedReadonlyPreset !== '' && !presetOptions.some((o) => o.value === savedReadonlyPreset)
+      ? [{ value: savedReadonlyPreset, label: savedReadonlyPreset }]
+      : []),
   ];
 
   return (
@@ -114,7 +118,7 @@ export function DispatchCard({
             </label>
             <label style={S.field}>
               <span style={S.fieldLabel}>{copy.presetReadonly}</span>
-              <CustomSelect value={config.preset_readonly ?? ''} onChange={(v) => field('preset_readonly', v)} options={readonlyPresetOptions} />
+              <CustomSelect value={savedReadonlyPreset} onChange={(v) => field('preset_readonly', v)} options={readonlyPresetOptions} />
             </label>
             <label style={S.field} title={copy.onApprovalHint}>
               <span style={S.fieldLabel}>{copy.onApproval}</span>

@@ -185,6 +185,13 @@ export interface ReportIndex {
   tail_summary: string;
 }
 
+export interface BlockedAction {
+  id: string | null;
+  toolName: string | null;
+  callId: string | null;
+  reason: string | null;
+}
+
 export interface JobRecord {
   id: string;
   sessionId?: string;
@@ -233,9 +240,9 @@ export interface JobRecord {
   lastEventAt?: string | null;
   lastEventMs?: number;
   lastTool?: string | null;
-  blockedAction?: unknown;
+  blockedAction?: BlockedAction | null;
   approvalDenials?: number;
-  deniedApprovals?: unknown[];
+  deniedApprovals?: BlockedAction[];
   aclDetected?: boolean;
   _allowAutoDegrade?: boolean;
   _aclDegrading?: boolean;
@@ -335,9 +342,9 @@ export interface JobView {
   durationMs?: number;
   modifiedFiles?: string[];
   reasoning_tokens?: number;
-  blockedAction?: unknown;
+  blockedAction?: BlockedAction | null;
   approvalDenials?: number;
-  deniedApprovals?: unknown[];
+  deniedApprovals?: BlockedAction[];
   questions?: unknown;
   activity?: {
     events: number;

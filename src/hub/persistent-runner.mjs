@@ -138,7 +138,16 @@ export async function openAgentHandle(registry, rec, { attemptCwd, attemptSessio
       registry.installRecordEventListeners(rec, agentCtx);
     },
   });
-  rec.handle = handle;
+  if (
+    rec.status !== 'closed'
+    && registry.stillOwnsTurn(rec, turnJob)
+    && !turnJob?.settled
+    && !turnJob?._aborting
+    && turnJob?.status !== 'cancelled'
+  ) {
+    rec.handle = handle;
+    rec.approvalPolicy = null;
+  }
   turnJob.handle = handle;
   return handle;
 }
@@ -154,6 +163,12 @@ export async function openAgentHandle(registry, rec, { attemptCwd, attemptSessio
 export async function runPersistentAttempt(registry, rec, job, {
   attemptCwd, attemptSessionId, presetId, perm, allowDegrade, reuseHandle, task,
 }) {
+  const turnAborted = () => rec.status === 'closed'
+    || !registry.stillOwnsTurn(rec, job)
+    || job.settled
+    || job._aborting
+    || job.status === 'needs_input'
+    || job.status === 'cancelled';
   let handle = reuseHandle ? rec.handle : null;
   job.aclDetected = false;
   job._allowAutoDegrade = Boolean(allowDegrade && perm.permission === 'auto');
@@ -167,10 +182,7 @@ export async function runPersistentAttempt(registry, rec, job, {
     // The runtime can have been closed/cancelled WHILE create()/resume() was
     // awaiting. Nothing else will dispose THIS handle (close saw no handle
     // when it ran), so release it here instead of leaking the process.
-    if (
-      rec.status === 'closed' || !registry.stillOwnsTurn(rec, job) || job.settled || job._aborting
-      || job.status === 'needs_input' || job.status === 'cancelled'
-    ) {
+    if (turnAborted()) {
       if (rec.handle === handle) rec.handle = null;
       job.handle = null;
       await registry.disposeJobHandle(job, handle);
@@ -206,16 +218,18 @@ export async function runPersistentAttempt(registry, rec, job, {
       }
     }
     await handle.agent.session.append('sandbox/mode', { mode: perm.effective_sandbox_mode });
+    if (turnAborted()) return { aclFailed: false };
     const desiredApprovalPolicy = dshApprovalPolicyFor(job.onApproval);
-    const currentApprovalPolicy = rec.approvalPolicy ?? null;
-    if (
-      (desiredApprovalPolicy === 'never' && currentApprovalPolicy !== 'never')
-      || (desiredApprovalPolicy === 'ask' && currentApprovalPolicy === 'never')
-    ) {
-      await handle.agent.session.append('approval/policy', { policy: desiredApprovalPolicy });
-      rec.approvalPolicy = desiredApprovalPolicy;
+    const effectiveCurrent = rec.approvalPolicy ?? resolvePersistedApprovalPolicy(handle?.agent?.session);
+    if (desiredApprovalPolicy === 'never') {
+      rec.approvalPolicy = 'never';
+      await handle.agent.session.append('approval/policy', { policy: 'never' });
+      if (turnAborted()) return { aclFailed: false };
+    } else if (effectiveCurrent === 'never') {
+      await handle.agent.session.append('approval/policy', { policy: 'ask' });
+      if (turnAborted()) return { aclFailed: false };
+      rec.approvalPolicy = 'ask';
     }
-    if (rec.status === 'closed') return { aclFailed: false };
     job.permission = perm.permission;
     job.effective_sandbox_mode = perm.effective_sandbox_mode;
     handle.agent.followup(userMessage(task));

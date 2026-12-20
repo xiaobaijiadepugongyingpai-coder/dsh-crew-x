@@ -120,10 +120,7 @@ export const GLOBAL_CONFIG_DEFAULTS = {
   // Seconds without a session/event before a stalled worker is aborted
   // (0 disables the stall watchdog).
   stall_timeout_sec: 180,
-  // What to do when DSH emits approval/asked: 'abort' fails fast with
-  // stopReason="approval_required", 'deny' pins DSH approval/policy="never" so
-  // escalations auto-reject in-band, 'wait' keeps waiting.
-  on_approval: 'abort',        // 'abort' | 'wait' | 'deny'
+  on_approval: 'abort',
   // Hard execution budgets: null = unlimited.
   max_steps: null,             // positive int | null (unlimited)
   max_output_tokens: null,     // positive int | null (unlimited)

@@ -378,7 +378,16 @@ test('A1: a zombie turn settling LATE cannot clobber a successor turn', async ()
   });
   const rec = registry.persistentSessions.get(first.sessionId);
 
-  // Let the watchdog reclaim the session while turn 1 still hangs.
+  // Advance turn 1 past its pre-followup wait so it is genuinely blocked inside
+  // its active post-followup `whenIdle()` when the turn watchdog reclaims it.
+  await sleep(10);
+  assert.equal(fake.waitCount, 1, 'turn 1 holds its pre-followup wait');
+  await fake.releaseAt(0);
+  await sleep(10);
+  assert.equal(fake.waitCount, 1, 'turn 1 advanced into its active post-followup wait');
+  assert.equal(fake.log.followups, 1, 'turn 1 dispatched followup before hanging');
+
+  // Let the watchdog reclaim the session while turn 1's active wait still hangs.
   await sleep(300);
   assert.equal(rec.status, 'idle');
 
@@ -393,20 +402,11 @@ test('A1: a zombie turn settling LATE cannot clobber a successor turn', async ()
   assert.equal(rec.status, 'running');
   assert.ok(second.turnEpoch > first.turnEpoch, 'the epoch is monotonic across turns');
 
-  // Now turn 1's hung wait finally settles: its `finally` runs LATE, after the
-  // watchdog reclaimed the session and turn 2 took it. This is exactly the
-  // zombie settle the epoch guard exists to neutralise.
-  //
-  // Both turns share ONE agent handle (a persistent session reuses it), so both
-  // are blocked on `whenIdle()` and their waits are distinguishable only by
-  // position: [turn1-first, turn2-first]. Releasing turn 1 lets it advance and
-  // append its SECOND wait at the tail, so the queue becomes
-  // [turn2-first, turn1-second] — release that one to let the zombie finish.
-  // Turn 2's wait stays blocked throughout, so nothing but turn 1 can write back.
+  // Now turn 1's hung post-followup wait finally settles LATE, after the
+  // watchdog reclaimed the session and turn 2 took it.
+  // Queue holds [turn1-after-followup, turn2-before-followup].
   assert.equal(fake.waitCount, 2, 'turn 1 and turn 2 each hold one blocked wait');
-  await fake.releaseAt(0); // turn 1: before-followup wait
-  assert.equal(fake.waitCount, 2, 'turn 1 advanced and queued its second wait');
-  await fake.releaseAt(1); // turn 1: after-followup wait
+  await fake.releaseAt(0);
   await first.promise.catch(() => {});
 
   assert.equal(rec.status, 'running', 'turn 1 did NOT flip the record to idle');

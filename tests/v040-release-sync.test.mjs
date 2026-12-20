@@ -276,6 +276,43 @@ test('split src/client/** modules expose and save all five hub_* keys, merged Ru
   assert.ok(runtimeCardAt > runtimeGroupAt, 'RuntimeHubCard must be mounted under the runtime group header');
 });
 
+test('DispatchCard trims preset_readonly, preserves unknown saved values, and wires on_approval with bilingual copy', () => {
+  const dispatchSrc = read('src', 'client', 'components', 'DispatchCard.tsx');
+  const copySrc = read('src', 'client', 'copy.ts');
+
+  assert.match(
+    dispatchSrc,
+    /const savedReadonlyPreset\s*=\s*typeof config\.preset_readonly === 'string' \? config\.preset_readonly\.trim\(\) : ''/,
+    'DispatchCard.tsx must trim saved preset_readonly before matching options',
+  );
+  assert.match(
+    dispatchSrc,
+    /savedReadonlyPreset !== '' && !presetOptions\.some\(\(o\) => o\.value === savedReadonlyPreset\)/,
+    'DispatchCard.tsx must preserve unknown saved preset_readonly values in readonlyPresetOptions',
+  );
+  assert.match(
+    dispatchSrc,
+    /<CustomSelect value=\{savedReadonlyPreset\} onChange=\{\(v\) => field\('preset_readonly', v\)\} options=\{readonlyPresetOptions\} \/>/,
+    'DispatchCard.tsx must pass trimmed savedReadonlyPreset and save preset_readonly via field()',
+  );
+  assert.match(
+    dispatchSrc,
+    /field\('on_approval',\s*v\)/,
+    'DispatchCard.tsx must save on_approval via field()',
+  );
+
+  for (const marker of [
+    'presetReadonly:',
+    'presetReadonlyFollowTier:',
+    'onApproval:',
+    'onApprovalDesc:',
+    'onApprovalHint:',
+  ]) {
+    const occurrences = copySrc.split(marker).length - 1;
+    assert.equal(occurrences, 2, `${marker} must exist in both COPY.zh and COPY.en (found ${occurrences})`);
+  }
+});
+
 // ---------------------------------------------------------------------------
 // 4. four-host config-doc & playbook parity
 // ---------------------------------------------------------------------------
