@@ -604,6 +604,20 @@ test('writeGlobalConfig enforces the strict hub_profile whitelist', () => {
   }
 });
 
+test('config-store exports HUB_PROFILE_RE, HUB_PROFILE_ERROR, and isValidHubProfile as a single source of truth', () => {
+  assert.equal(store.HUB_PROFILE_RE instanceof RegExp, true);
+  assert.equal(typeof store.HUB_PROFILE_ERROR, 'string');
+  assert.ok(store.HUB_PROFILE_ERROR.length > 0);
+  assert.equal(typeof store.isValidHubProfile, 'function');
+
+  for (const valid of ['web', 'alpha_1.b-c', 'A0', 'a'.repeat(64)]) {
+    assert.equal(store.isValidHubProfile(valid), true, `expected valid: ${valid}`);
+  }
+  for (const bad of ['../../outside-flag', '-flag', 'a/b', 'a..b', '', ' ', 'x'.repeat(65), null, undefined, 42]) {
+    assert.equal(store.isValidHubProfile(bad), false, `expected invalid: ${JSON.stringify(bad)}`);
+  }
+});
+
 test('writeGlobalConfig writes atomically and a failed replace preserves the previous config file', () => {
   const home = mkdtempSync(join(tmpRoot, 'atomic-write-'));
   setHome(home);

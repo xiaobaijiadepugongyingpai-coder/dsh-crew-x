@@ -9,7 +9,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -896,5 +896,215 @@ test('src/plugin-env.mjs keeps strict realm isolation (node:* builtins only)', (
   for (const spec of specs) {
     assert.equal(spec.startsWith('@deepseek-ai/'), false, `must not import ${spec}`);
     assert.equal(spec.startsWith('node:'), true, `plugin-env.mjs may only import node:* builtins, got ${spec}`);
+  }
+});
+
+test('stale managed-hub.log entry with an active 404 port does not kill a healthy new hub', async () => {
+  const sb = makeSandbox();
+  const staleRequests = [];
+  const staleServer = createServer((req, res) => {
+    staleRequests.push(req.url);
+    res.statusCode = 404;
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({ ok: false, error: 'not found' }));
+  });
+  await new Promise((resolve) => staleServer.listen(0, '127.0.0.1', resolve));
+  const staleOrigin = `http://127.0.0.1:${staleServer.address().port}`;
+
+  const healthyServer = createServer((req, res) => {
+    res.setHeader('content-type', 'application/json');
+    if (req.url === PING_ROUTE) {
+      res.end(JSON.stringify({ ok: true, draining: false, managed: true, kind: 'web-managed', profile: 'web' }));
+      return;
+    }
+    res.statusCode = 404;
+    res.end(JSON.stringify({ ok: false }));
+  });
+  await new Promise((resolve) => healthyServer.listen(0, '127.0.0.1', resolve));
+  const healthyOrigin = `http://127.0.0.1:${healthyServer.address().port}`;
+
+  writeFileSync(sb.logFile, `dsh web: ${staleOrigin}/?token=stale-secret\n`);
+  const terminateCalls = [];
+  let sleeps = 0;
+  try {
+    const result = await ensureManagedWebHub(baseOptions(sb, {
+      bootTimeoutSec: 5,
+      sleep: async () => {
+        sleeps += 1;
+        if (sleeps === 2) {
+          writeManagedHubDiscovery({ url: healthyOrigin, pid: LIVE_PID, file: sb.discoveryFile });
+        }
+      },
+      spawnImpl: () => {
+        appendFileSync(sb.logFile, 'booting fresh managed hub...\n');
+        return makeFakeChild(LIVE_PID);
+      },
+      terminateChild: async (c) => { terminateCalls.push(c); },
+    }));
+    assert.equal(result.reused, false);
+    assert.equal(result.url, healthyOrigin);
+    assert.deepEqual(staleRequests, []);
+    assert.equal(terminateCalls.length, 0);
+  } finally {
+    staleServer.closeAllConnections?.();
+    healthyServer.closeAllConnections?.();
+    await new Promise((resolve) => staleServer.close(() => resolve()));
+    await new Promise((resolve) => healthyServer.close(() => resolve()));
+    sb.cleanup();
+  }
+});
+
+test('newly appended 404 or 401/403 hub URL fast-fails cleanly with redacted tail', async () => {
+  for (const status of [404, 401, 403]) {
+    const sb = makeSandbox();
+    const server = createServer((req, res) => {
+      res.statusCode = status;
+      res.setHeader('content-type', 'text/plain');
+      res.end(`http ${status}`);
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    writeFileSync(sb.logFile, 'previous boot finished cleanly\n');
+    const terminateCalls = [];
+    const child = makeFakeChild(DEAD_PID);
+    let clock = 1_000_000;
+    try {
+      await assert.rejects(
+        () => ensureManagedWebHub(baseOptions(sb, {
+          bootTimeoutSec: 2,
+          now: () => { clock += 250; return clock; },
+          spawnImpl: () => {
+            appendFileSync(sb.logFile, `dsh web: ${origin}/?token=fresh-${status}-secret\n`);
+            return child;
+          },
+          terminateChild: async (c) => { terminateCalls.push(c); },
+        })),
+        (err) => {
+          assert.ok(err.message.includes(`Managed web hub at ${origin} returned HTTP ${status} on ${PING_ROUTE}`), err.message);
+          if (status === 404) {
+            assert.match(err.message, /profile "web" does not appear to include dsh-crew-x/);
+          } else {
+            assert.match(err.message, /profile "web" appears to run an older or incompatible dsh-crew-x/);
+          }
+          assert.match(err.message, /token=<redacted>/);
+          assert.equal(err.message.includes(`fresh-${status}-secret`), false);
+          return true;
+        },
+      );
+      assert.equal(terminateCalls.length, 1);
+      assert.equal(terminateCalls[0], child);
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise((resolve) => server.close(() => resolve()));
+      sb.cleanup();
+    }
+  }
+
+  for (const [label, extra] of [
+    ['probePingStatus 401', { probePingStatus: async () => 401 }],
+    ['probePingStatus { status: 403 }', { probePingStatus: async () => ({ status: 403 }) }],
+    ['pingUrl { status: 401 }', { pingUrl: async () => ({ ok: false, status: 401 }) }],
+    ['pingUrl { status: 403 }', { pingUrl: async () => ({ ok: false, status: 403 }) }],
+  ]) {
+    const sb = makeSandbox();
+    const origin = 'http://127.0.0.1:54399';
+    const terminateCalls = [];
+    let clock = 1_000_000;
+    try {
+      await assert.rejects(
+        () => ensureManagedWebHub(baseOptions(sb, {
+          bootTimeoutSec: 2,
+          now: () => { clock += 250; return clock; },
+          spawnImpl: () => {
+            writeFileSync(sb.logFile, `dsh web: ${origin}/?token=injected-secret\n`);
+            return makeFakeChild(DEAD_PID);
+          },
+          terminateChild: async (c) => { terminateCalls.push(c); },
+          ...extra,
+        })),
+        (err) => {
+          assert.match(err.message, /returned HTTP 40[13] on \/_dsh\/dsh-crew\/ping/, label);
+          assert.match(err.message, /older or incompatible dsh-crew-x/, label);
+          assert.equal(err.message.includes('injected-secret'), false, label);
+          return true;
+        },
+      );
+      assert.equal(terminateCalls.length, 1, label);
+    } finally {
+      sb.cleanup();
+    }
+  }
+});
+
+test('log shrinking/rotation below logStartOffset still detects a newly printed URL', async () => {
+  const sb = makeSandbox();
+  const staleOrigin = 'http://127.0.0.1:54100';
+  const rotatedOrigin = 'http://127.0.0.1:54101';
+  writeFileSync(
+    sb.logFile,
+    `${'x'.repeat(400)}\ndsh web: ${staleOrigin}/?token=stale-rotated-secret\n`,
+  );
+  const probed = [];
+  const terminateCalls = [];
+  let sleeps = 0;
+  let clock = 1_000_000;
+  try {
+    await assert.rejects(
+      () => ensureManagedWebHub(baseOptions(sb, {
+        bootTimeoutSec: 2,
+        now: () => { clock += 250; return clock; },
+        sleep: async () => {
+          sleeps += 1;
+          if (sleeps === 1) {
+            writeFileSync(sb.logFile, `dsh web: ${rotatedOrigin}/?token=new-rotated-secret\n`);
+          }
+        },
+        spawnImpl: () => makeFakeChild(DEAD_PID),
+        probePingStatus: async (origin) => {
+          probed.push(origin);
+          return origin === staleOrigin ? 404 : 403;
+        },
+        terminateChild: async (c) => { terminateCalls.push(c); },
+      })),
+      (err) => {
+        assert.ok(err.message.includes(`Managed web hub at ${rotatedOrigin} returned HTTP 403`), err.message);
+        assert.equal(err.message.includes('new-rotated-secret'), false);
+        return true;
+      },
+    );
+    assert.deepEqual(probed, [rotatedOrigin]);
+    assert.equal(terminateCalls.length, 1);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test('ensureManagedWebHub rejects invalid profile names before touching discovery, locks, package.json, or spawn', async () => {
+  const invalidProfiles = ['../../outside-flag', '-flag', 'a/b', 'a..b', '', null, 42];
+  for (const profile of invalidProfiles) {
+    const sb = makeSandbox();
+    writeManagedHubDiscovery({ url: 'http://127.0.0.1:51234', pid: LIVE_PID, file: sb.discoveryFile });
+    let pingCount = 0;
+    let spawnCount = 0;
+    try {
+      await assert.rejects(
+        () => ensureManagedWebHub(baseOptions(sb, {
+          profile,
+          pingUrl: async () => { pingCount += 1; return { ok: true, draining: false, managed: true }; },
+          spawnImpl: () => { spawnCount += 1; return makeFakeChild(); },
+        })),
+        (err) => {
+          assert.equal(err instanceof Error, true);
+          assert.match(err.message, /Invalid managed web hub profile/);
+          return true;
+        },
+      );
+      assert.equal(pingCount, 0, `profile ${JSON.stringify(profile)} must not probe discovery`);
+      assert.equal(spawnCount, 0, `profile ${JSON.stringify(profile)} must not spawn`);
+      assert.equal(existsSync(sb.lockFile), false, `profile ${JSON.stringify(profile)} must not create boot lock`);
+      assert.equal(existsSync(sb.logFile), false, `profile ${JSON.stringify(profile)} must not create log file`);
+    } finally {
+      sb.cleanup();
+    }
   }
 });

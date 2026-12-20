@@ -1503,3 +1503,102 @@ test('one-shot cancel() signals agent.cancel({ kind: "user" }) before dispose wh
   assert.equal(view.dispose_timed_out, true);
   registry.clearStallWatchdog(job);
 });
+
+test('cancelling a one-shot job during pre-turn whenIdle, model.select, or session.append never invokes followup and disposes once', async () => {
+  const defer = () => {
+    let resolve;
+    const promise = new Promise((r) => { resolve = r; });
+    return { promise, resolve };
+  };
+
+  for (const stage of ['whenIdle', 'modelSelect', 'sessionAppend']) {
+    const entered = defer();
+    const release = defer();
+    const log = { modelSelects: 0, appends: 0, followups: 0, disposes: 0 };
+
+    const ctx = {
+      logger: { warn() {}, info() {} },
+      get(name) {
+        if (name === 'agentPresets') {
+          return { async resolve(id) { return { id: id ?? 'builtin-default' }; }, async mount() {} };
+        }
+        return undefined;
+      },
+      sessions: { async flush() {} },
+      agents: {
+        async create(options) {
+          let activeModel = {
+            provider: options.agentOptions?.provider,
+            model: options.agentOptions?.model,
+            reasoningEffort: undefined,
+          };
+          const session = {
+            header: { cwd: options.meta?.cwd ?? null },
+            events: [],
+            async append() {
+              log.appends += 1;
+              if (stage === 'sessionAppend') {
+                entered.resolve();
+                await release.promise;
+              }
+            },
+          };
+          const agent = {
+            session,
+            id: options.sessionId,
+            model: {
+              current() { return { ...activeModel }; },
+              async select(sel) {
+                log.modelSelects += 1;
+                if (stage === 'modelSelect') {
+                  entered.resolve();
+                  await release.promise;
+                }
+                activeModel = { ...sel };
+              },
+            },
+            async whenIdle() {
+              if (stage === 'whenIdle') {
+                entered.resolve();
+                await release.promise;
+              }
+            },
+            followup() {
+              log.followups += 1;
+            },
+            cancel() {},
+          };
+          await options.setup({
+            agent: { session, id: options.sessionId },
+            on() {},
+          });
+          return {
+            agent,
+            async dispose() {
+              log.disposes += 1;
+            },
+          };
+        },
+      },
+    };
+
+    const registry = makeRegistry({ ctx });
+    const job = await registry.spawn({ task: `cancel one-shot at ${stage}`, cwd: WORKSPACE, effort: 'high' });
+    await entered.promise;
+
+    await registry.cancel(job.id);
+    assert.equal(job.status, 'cancelled', stage);
+
+    release.resolve();
+    await job.promise;
+
+    assert.equal(log.followups, 0, `${stage}: cancelled one-shot job must never invoke followup`);
+    if (stage === 'whenIdle') {
+      assert.equal(log.modelSelects, 0, 'whenIdle cancel must skip model.select');
+      assert.equal(log.appends, 0, 'whenIdle cancel must skip session.append');
+    } else if (stage === 'modelSelect') {
+      assert.equal(log.appends, 0, 'model.select cancel must skip session.append');
+    }
+    assert.equal(log.disposes, 1, `${stage}: handle must be disposed exactly once`);
+  }
+});

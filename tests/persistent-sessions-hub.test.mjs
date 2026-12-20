@@ -1629,3 +1629,150 @@ test('recoverPersistentSessionOnce accepts configured custom_tiers and rejects u
   );
   assert.equal(resumeCalls, 1, 'revoked custom tier must fail before agents.resume()');
 });
+
+test('cancelling a persistent turn during pre-turn whenIdle, model.select, or session.append never invokes followup and keeps session idle and reusable', async () => {
+  const defer = () => {
+    let resolve;
+    const promise = new Promise((r) => { resolve = r; });
+    return { promise, resolve };
+  };
+
+  for (const stage of ['whenIdle', 'modelSelect', 'sessionAppend']) {
+    const fake = makeCtx();
+    const registry = makeRegistry(fake);
+
+    const turn1 = await registry.spawnPersistentSession({
+      task: 'turn 1',
+      cwd: ISOLATED_HOME,
+      effort: 'high',
+    });
+    await turn1.promise;
+    assert.equal(turn1.status, 'done');
+    assert.equal(fake.log.followups.length, 1);
+
+    const sessionId = turn1.sessionId;
+    const rec = registry.persistentSessions.get(sessionId);
+    const built = fake.agents.get(sessionId);
+    const entered = defer();
+    const release = defer();
+
+    const origWhenIdle = built.agent.whenIdle.bind(built.agent);
+    const origSelect = built.agent.model.select.bind(built.agent.model);
+    const origAppend = built.session.append.bind(built.session);
+    let armed = true;
+
+    if (stage === 'whenIdle') {
+      built.agent.whenIdle = async () => {
+        if (armed) {
+          armed = false;
+          entered.resolve();
+          await release.promise;
+          return;
+        }
+        return origWhenIdle();
+      };
+    } else if (stage === 'modelSelect') {
+      built.agent.model.select = async (sel) => {
+        if (armed) {
+          armed = false;
+          entered.resolve();
+          await release.promise;
+          return origSelect(sel);
+        }
+        return origSelect(sel);
+      };
+    } else {
+      built.session.append = async (type, data) => {
+        if (armed) {
+          armed = false;
+          entered.resolve();
+          await release.promise;
+          return origAppend(type, data);
+        }
+        return origAppend(type, data);
+      };
+    }
+
+    const selectsBefore = fake.log.modelSelects.length;
+    const appendsBefore = fake.log.appends.length;
+
+    const turn2 = await registry.spawnPersistentTurn({
+      task: `cancelled during ${stage}`,
+      sessionId,
+      effort: 'max',
+    });
+    await entered.promise;
+
+    await registry.cancel(turn2.id);
+    assert.equal(turn2.status, 'cancelled', stage);
+    assert.equal(rec.status, 'idle', `${stage}: session returns to idle on cancel`);
+
+    release.resolve();
+    await turn2.promise;
+
+    assert.equal(fake.log.followups.length, 1, `${stage}: cancelled turn must never call followup`);
+    if (stage === 'whenIdle') {
+      assert.equal(fake.log.modelSelects.length, selectsBefore, 'whenIdle cancel must skip model.select');
+      assert.equal(fake.log.appends.length, appendsBefore, 'whenIdle cancel must skip session.append');
+    } else if (stage === 'modelSelect') {
+      assert.equal(fake.log.appends.length, appendsBefore, 'model.select cancel must skip session.append');
+    }
+    assert.equal(rec.status, 'idle', `${stage}: session stays idle after cancelled attempt exits`);
+
+    const turn3 = await registry.spawnPersistentTurn({
+      task: `follow-up after ${stage} cancel`,
+      sessionId,
+      effort: 'high',
+    });
+    await turn3.promise;
+    assert.equal(turn3.status, 'done', `${stage}: subsequent turn must succeed`);
+    assert.equal(rec.status, 'idle');
+    assert.equal(fake.log.followups.length, 2, `${stage}: only turn 1 and turn 3 invoke followup`);
+  }
+});
+
+test('superseded persistent turn whose delayed session.append resolves during a newer turn does not invoke followup or disturb the newer turn', async () => {
+  const defer = () => {
+    let resolve;
+    const promise = new Promise((r) => { resolve = r; });
+    return { promise, resolve };
+  };
+
+  const fake = makeCtx();
+  const registry = makeRegistry(fake);
+  const turn1 = await registry.spawnPersistentSession({ task: 'turn 1', cwd: ISOLATED_HOME });
+  await turn1.promise;
+  const sessionId = turn1.sessionId;
+  const rec = registry.persistentSessions.get(sessionId);
+  const built = fake.agents.get(sessionId);
+
+  const entered = defer();
+  const release = defer();
+  const origAppend = built.session.append.bind(built.session);
+  let blockNext = true;
+  built.session.append = async (type, data) => {
+    if (blockNext) {
+      blockNext = false;
+      entered.resolve();
+      await release.promise;
+      return origAppend(type, data);
+    }
+    return origAppend(type, data);
+  };
+
+  const turn2 = await registry.spawnPersistentTurn({ task: 'superseded turn 2', sessionId });
+  await entered.promise;
+  await registry.cancel(turn2.id);
+  assert.equal(rec.status, 'idle');
+
+  const turn3 = await registry.spawnPersistentTurn({ task: 'active turn 3', sessionId });
+  await turn3.promise;
+  assert.equal(turn3.status, 'done');
+
+  release.resolve();
+  await turn2.promise;
+
+  assert.equal(fake.log.followups.length, 2);
+  assert.deepEqual(fake.log.followups.map((f) => f.text), ['turn 1', 'active turn 3']);
+  assert.equal(rec.status, 'idle');
+});
