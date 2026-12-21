@@ -1,11 +1,25 @@
 // @ts-check
 // Grok Build CLI installer (Realm-isolated).
 
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { migrateLegacyConfigDir, readText } from '../config-store.mjs';
-import { backup, cleanupLegacyAgents, removeTomlSection, ROOT, tomlString } from './shared.mjs';
+import * as staticShared from './shared.mjs';
+
+const _q = new URL(import.meta.url).search;
+/** @type {typeof staticShared} */
+const _shared = _q ? await import(`./shared.mjs${_q}`) : staticShared;
+const {
+  backup,
+  cleanupLegacyAgents,
+  hasTomlSection,
+  removeFromTomlStringArray,
+  removeTomlSection,
+  ROOT,
+  tomlString,
+  writeFileAtomicSync,
+} = _shared;
 
 // ---------- grok (Grok Build CLI) ----------
 // User MCP config: ~/.grok/config.toml
@@ -18,7 +32,7 @@ import { backup, cleanupLegacyAgents, removeTomlSection, ROOT, tomlString } from
 
 export function grokStatus({ home = homedir() } = {}) {
   const grokTxt = readText(join(home, '.grok', 'config.toml'));
-  const grokInstalled = grokTxt.includes('[mcp_servers.dsh-crew]')
+  const grokInstalled = hasTomlSection(grokTxt, 'mcp_servers.dsh-crew')
     || existsSync(join(home, '.grok', 'commands', 'dsh-playbook.md'));
   return { installed: grokInstalled };
 }
@@ -33,15 +47,21 @@ export function installGrok({ home = homedir() } = {}) {
   }
 
   // 1. MCP server section in ~/.grok/config.toml (idempotent: replace the
-  //    existing [mcp_servers.dsh-crew] block if present, keep the rest).
+  //    existing [mcp_servers.dsh-crew] block if present, re-enable if disabled).
   const cfgFile = join(home, '.grok', 'config.toml');
   mkdirSync(dirname(cfgFile), { recursive: true });
   const bak = backup(cfgFile);
   if (bak) actions.push(`backup: ${bak}`);
   let toml = readText(cfgFile);
-  toml = removeTomlSection(toml, 'mcp_servers.dsh-crew').replace(/\n+$/, '');
-  toml += `\n\n[mcp_servers.dsh-crew]\ncommand = "node"\nargs = [${tomlString(serverPath)}]\nenabled = true\n`;
-  writeFileSync(cfgFile, toml);
+  const reenabled = removeFromTomlStringArray(toml, 'disabled_mcp_servers', 'dsh-crew');
+  if (reenabled !== toml) {
+    toml = reenabled;
+    actions.push('mcp: removed dsh-crew from disabled_mcp_servers');
+  }
+  toml = removeTomlSection(toml, 'mcp_servers.dsh-crew').replace(/(?:\r?\n)+$/, '');
+  const block = `[mcp_servers.dsh-crew]\ncommand = "node"\nargs = [${tomlString(serverPath)}]\nenabled = true\n`;
+  toml = toml ? `${toml}\n\n${block}` : block;
+  writeFileAtomicSync(cfgFile, toml);
   actions.push(`mcp: registered dsh-crew (node ${serverPath}) in ${cfgFile}`);
 
   // 2. Clean up legacy ds-flash / ds-pro agent definitions from older versions.
@@ -54,7 +74,7 @@ export function installGrok({ home = homedir() } = {}) {
     const dest = join(commandsDir, f);
     const b = backup(dest);
     if (b) actions.push(`backup: ${b}`);
-    writeFileSync(dest, readFileSync(join(ROOT, 'grok', 'commands', f), 'utf8'));
+    writeFileAtomicSync(dest, readFileSync(join(ROOT, 'grok', 'commands', f), 'utf8'));
     actions.push(`command: ${dest}`);
   }
   return { ok: true, actions };
@@ -69,12 +89,10 @@ export function uninstallGrok({ home = homedir() } = {}) {
     const before = readText(cfgFile);
     let after = removeTomlSection(before, 'mcp_servers.dsh-crew');
     // Drop dsh-crew from any disabled_mcp_servers list grok may have written.
-    after = after.split('\n').map((l) => (l.includes('disabled_mcp_servers') && l.includes('dsh-crew')
-      ? l.replace(/"dsh-crew"\s*,?\s*/g, '').replace(/,\s*\]/g, ']')
-      : l)).join('\n');
+    after = removeFromTomlStringArray(after, 'disabled_mcp_servers', 'dsh-crew');
     if (after !== before) {
       backup(cfgFile);
-      writeFileSync(cfgFile, after.replace(/\n{3,}$/, '\n'));
+      writeFileAtomicSync(cfgFile, after.replace(/(?:\r?\n){3,}$/, '\n'));
       actions.push(`mcp: removed dsh-crew from ${cfgFile} (backup kept)`);
     }
   }
