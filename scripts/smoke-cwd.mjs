@@ -32,14 +32,16 @@ assert.equal(resolveWorkerCwd('/abs', base), '/abs');
 // Canonical form never re-roots a foreign-platform absolute path under
 // process.cwd() or the current Windows drive letter (M-37 / M-49).
 assert.equal(canonicalCwd('/tmp/foo'), '/tmp/foo');
+assert.equal(/^[A-Za-z]:/.test(canonicalCwd('/tmp/foo')), false, '/tmp/foo must not be re-rooted to a Windows drive');
+assert.equal(canonicalCwd('/a/../b'), '/b');
 assert.equal(canonicalCwd('D:/AI/../floorplan'), 'D:\\floorplan');
 assert.equal(canonicalCwd('\\\\srv\\share\\p\\.'), '\\\\srv\\share\\p');
 if (process.platform !== 'win32') {
-  assert.equal(canonicalCwd('/a/../b'), '/b');
   assert.equal(resolveWorkerCwd('D:\\AI\\floorplan', base), 'D:\\AI\\floorplan');
+  assert.equal(resolveWorkerCwd('D:/AI/../floorplan', base), 'D:\\floorplan');
 } else {
-  assert.equal(canonicalCwd('/a/../b'), '/b');
   assert.equal(resolveWorkerCwd('/tmp/foo', base), '/tmp/foo');
+  assert.equal(resolveWorkerCwd('D:/AI/../floorplan', base), 'D:\\floorplan');
 }
 
 console.log('smoke-cwd: all assertions passed');

@@ -149,6 +149,65 @@ await (async () => {
   try { await killWorkerProcess({ pid: 0 }); check('invalid pid refuses', false); }
   catch (e) { check('invalid pid refuses', e instanceof ProcKillRefused && e.code === 'bad-pid'); }
 })();
+// Deterministic Windows taskkill /T tree-kill checks (H-14 / M-47):
+// must invoke graceful `taskkill /T` first (never premature SIGTERM), re-verify
+// command line after grace, then escalate to `taskkill /T /F` (signal='SIGKILL').
+await (async () => {
+  const signals = [];
+  const taskkillCalls = [];
+  let psCalls = 0;
+  let isAlive = true;
+  const rWin = await killWorkerProcess({
+    pid: 4242,
+    pgid: 4242,
+    graceMs: 25,
+    platform: 'win32',
+    ps: () => { psCalls += 1; return REAL_SHAPES.agy; },
+    kill: (target, sig) => { signals.push({ target, sig }); },
+    alive: () => isAlive,
+    taskkill: async (targetPid, { force }) => {
+      taskkillCalls.push({ pid: targetPid, force });
+      if (force) isAlive = false;
+      return force;
+    },
+  });
+  check('win32 H-14: never sends premature SIGTERM before taskkill /T',
+    signals.length === 0, JSON.stringify(signals));
+  check('win32 H-14: calls graceful taskkill /T then forced taskkill /T /F after recheck',
+    taskkillCalls.length === 2
+    && taskkillCalls[0].pid === 4242 && taskkillCalls[0].force === false
+    && taskkillCalls[1].pid === 4242 && taskkillCalls[1].force === true
+    && psCalls >= 2
+    && rWin.ok === true && rWin.killed === true && rWin.signal === 'SIGKILL'
+    && rWin.group === false && rWin.degradedFromGroupKill === true,
+    JSON.stringify({ taskkillCalls, psCalls, rWin }));
+
+  // PID recycling during grace window must refuse before escalating to taskkill /T /F.
+  const recycleTaskkillCalls = [];
+  let recyclePsCalls = 0;
+  try {
+    await killWorkerProcess({
+      pid: 4243,
+      graceMs: 25,
+      platform: 'win32',
+      ps: () => {
+        recyclePsCalls += 1;
+        return recyclePsCalls === 1 ? REAL_SHAPES.agy : 'notepad.exe';
+      },
+      alive: () => true,
+      taskkill: async (targetPid, { force }) => {
+        recycleTaskkillCalls.push({ pid: targetPid, force });
+        return false;
+      },
+    });
+    check('win32 H-14: refuses escalation when PID recycled during grace window', false);
+  } catch (e) {
+    check('win32 H-14: refuses escalation when PID recycled during grace window',
+      e instanceof ProcKillRefused && e.code === 'not-a-worker'
+      && recycleTaskkillCalls.length === 1 && recycleTaskkillCalls[0].force === false,
+      JSON.stringify({ code: e?.code, recycleTaskkillCalls }));
+  }
+})();
 
 // ---------------------------------------------- real ps (when /bin/ps works)
 console.log('== 3. real-ps integration ==');

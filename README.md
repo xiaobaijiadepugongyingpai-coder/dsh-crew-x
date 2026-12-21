@@ -380,7 +380,7 @@ Available in **DSH Hub + Antigravity** (opt-in via DSH Settings or `dsh_worker_c
 1. **`HUB_UNAVAILABLE` error on dispatch**
    Check `hub_diagnostics` in `dsh_worker_config({})` or `dsh_worker_probe`. This happens when no DSH Desktop / Web Hub is reachable and `hub_auto_start` is `false` (or the target `hub_profile` does not have `dsh-crew-x` installed). Enable `hub_auto_start: true`, start `dsh web`, or use `worker: "agy"` / `"grok"` (which need no Hub).
 2. **Version mismatch (DSH `0.2.x` / Node `< 24.22.3` / React)**
-   `v0.6.x` requires DSH `0.3.0-rc.3 ~ 0.3.x`, Node.js `^24.22.3 || >=26.13.1`, and React `^19.3.1`. If you need to stay on DSH `0.2.x`, pin `dsh-crew-x@0.5.0`.
+   `v0.6+` requires DSH `0.3.0-rc.3 ~ 0.3.x`, Node.js `^24.22.3 || >=26.13.1`, and React `^19.3.1`. If you need to stay on DSH `0.2.x`, pin `dsh-crew-x@0.5.0`.
 3. **Do not enable alongside `@zseven-w/dsh-crew`**
    Both packages expose the same MCP tool names (`dsh_swarm_worker`, etc.) and will collide inside the host. Disable or uninstall the upstream plugin before enabling `dsh-crew-x`.
 4. **Using extra DSH provider plugins in Managed Headless Web Hub**

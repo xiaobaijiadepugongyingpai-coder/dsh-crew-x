@@ -378,7 +378,7 @@ node scripts/dsh-watch.mjs --job <id1[,id2...]> --mode any|all --coalesce <sec> 
 1. **派发报 `HUB_UNAVAILABLE`**
    先在 `dsh_worker_config({})` 或 `dsh_worker_probe` 里查看脱敏后的 `hub_diagnostics`。通常是因为没有可达的 DSH Desktop / Web Hub 且关闭了 `hub_auto_start`（或目标 `hub_profile` 没装 `dsh-crew-x`）。开启 `hub_auto_start: true`、手动启动 `dsh web`，或改用无需 Hub 的 `worker: "agy"` / `"grok"`。
 2. **版本不匹配（DSH `0.2.x` / Node `< 24.22.3` / React）**
-   `v0.6.x` 要求 DSH `0.3.0-rc.3 ~ 0.3.x`、Node.js `^24.22.3 || >=26.13.1` 与 React `^19.3.1`。仍需使用 DSH `0.2.x` 请锁定 `dsh-crew-x@0.5.0`。
+   `v0.6+` 要求 DSH `0.3.0-rc.3 ~ 0.3.x`、Node.js `^24.22.3 || >=26.13.1` 与 React `^19.3.1`。仍需使用 DSH `0.2.x` 请锁定 `dsh-crew-x@0.5.0`。
 3. **切勿与 `@zseven-w/dsh-crew` 共存**
    两者注册的 MCP 工具名相同（如 `dsh_swarm_worker`），同时启用会冲突。请先停用或卸载原版插件。
 4. **如何在托管无头 Web Hub 中使用其他 DSH Provider 插件接入的模型？**

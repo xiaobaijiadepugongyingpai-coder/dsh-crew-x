@@ -78,24 +78,15 @@ test('package.json, plugin.json, marketplace.json and server.mjs all report 0.7.
   const plugin = JSON.parse(read('.claude-plugin', 'plugin.json'));
   assert.equal(plugin.name, 'dsh-crew-x', 'plugin.json name');
   assert.equal(plugin.version, EXPECTED_VERSION, '.claude-plugin/plugin.json version');
-  assert.ok(
-    typeof plugin.description === 'string' && plugin.description.length > 0 && plugin.description.length <= 220,
-    `plugin.json description must be 1..220 chars, got ${plugin.description?.length}`,
-  );
+  assert.equal(plugin.description, pkg.description, 'plugin.json description must match package.json');
 
   const marketplace = JSON.parse(read('.claude-plugin', 'marketplace.json'));
   assert.ok(Array.isArray(marketplace.plugins), 'marketplace.plugins is an array');
-  assert.ok(
-    typeof marketplace.description === 'string' && marketplace.description.length <= 220,
-    `marketplace.json description must be <= 220 chars, got ${marketplace.description?.length}`,
-  );
+  assert.equal(marketplace.description, pkg.description, 'marketplace.json description must match package.json');
   const entry = marketplace.plugins.find((p) => p?.name === 'dsh-crew-x');
   assert.ok(entry, 'marketplace.json carries a dsh-crew-x plugin entry');
   assert.equal(entry.version, EXPECTED_VERSION, 'marketplace plugin version');
-  assert.ok(
-    typeof entry.description === 'string' && entry.description.length <= 220,
-    `marketplace plugin description must be <= 220 chars, got ${entry.description?.length}`,
-  );
+  assert.equal(entry.description, pkg.description, 'marketplace plugin description must match package.json');
 
   // M-34: screenshots.json entries must NOT be excluded from package.json#files.
   const screenshots = JSON.parse(read('screenshots.json'));
@@ -205,7 +196,11 @@ test('the hub_* defaults agree with the dsh_worker_config schema bounds in src/s
     /hub_boot_timeout_sec:\s*z\.number\(\)\.int\(\)\.min\(1\)\.max\(120\)/,
     'hub_boot_timeout_sec schema must accept 1..120 integers',
   );
-  assert.match(server, /hub_profile:\s*z\.string\(\)\.min\(1\)/, 'hub_profile schema must reject an empty string');
+  assert.match(
+    server,
+    /hub_profile:\s*z\.string\(\)\.min\(1\)\.max\(64\)\.regex\(HUB_PROFILE_RE,\s*HUB_PROFILE_ERROR\)\.refine\(isValidHubProfile,\s*HUB_PROFILE_ERROR\)/,
+    'hub_profile schema must validate via HUB_PROFILE_RE and isValidHubProfile',
+  );
   assert.match(server, /hub_auto_start:\s*z\.boolean\(\)/, 'hub_auto_start schema must be a boolean');
 });
 
