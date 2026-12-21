@@ -122,26 +122,61 @@ export function isLoopbackRequest(req) {
   if (url.pathname !== '/' || url.search !== '' || url.hash !== '') return false;
   // `new URL` keeps the brackets on an IPv6 literal: `[::1]:3080` -> hostname
   // `'[::1]'`, so both spellings have to be accepted.
-  const host = url.hostname.toLowerCase();
-  if (host !== 'localhost' && host !== '127.0.0.1' && host !== '[::1]' && !isIpv4Loopback(host)) return false;
+  const host = canonicalLoopbackHost(url.hostname);
+  if (host === null) return false;
 
-  // A browser-supplied Origin must itself be a bare loopback authority. When
-  // the header is absent (non-browser callers: MCP, dsh-watch, tests) the
-  // existing peer/Host checks above remain the whole guard.
+  // A browser-supplied Origin must itself be a bare loopback http(s) origin
+  // whose host+port exactly match the request's Host header (preventing
+  // cross-port / cross-host loopback CSRF). When Origin is absent (MCP,
+  // dsh-watch, tests, and DSH Desktop — see I-07 note below), the peer/Host
+  // checks above remain the whole guard.
   const origin = req?.headers?.origin;
-  if (origin !== undefined && !isLoopbackOrigin(origin)) return false;
+  if (origin !== undefined && !isLoopbackOrigin(origin, rawHost)) return false;
   return true;
+}
+
+/**
+ * Normalize a loopback hostname symmetrically with `normalizeLoopbackHubUrl`
+ * (folding trailing-dot `localhost.` to `localhost`). Returns `null` for any
+ * non-loopback host.
+ */
+function canonicalLoopbackHost(rawHostname) {
+  const host = String(rawHostname ?? '').toLowerCase();
+  if (host === 'localhost' || host === 'localhost.') return 'localhost';
+  if (host === '127.0.0.1' || host === '[::1]' || isIpv4Loopback(host)) return host;
+  return null;
+}
+
+/** Effective port string for an http(s) URL object. */
+function effectivePort(url) {
+  if (url.port !== '') return url.port;
+  return url.protocol === 'https:' ? '443' : '80';
 }
 
 /**
  * Is an `Origin` header value a bare loopback `http:`/`https:` origin?
  *
+ * SECURITY CONTRACT (I-07): NEVER allow `dsh-app://app` here.
+ * `@deepseek-ai/dsh-desktop`'s `forwardWebRequest` explicitly strips `origin`
+ * (along with `host`, `cookie`, and `sec-fetch-site`) before forwarding
+ * `dsh-app://app/*` requests to `http://127.0.0.1:<port>`, so legitimate
+ * Desktop UI requests arrive with `origin === undefined` and pass above.
+ * Direct requests carrying `Origin: dsh-app://app` bypass the Desktop bridge
+ * and must continue to receive HTTP 403.
+ *
+ * When `expectedHost` is supplied (as `isLoopbackRequest` always does), the
+ * origin's canonical host AND effective port must exactly match `expectedHost`
+ * so a page on another loopback port cannot drive this hub.
+ *
  * Rejects the `null` opaque origin, non-strings, empty strings, whitespace
  * and control characters, userinfo (`@`), query/fragment junk, backslashes,
  * any path (including a trailing `/`), and hostnames outside loopback.
  * Exported for direct unit tests.
+ *
+ * @param {unknown} origin
+ * @param {string} [expectedHost]
  */
-export function isLoopbackOrigin(origin) {
+export function isLoopbackOrigin(origin, expectedHost) {
   if (typeof origin !== 'string' || origin === '') return false;
   if (origin.toLowerCase() === 'null') return false;
   if (/[\s\\@?#\u0000-\u001F\u007F-\u009F]/.test(origin)) return false;
@@ -158,8 +193,23 @@ export function isLoopbackOrigin(origin) {
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
   if (url.username !== '' || url.password !== '') return false;
   if (url.pathname !== '/' || url.search !== '' || url.hash !== '') return false;
-  const host = url.hostname.toLowerCase();
-  return host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || isIpv4Loopback(host);
+  const host = canonicalLoopbackHost(url.hostname);
+  if (host === null) return false;
+  if (expectedHost !== undefined) {
+    if (typeof expectedHost !== 'string' || expectedHost.trim() === '') return false;
+    let hostUrl;
+    try {
+      hostUrl = new URL(`${url.protocol}//${expectedHost.trim()}`);
+    } catch {
+      return false;
+    }
+    if (hostUrl.username !== '' || hostUrl.password !== '') return false;
+    if (hostUrl.pathname !== '/' || hostUrl.search !== '' || hostUrl.hash !== '') return false;
+    const reqHost = canonicalLoopbackHost(hostUrl.hostname);
+    if (reqHost === null || reqHost !== host) return false;
+    if (effectivePort(hostUrl) !== effectivePort(url)) return false;
+  }
+  return true;
 }
 
 export function sendJson(res, status, value, headers = {}) {

@@ -166,14 +166,16 @@ test('detectPersistedWorktree finds a surviving worktree and reports its cwd', (
   assert.equal(bare.cwd, worktreePath, 'no marker: fall back to the worktree root');
   assert.equal(bare.facts, null);
 
-  // With a marker, the recorded worker cwd wins.
+  // With a marker pointing at an existing directory inside the worktree, the recorded worker cwd wins.
+  const subDir = join(worktreePath, 'packages', 'sub');
+  mkdirSync(subDir, { recursive: true });
   const markerPath = writeWorktreeMarker({
     worktreePath,
     facts: {
       sessionId,
       dshSessionId: `${sessionId}-wt`,
       worktreePath,
-      effectiveCwd: join(worktreePath, 'packages', 'sub'),
+      effectiveCwd: subDir,
       isolation: 'git-worktree',
       degradedFrom: 'workspace-write',
     },
@@ -181,7 +183,7 @@ test('detectPersistedWorktree finds a surviving worktree and reports its cwd', (
   assert.equal(markerPath, worktreeMarkerPath(worktreePath));
   assert.ok(existsSync(markerPath), 'the marker is written beside the worktree');
   const detected = detectPersistedWorktree({ sessionId, baseDir: WT_BASE });
-  assert.equal(detected.cwd, join(worktreePath, 'packages', 'sub'));
+  assert.equal(detected.cwd, subDir);
   assert.equal(detected.facts.degradedFrom, 'workspace-write');
   assert.equal(readWorktreeMarker({ worktreePath }).isolation, 'git-worktree');
 

@@ -14,7 +14,7 @@
 //    the adapter above drops image blocks on the way to the model, which is
 //    what keeps the DeepSeek serializer (it throws on any image block) happy.
 
-import { writeFileSync, mkdirSync, existsSync } from 'node:fs';
+import { writeFileSync, mkdirSync, existsSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { createHash } from 'node:crypto';
@@ -23,7 +23,37 @@ import { tr } from './i18n.mjs';
 
 const VISION_PROVIDER = 'deepseek-vision';
 const DELEGATE = 'deepseek-official';
-const ATTACH_DIR = join(homedir(), '.config', 'dsh-crew', 'attachments');
+const MAX_ATTACH_FILES = 100;
+const MAX_ATTACH_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+
+function getAttachDir() {
+  return join(homedir(), '.config', 'dsh-crew', 'attachments');
+}
+
+function pruneAttachments(dir) {
+  try {
+    const now = Date.now();
+    const entries = [];
+    for (const name of readdirSync(dir)) {
+      const fullPath = join(dir, name);
+      try {
+        const st = statSync(fullPath);
+        if (!st.isFile()) continue;
+        if (now - st.mtimeMs > MAX_ATTACH_AGE_MS) {
+          rmSync(fullPath, { force: true });
+          continue;
+        }
+        entries.push({ fullPath, mtimeMs: st.mtimeMs });
+      } catch {}
+    }
+    if (entries.length > MAX_ATTACH_FILES) {
+      entries.sort((a, b) => a.mtimeMs - b.mtimeMs);
+      for (const stale of entries.slice(0, entries.length - MAX_ATTACH_FILES)) {
+        try { rmSync(stale.fullPath, { force: true }); } catch {}
+      }
+    }
+  } catch {}
+}
 
 const EXT = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif' };
 
@@ -120,9 +150,13 @@ export function installVisionRoute(ctx, getConfig) {
           const stored = await ctx.attachments.readImage(block.attachment, payload.signal);
           const sha = createHash('sha256').update(stored.data).digest('hex').slice(0, 12);
           const ext = EXT[block.attachment?.mediaType] ?? 'png';
-          mkdirSync(ATTACH_DIR, { recursive: true });
-          const path = join(ATTACH_DIR, `${sha}.${ext}`);
-          if (!existsSync(path)) writeFileSync(path, stored.data);
+          const attachDir = getAttachDir();
+          mkdirSync(attachDir, { recursive: true });
+          const path = join(attachDir, `${sha}.${ext}`);
+          if (!existsSync(path)) {
+            writeFileSync(path, stored.data);
+            pruneAttachments(attachDir);
+          }
           const name = block.attachment?.name ?? `${sha}.${ext}`;
           const { text: desc, provider } = await describeFileWithProvenance(getConfig, path, tr(
             '详细描述这张图片：整体内容、布局结构、可见文字（逐字）、颜色与显著元素。',
@@ -146,7 +180,7 @@ export function installVisionRoute(ctx, getConfig) {
       }
       rewritten.push({ ...message, content });
     }
-    return changed ? { kind: 'enter', messages: rewritten } : decision;
+    return changed ? { ...decision, kind: 'enter', messages: rewritten } : decision;
   }));
 
   ctx.logger?.info?.('dsh-crew: vision route registered (provider "deepseek-vision" + pre-step transcription)');

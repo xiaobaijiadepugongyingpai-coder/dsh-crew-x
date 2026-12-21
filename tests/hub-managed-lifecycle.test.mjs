@@ -59,6 +59,8 @@ const {
   readManagedIdleShutdownSec,
 } = await import('../src/hub/managed-lifecycle.mjs');
 const {
+  defaultDiscoveryFile,
+  defaultManagedDiscoveryFile,
   DEFAULT_DISCOVERY_FILE,
   DEFAULT_MANAGED_DISCOVERY_FILE,
   readHubDiscovery,
@@ -794,6 +796,7 @@ test('getStatus() reports the managed state an operator needs', () => {
       profile: 'pro',
       idleShutdownSec: 45,
       activeWaiters: 0,
+      inFlightRequests: 0,
       lastActivityAt: 500,
     });
     lifecycle.stop();
@@ -1117,10 +1120,12 @@ test('a NON-managed hub writes hub.json, never managed-hub.json, and reports man
   delete process.env.DSHPLUGIN_CREW_MANAGED_HUB;
   delete process.env.DSHPLUGIN_CREW_HUB_PROFILE;
   delete process.env.DSHPLUGIN_CREW_IDLE_SHUTDOWN_SEC;
-  rmSync(DEFAULT_MANAGED_DISCOVERY_FILE, { force: true });
-  rmSync(DEFAULT_DISCOVERY_FILE, { force: true });
-
   const hub = await startHub({ onFollowup: () => never() });
+  // Compute AFTER startHub(), which re-asserts ISOLATED_HOME under --test-isolation=none.
+  const discoveryFile = defaultDiscoveryFile();
+  const managedFile = defaultManagedDiscoveryFile();
+  rmSync(managedFile, { force: true });
+  rmSync(discoveryFile, { force: true });
   try {
     // The first real loopback request is what publishes the endpoint (the
     // webServer fake exposes no fixed port), so it comes first.
@@ -1135,18 +1140,18 @@ test('a NON-managed hub writes hub.json, never managed-hub.json, and reports man
     assert.equal(ping.body.kind, undefined);
     assert.equal(ping.body.profile, undefined);
 
-    assert.equal(await until(() => existsSync(DEFAULT_DISCOVERY_FILE), 3000), true,
+    assert.equal(await until(() => existsSync(discoveryFile), 3000), true,
       'a manual hub publishes hub.json');
-    const record = readHubDiscovery({ file: DEFAULT_DISCOVERY_FILE });
+    const record = readHubDiscovery({ file: discoveryFile });
     assert.equal(record?.pid, process.pid);
     assert.equal(record?.url, hub.base.replace(/\/+$/, ''));
     // THE backwards-compatibility claim for discovery.
-    assert.equal(existsSync(DEFAULT_MANAGED_DISCOVERY_FILE), false,
+    assert.equal(existsSync(managedFile), false,
       'a manual hub must NEVER publish managed-hub.json');
   } finally {
     await hub.close();
-    rmSync(DEFAULT_DISCOVERY_FILE, { force: true });
-    rmSync(DEFAULT_MANAGED_DISCOVERY_FILE, { force: true });
+    rmSync(discoveryFile, { force: true });
+    rmSync(managedFile, { force: true });
   }
 });
 
@@ -1156,15 +1161,18 @@ test('a MANAGED hub publishes managed-hub.json only, and /ping identifies it as 
   // 0 disables the idle timer for this test: `node --test` must never be taken
   // down by the code under test, and this case is about discovery + identity.
   process.env.DSHPLUGIN_CREW_IDLE_SHUTDOWN_SEC = '0';
-  rmSync(DEFAULT_MANAGED_DISCOVERY_FILE, { force: true });
-  rmSync(DEFAULT_DISCOVERY_FILE, { force: true });
-  // Another DSH Desktop instance owns hub.json: a managed hub must not touch it.
-  writeHubDiscovery({ url: 'http://127.0.0.1:5999', pid: process.pid + 1, file: DEFAULT_DISCOVERY_FILE });
-  const legacyBefore = readFileSync(DEFAULT_DISCOVERY_FILE, 'utf8');
-
   let hub = null;
+  let discoveryFile = '';
+  let managedFile = '';
   try {
     hub = await startHub({ onFollowup: () => never() });
+    discoveryFile = defaultDiscoveryFile();
+    managedFile = defaultManagedDiscoveryFile();
+    rmSync(managedFile, { force: true });
+    rmSync(discoveryFile, { force: true });
+    // Another DSH Desktop instance owns hub.json: a managed hub must not touch it.
+    writeHubDiscovery({ url: 'http://127.0.0.1:5999', pid: process.pid + 1, file: discoveryFile });
+    const legacyBefore = readFileSync(discoveryFile, 'utf8');
 
     const ping = await hub.call('/_dsh/dsh-crew/ping');
     assert.equal(ping.status, 200, JSON.stringify(ping.body));
@@ -1175,9 +1183,9 @@ test('a MANAGED hub publishes managed-hub.json only, and /ping identifies it as 
     assert.equal(ping.body.kind, 'web-managed');
     assert.equal(ping.body.profile, 'web');
 
-    assert.equal(await until(() => existsSync(DEFAULT_MANAGED_DISCOVERY_FILE), 3000), true,
+    assert.equal(await until(() => existsSync(managedFile), 3000), true,
       'a managed hub publishes managed-hub.json');
-    const record = readManagedHubDiscovery({ file: DEFAULT_MANAGED_DISCOVERY_FILE });
+    const record = readManagedHubDiscovery({ file: managedFile });
     assert.equal(record?.pid, process.pid);
     assert.equal(record?.profile, 'web');
     assert.equal(record?.kind, 'web-managed');
@@ -1185,7 +1193,7 @@ test('a MANAGED hub publishes managed-hub.json only, and /ping identifies it as 
     assert.match(String(record?.url), /^http:\/\/127\.0\.0\.1:\d+$/);
 
     // The Desktop instance's record is untouched.
-    assert.equal(readFileSync(DEFAULT_DISCOVERY_FILE, 'utf8'), legacyBefore,
+    assert.equal(readFileSync(discoveryFile, 'utf8'), legacyBefore,
       'a managed hub must never overwrite hub.json');
 
     const lifecycle = getLastManagedHubLifecycle();
@@ -1209,6 +1217,8 @@ test('GET /jobs/wait holds a waiter for its whole wait and releases it afterward
   try {
     await withStubbedExit(async () => {
       const hub = await startHub({ onFollowup: () => never() });
+      const managedFile = defaultManagedDiscoveryFile();
+      rmSync(managedFile, { force: true });
       try {
         const spawned = await hub.call('/_dsh/dsh-crew/jobs', {
           method: 'POST',
@@ -1252,6 +1262,8 @@ test('a draining managed hub refuses every write dispatch with 503 + HUB_SHUTTIN
   try {
     await withStubbedExit(async (exits) => {
       const hub = await startHub({ onFollowup: () => never() });
+      const managedFile = defaultManagedDiscoveryFile();
+      rmSync(managedFile, { force: true });
       try {
         const lifecycle = getLastManagedHubLifecycle();
         assert.equal(lifecycle.isDraining(), false);
@@ -1320,25 +1332,28 @@ test('a draining managed hub refuses every write dispatch with 503 + HUB_SHUTTIN
 test('the draining state removes the discovered endpoint, so no client is routed to a closing hub', async () => {
   process.env.DSHPLUGIN_CREW_MANAGED_HUB = '1';
   process.env.DSHPLUGIN_CREW_IDLE_SHUTDOWN_SEC = '0';
-  rmSync(DEFAULT_MANAGED_DISCOVERY_FILE, { force: true });
+  const managedFile = defaultManagedDiscoveryFile();
+  rmSync(managedFile, { force: true });
   try {
     await withStubbedExit(async () => {
       const hub = await startHub({ onFollowup: () => never() });
+      const managedFile = defaultManagedDiscoveryFile();
+      rmSync(managedFile, { force: true });
       try {
         await hub.call('/_dsh/dsh-crew/ping');
-        assert.equal(await until(() => existsSync(DEFAULT_MANAGED_DISCOVERY_FILE), 3000), true);
-        const published = readManagedHubDiscovery({ file: DEFAULT_MANAGED_DISCOVERY_FILE });
+        assert.equal(await until(() => existsSync(managedFile), 3000), true);
+        const published = readManagedHubDiscovery({ file: managedFile });
         assert.equal(published?.pid, process.pid);
 
         const lifecycle = getLastManagedHubLifecycle();
         await lifecycle.beginShutdown();
 
-        assert.equal(existsSync(DEFAULT_MANAGED_DISCOVERY_FILE), false,
+        assert.equal(existsSync(managedFile), false,
           'the managed record is gone the moment draining starts');
         // A request that arrives AFTER the shutdown must not re-publish it.
         await hub.call('/_dsh/dsh-crew/ping').catch(() => {});
         await sleep(60);
-        assert.equal(existsSync(DEFAULT_MANAGED_DISCOVERY_FILE), false,
+        assert.equal(existsSync(managedFile), false,
           'a draining hub must never advertise itself again');
       } finally {
         await hub.close();

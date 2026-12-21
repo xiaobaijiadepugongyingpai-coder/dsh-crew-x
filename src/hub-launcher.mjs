@@ -24,9 +24,9 @@ import { HUB_PROFILE_ERROR, isValidHubProfile } from './config-store.mjs';
 import { resolveDshHome } from './plugin-env.mjs';
 import { prepareSpawnSpec } from './win-spawn.mjs';
 import {
-  DEFAULT_HUB_BOOT_LOCK_FILE,
-  DEFAULT_MANAGED_DISCOVERY_FILE,
-  DEFAULT_MANAGED_HUB_LOG_FILE,
+  defaultHubBootLockFile,
+  defaultManagedDiscoveryFile,
+  defaultManagedHubLogFile,
   acquireBootLock,
   isPidAlive,
   normalizeLoopbackHubUrl,
@@ -45,6 +45,7 @@ const inFlightBoots = new Map();
 /** Log files above this size are truncated before a new boot writes to them. */
 const MAX_LOG_BYTES = 256 * 1024;
 const SCAN_OVERLAP_BYTES = 256;
+const REDACT_LOOKBACK_BYTES = 4096;
 
 export const AUTH_REJECT_GRACE_MS = 2000;
 
@@ -61,8 +62,10 @@ const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 export function redactLogText(text) {
   if (typeof text !== 'string' || text === '') return '';
   return text
+    .replace(/([a-z][a-z0-9+.-]*:\/\/[^:\s"'<>`/@]+:)[^\s"'<>`/@]+@/gi, '$1<redacted>@')
     .replace(/([?&](?:token|access_token|api_key|key|secret|auth)=)[^\s"'<>`&]+/gi, '$1<redacted>')
-    .replace(/(\bAuthorization\s*:\s*Bearer\s+)[^\s"'<>`]+/gi, '$1<redacted>');
+    .replace(/(\bAuthorization\s*:\s*Bearer\s+)[^\s"'<>`]+/gi, '$1<redacted>')
+    .replace(/(\bBearer\s+)[^\s"'<>`]+/gi, '$1<redacted>');
 }
 
 /**
@@ -167,20 +170,63 @@ function readLogSlice(logFile, start, maxBytes, fromEnd = false) {
 
 function readLogTailSince(logFile, minOffset = 0, maxBytes = 2048) {
   if (!Number.isFinite(maxBytes) || maxBytes <= 0) return '';
-  const slice = readLogSlice(logFile, minOffset, maxBytes, true);
-  return slice ? redactLogText(slice.text) : '';
+  const limit = Math.floor(maxBytes);
+  let fd = null;
+  try {
+    fd = openSync(logFile, 'r');
+    const size = fstatSync(fd).size;
+    if (!Number.isFinite(size) || size <= 0) return '';
+    const floor = minOffset > 0 && size >= minOffset ? Math.floor(minOffset) : 0;
+    const tailStart = Math.max(floor, size - limit);
+    // When tail slicing would start mid-file, expand backward to the previous
+    // newline (bounded by REDACT_LOOKBACK_BYTES) so redactLogText sees complete
+    // `?token=<secret>`, `Bearer <secret>`, and `scheme://user:pass@host` spans
+    // instead of leaking a truncated suffix like `oken=SUPERSECRET`.
+    let scanStart = tailStart;
+    if (tailStart > floor) {
+      const lookbackStart = Math.max(floor, tailStart - REDACT_LOOKBACK_BYTES);
+      const lookbackLen = tailStart - lookbackStart;
+      if (lookbackLen > 0) {
+        const prefixBuf = Buffer.alloc(lookbackLen);
+        const prefixRead = readSync(fd, prefixBuf, 0, lookbackLen, lookbackStart);
+        const prevNl = prefixBuf.subarray(0, prefixRead).lastIndexOf(0x0a);
+        scanStart = prevNl >= 0 ? lookbackStart + prevNl + 1 : lookbackStart;
+      }
+    }
+    const readLen = size - scanStart;
+    if (readLen <= 0) return '';
+    const buf = Buffer.alloc(readLen);
+    const bytesRead = readSync(fd, buf, 0, readLen, scanStart);
+    if (bytesRead <= 0) return '';
+    const raw = buf.subarray(0, bytesRead).toString('utf8');
+    const redacted = redactLogText(raw);
+    if (redacted.length <= limit) return redacted;
+    // Slice back down to at most `limit` chars without leaving a partial
+    // unredacted secret prefix: prefer starting after the first newline inside
+    // the trailing window; otherwise take the safe redacted suffix.
+    const cut = redacted.length - limit;
+    const nextNl = redacted.indexOf('\n', cut);
+    if (nextNl >= 0 && nextNl + 1 < redacted.length) {
+      return redacted.slice(nextNl + 1);
+    }
+    return redacted.slice(cut);
+  } catch {
+    return '';
+  } finally {
+    if (fd !== null) try { closeSync(fd); } catch {}
+  }
 }
 
 /**
  * Read the last `maxBytes` of `logFile` as UTF-8, for boot-failure diagnostics.
  * Missing, empty, or unreadable files (and a non-positive `maxBytes`) yield ''.
- * Any secret in the returned tail is redacted.
+ * Any secret in the returned tail is redacted without splitting tokens mid-key.
  *
  * @param {string} [logFile]
  * @param {number} [maxBytes]
  * @returns {string}
  */
-export function readLogTail(logFile = DEFAULT_MANAGED_HUB_LOG_FILE, maxBytes = 2048) {
+export function readLogTail(logFile = defaultManagedHubLogFile(), maxBytes = 2048) {
   return readLogTailSince(logFile, 0, maxBytes);
 }
 
@@ -390,14 +436,24 @@ function hubResult(entry, info, profile, reused) {
  * be presumed alive), so a stale record from a previous hub cannot be mistaken
  * for the one we just started.
  */
-function entryMatchesBoot(entry, child, exitInfo) {
+function entryMatchesBoot(entry, child, exitInfo, bootStartedAtMs = null, expectedProfile = undefined) {
   if (!entry) return false;
-  // A child that already exited cleanly may have handed off/re-exec'd; trust
-  // the recorded PID then.
-  if (exitInfo !== null && exitInfo.code === 0) return isPidAlive(entry.pid) !== false;
+  if (expectedProfile !== undefined && entry.profile !== undefined && entry.profile !== expectedProfile) {
+    return false;
+  }
   const childPid = Number.isInteger(child?.pid) && child.pid > 0 ? child.pid : null;
+  const pidMatchesChild = childPid !== null && entry.pid === childPid;
+  // Require pre-boot stale entries to be rejected so a slow legacy hub cannot
+  // satisfy readiness and orphan the newly spawned child (M-18).
+  if (!pidMatchesChild && Number.isFinite(bootStartedAtMs)) {
+    const updatedMs = typeof entry.updatedAt === 'string' ? Date.parse(entry.updatedAt) : Number.NaN;
+    if (!Number.isFinite(updatedMs) || updatedMs < bootStartedAtMs - 1000) return false;
+  }
+  // A child that already exited cleanly may have handed off/re-exec'd; trust
+  // the recorded PID then (subject to the updatedAt check above).
+  if (exitInfo !== null && exitInfo.code === 0) return isPidAlive(entry.pid) !== false;
   if (childPid !== null) {
-    return entry.pid === childPid || (exitInfo === null && isPidAlive(entry.pid) === true);
+    return pidMatchesChild || (exitInfo === null && isPidAlive(entry.pid) === true);
   }
   return isPidAlive(entry.pid) !== false;
 }
@@ -431,9 +487,9 @@ export function ensureManagedWebHub(options = {}) {
     idleShutdownSec = 300,
     dshBin = 'dsh',
     env = process.env,
-    discoveryFile = DEFAULT_MANAGED_DISCOVERY_FILE,
-    lockFile = DEFAULT_HUB_BOOT_LOCK_FILE,
-    logFile = DEFAULT_MANAGED_HUB_LOG_FILE,
+    discoveryFile = defaultManagedDiscoveryFile(),
+    lockFile = defaultHubBootLockFile(),
+    logFile = defaultManagedHubLogFile(),
     pingUrl,
     probePingStatus,
     terminateChild,
@@ -471,17 +527,25 @@ export function ensureManagedWebHub(options = {}) {
       return { entry, info };
     };
 
-    const reusable = ({ entry, info }) => Boolean(entry && info && info.ok && !info.draining);
+    const reusable = ({ entry, info }) => {
+      if (!entry || !info || !info.ok || info.draining) return false;
+      const advertisedProfile = info.profile ?? entry.profile;
+      if (advertisedProfile !== undefined && advertisedProfile !== profile) return false;
+      return true;
+    };
 
     // Step 2: fast reuse check, before touching the boot lock.
     const fast = await probeManaged();
     if (reusable(fast)) return hubResult(fast.entry, fast.info, profile, true);
 
     // Step 3: cross-process boot lock, waiting out a live holder.
+    // Keep boot-lock staleMs strictly longer than bootTimeoutSec (min 135s)
+    // so slow cold starts never split-brain into two managed Hubs (M-17).
+    const bootLockStaleMs = Math.max(bootTimeoutSec * 1000 + 15_000, 135_000);
     const deadlineMs = now() + bootTimeoutSec * 1000;
     let lock = null;
     for (;;) {
-      lock = acquireBootLock({ file: lockFile, staleMs: 30_000, now });
+      lock = acquireBootLock({ file: lockFile, staleMs: bootLockStaleMs, now });
       if (lock.acquired) break;
 
       const peer = await probeManaged();
@@ -537,6 +601,7 @@ export function ensureManagedWebHub(options = {}) {
       };
 
       // Step 6: spawn detached (no shell, no console window) behind the log fd.
+      const bootStartedAtMs = now();
       const spec = prepareSpawnSpec(
         dshBin || 'dsh',
         ['--profile', String(profile), '--no-open', '--port', '0'],
@@ -583,7 +648,7 @@ export function ensureManagedWebHub(options = {}) {
 
         const entry = readManagedHubDiscovery({ file: discoveryFile });
         if (entry) {
-          if (entryMatchesBoot(entry, child, exitInfo)) {
+          if (entryMatchesBoot(entry, child, exitInfo, bootStartedAtMs, profile)) {
             const info = await effectivePing(entry.url);
             if (info && info.ok && !info.draining) {
               handedOff = true;

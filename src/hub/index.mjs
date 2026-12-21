@@ -78,7 +78,9 @@ import {
 import {
   DEFAULT_REAPER_INTERVAL_MS,
   agentOptionsFor as agentOptionsForImpl,
+  defaultClosedSessionsFile,
   installRecordEventListeners as installRecordEventListenersImpl,
+  loadClosedSessions,
   openAgentHandle as openAgentHandleImpl,
   runPersistentAttempt as runPersistentAttemptImpl,
   startPersistentTurn as startPersistentTurnImpl,
@@ -132,9 +134,13 @@ export {
 export const name = 'dsh-crew';
 export const inject = ['agents', 'sessions', 'agentDefaultModel', 'tools', 'llm', 'attachments'];
 
-/** Bounded task preview with a visible truncation marker. */
+/** Maximum jobs retained in `WorkerRegistry.jobs` (oldest settled evicted first; M-24). */
+export const DEFAULT_MAX_JOBS = 500;
+
+/** Bounded task preview with a visible truncation marker (defensive against non-strings). */
 function clipTask(task, cap = 300) {
-  return task.length > cap ? task.slice(0, cap) + '…' : task;
+  const text = typeof task === 'string' ? task : '';
+  return text.length > cap ? text.slice(0, cap) + '…' : text;
 }
 
 export class WorkerRegistry {
@@ -154,7 +160,13 @@ export class WorkerRegistry {
       ? Number(configuredDisposeMs)
       : DEFAULT_DISPOSE_TIMEOUT_MS;
     this.persistentSessions = new Map();
-    this.closedSessions = new Map();
+    this.closedSessionsFile = options.closedSessionsFile === undefined
+      ? defaultClosedSessionsFile()
+      : options.closedSessionsFile;
+    this.closedSessions = loadClosedSessions(this.closedSessionsFile);
+    this.maxJobs = Number.isInteger(options.maxJobs) && options.maxJobs > 0
+      ? options.maxJobs
+      : DEFAULT_MAX_JOBS;
     this.resumeInFlight = new Map();
     const configuredReaper = options.reaperIntervalMs ?? this.reaperIntervalMs;
     this.reaperIntervalMs = configuredReaper === undefined ? DEFAULT_REAPER_INTERVAL_MS : Number(configuredReaper);
@@ -252,6 +264,17 @@ export class WorkerRegistry {
     return { cwd, reportDir: undefined };
   }
 
+  /** Evict oldest settled job records once `this.jobs` exceeds `this.maxJobs` (M-24). */
+  pruneSettledJobs() {
+    if (this.jobs.size <= this.maxJobs) return;
+    for (const [id, job] of this.jobs) {
+      if (this.jobs.size <= this.maxJobs) break;
+      if (job?.settled === true || (job?.status !== 'running' && job?.status !== 'needs_input')) {
+        this.jobs.delete(id);
+      }
+    }
+  }
+
   onJobSettled(job) {
     this.notifyActivity();
     if (job === null || job === undefined) return job;
@@ -269,7 +292,11 @@ export class WorkerRegistry {
       job.summary_missing = true;
     }
 
+    this.pruneSettledJobs();
+
     if (this.offloadReports === false) return job;
+    // L-18: inline_max_chars === -1 explicitly disables report offload to disk.
+    if (job.inline_max_chars === -1) return job;
     if (job.report_path !== undefined) return job;
 
     const workspace = this.reportWorkspaceFor(job);
@@ -313,27 +340,38 @@ export class WorkerRegistry {
     return spawnOneShotImpl(this, spec);
   }
 
-  async wait(id, timeoutMs) {
+  /**
+   * @param {string} id
+   * @param {number} timeoutMs
+   * @param {{ signal?: AbortSignal }} [options]
+   */
+  async wait(id, timeoutMs, { signal } = {}) {
     const job = this.jobs.get(id);
     if (!job) return undefined;
-    if (job.status !== 'running') return job;
+    if (job.status !== 'running' || !(timeoutMs > 0) || signal?.aborted) return job;
     let timer = null;
     let waiter = null;
-    const timeoutPromise = timeoutMs > 0
-      ? new Promise((resolve) => {
-        timer = setTimeout(resolve, timeoutMs);
-        timer.unref?.();
-      })
-      : Promise.resolve();
+    let onAbort = null;
+    const timeoutPromise = new Promise((resolve) => {
+      timer = setTimeout(resolve, timeoutMs);
+      timer.unref?.();
+    });
     try {
       await Promise.race([
         new Promise((res) => {
           waiter = () => { if (timer !== null) clearTimeout(timer); res(); };
           job.waiters.push(waiter);
+          if (signal !== undefined) {
+            onAbort = () => { if (timer !== null) clearTimeout(timer); res(); };
+            signal.addEventListener('abort', onAbort, { once: true });
+          }
         }),
         timeoutPromise,
       ]);
     } finally {
+      if (signal !== undefined && onAbort !== null) {
+        try { signal.removeEventListener('abort', onAbort); } catch {}
+      }
       const index = job.waiters.indexOf(waiter);
       if (index !== -1) job.waiters.splice(index, 1);
       if (timer !== null) clearTimeout(timer);
@@ -577,11 +615,19 @@ export class WorkerRegistry {
       try { job.handle?.agent?.cancel?.({ kind: 'user' }); } catch {}
     }
     job._aborting = true;
-    settleJob(this, job, { status: 'cancelled', stopReason: 'cancelled', error: 'cancelled by request', rec });
+    this.clearTurnWatchdog(job);
+    this.clearStallWatchdog(job);
     if (rec === undefined) {
       const handle = job.handle;
       job.handle = null;
-      await this.disposeJobHandle(job, handle);
+      // M-20: await bounded handle disposal BEFORE settleJob() wakes waiters.
+      try {
+        await this.disposeJobHandle(job, handle, { publish: false });
+      } finally {
+        settleJob(this, job, { status: 'cancelled', stopReason: 'cancelled', error: 'cancelled by request', rec });
+      }
+    } else {
+      settleJob(this, job, { status: 'cancelled', stopReason: 'cancelled', error: 'cancelled by request', rec });
     }
     this.publish();
     return job;
@@ -599,10 +645,15 @@ export class WorkerRegistry {
       if (job.settled) continue;
       if (job.status !== 'running' && job.status !== 'needs_input') continue;
       job._aborting = true;
-      settleJob(this, job, { status: 'cancelled', stopReason: 'hub_disposed', error: 'hub disposed' });
+      this.clearTurnWatchdog(job);
+      this.clearStallWatchdog(job);
       const handle = job.handle;
       job.handle = null;
-      await this.disposeJobHandle(job, handle);
+      try {
+        await this.disposeJobHandle(job, handle, { publish: false });
+      } finally {
+        settleJob(this, job, { status: 'cancelled', stopReason: 'hub_disposed', error: 'hub disposed' });
+      }
     }
     this.publish();
   }
@@ -634,10 +685,16 @@ export async function apply(ctx) {
       process.env,
       readGlobalConfig().hub_idle_shutdown_sec ?? 300,
     ),
-    getActivityCounts: () => ({
-      runningJobs: [...hub.jobs.values()].filter((j) => j.status === 'running').length,
-      activePersistentSessions: hub.persistentSessions.size,
-    }),
+    getActivityCounts: () => {
+      const runningJobs = [...hub.jobs.values()].filter((j) => j.status === 'running').length;
+      // Seam A (M-21): when persistent_sessions is disabled, idle lingering
+      // sessions must not pin a headless managed Hub alive forever.
+      const cfg = readGlobalConfig();
+      const activePersistentSessions = cfg?.persistent_sessions === false
+        ? [...hub.persistentSessions.values()].filter((rec) => rec.status === 'running').length
+        : hub.persistentSessions.size;
+      return { runningJobs, activePersistentSessions };
+    },
     onShutdown: async () => {
       runTeardown();
       await hub.dispose();

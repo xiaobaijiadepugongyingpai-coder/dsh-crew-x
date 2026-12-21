@@ -1335,9 +1335,13 @@ test('the idle reaper closes idle sessions only, honoring the configured timeout
 
   const closed = registry.reapIdleSessions(now);
   assert.deepEqual(closed, [idleId]);
-  assert.equal(registry.persistentSessions.has(idleId), false);
+  // M-22: record stays visible as 'closing' while async handle disposal finishes,
+  // then disappears from persistentSessions once teardown resolves.
+  assert.equal(registry.persistentSessions.get(idleId)?.status, 'closing');
   assert.equal(registry.persistentSessions.has(busyId), true, 'a running session is never reaped');
   assert.ok(registry.closedSessions.has(idleId));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(registry.persistentSessions.has(idleId), false);
 
   // A session inside the window survives.
   registry.persistentSessions.get(busyId).status = 'idle';
@@ -1479,15 +1483,16 @@ test('the session routes answer with the pool, map HubRequestError status/code, 
   assert.equal(badBody.status, 409);
   assert.equal(badBody.body.code, 'SESSION_RESUME_FAILED', 'resume runs before the body contract');
 
-  // Close is idempotent and tombstones the id.
+  // M-22: anonymous close on an unknown/forged session id does NOT record a tombstone
+  // (preventing a 1000-fake-ID eviction attack).
   const closed = await call({ method: 'POST', path: '/session-unknown/close', body: {} });
   assert.equal(closed.status, 200);
-  assert.deepEqual(closed.body, { ok: true, session_id: 'session-unknown', closed: true });
+  assert.deepEqual(closed.body, { ok: true, session_id: 'session-unknown', closed: false, not_found: true });
 
-  // ...so a later turn on it reports the tombstone rather than resuming.
-  const tombstoned = await call({ method: 'POST', path: '/session-unknown/turns', body: { task: 'x', cwd: ISOLATED_HOME } });
-  assert.equal(tombstoned.status, 409);
-  assert.equal(tombstoned.body.code, 'SESSION_CLOSED');
+  // ...so a later turn on it still fails with SESSION_RESUME_FAILED rather than SESSION_CLOSED.
+  const notTombstoned = await call({ method: 'POST', path: '/session-unknown/turns', body: { task: 'x', cwd: ISOLATED_HOME } });
+  assert.equal(notTombstoned.status, 409);
+  assert.equal(notTombstoned.body.code, 'SESSION_RESUME_FAILED');
 
   const unknown = await call({ method: 'GET', path: '/a/b' });
   assert.equal(unknown.status, 404);

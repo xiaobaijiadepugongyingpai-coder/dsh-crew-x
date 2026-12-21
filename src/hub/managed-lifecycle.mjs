@@ -20,8 +20,8 @@
 // may ever exit, drain, or touch a discovery file on that path.
 
 import {
-  DEFAULT_DISCOVERY_FILE,
-  DEFAULT_MANAGED_DISCOVERY_FILE,
+  defaultDiscoveryFile,
+  defaultManagedDiscoveryFile,
   isPidAlive,
   readManagedHubDiscovery,
   removeHubDiscoveryIfOwned,
@@ -167,10 +167,10 @@ export function createManagedHubLifecycle(options = {}) {
   const pid = Number.isInteger(opts.pid) && opts.pid > 0 ? opts.pid : process.pid;
   const discoveryFile = typeof opts.discoveryFile === 'string' && opts.discoveryFile !== ''
     ? opts.discoveryFile
-    : DEFAULT_MANAGED_DISCOVERY_FILE;
+    : defaultManagedDiscoveryFile();
   const legacyDiscoveryFile = typeof opts.legacyDiscoveryFile === 'string' && opts.legacyDiscoveryFile !== ''
     ? opts.legacyDiscoveryFile
-    : DEFAULT_DISCOVERY_FILE;
+    : defaultDiscoveryFile();
   const effectivePing = typeof opts.pingUrl === 'function' ? opts.pingUrl : defaultPingUrl;
   const getActivityCounts = typeof opts.getActivityCounts === 'function'
     ? opts.getActivityCounts
@@ -185,6 +185,7 @@ export function createManagedHubLifecycle(options = {}) {
   // ---- observable state ----
   let lastActivityAt = now();
   let activeWaiters = 0;
+  let inFlightRequests = 0;
   let publishedUrl = null;
   let draining = false;
 
@@ -218,6 +219,17 @@ export function createManagedHubLifecycle(options = {}) {
     if (activeWaiters === 0) touchActivity();
   }
 
+  /** An HTTP request handler started: idle auto-exit must not kill it mid-flight (M-19). */
+  function enterRequest() {
+    inFlightRequests += 1;
+  }
+
+  /** An HTTP request handler finished. Restart the idle clock when the last one completes. */
+  function leaveRequest() {
+    inFlightRequests = inFlightRequests > 0 ? inFlightRequests - 1 : 0;
+    if (inFlightRequests === 0) touchActivity();
+  }
+
   /** Remember the URL this hub published, so removal can prove ownership. */
   function setPublishedUrl(url) {
     publishedUrl = typeof url === 'string' && url !== '' ? url : null;
@@ -238,6 +250,7 @@ export function createManagedHubLifecycle(options = {}) {
       profile,
       idleShutdownSec,
       activeWaiters,
+      inFlightRequests,
       lastActivityAt,
     };
   }
@@ -356,7 +369,7 @@ export function createManagedHubLifecycle(options = {}) {
     // still "nothing running", while `NaN` must not silently read as idle.
     const runningJobs = Number(counts?.runningJobs ?? 0);
     const activePersistentSessions = Number(counts?.activePersistentSessions ?? 0);
-    if (!(runningJobs === 0 && activeWaiters === 0 && activePersistentSessions === 0)) return false;
+    if (!(runningJobs === 0 && activeWaiters === 0 && inFlightRequests === 0 && activePersistentSessions === 0)) return false;
 
     const idleMs = now() - lastActivityAt;
     if (!(idleMs >= idleShutdownSec * 1000)) return false;
@@ -464,6 +477,8 @@ export function createManagedHubLifecycle(options = {}) {
     touchActivity,
     enterWaiter,
     leaveWaiter,
+    enterRequest,
+    leaveRequest,
     setPublishedUrl,
     checkSingletonFence,
     start,

@@ -218,6 +218,11 @@ export async function spawnOneShot(registry, {
   inline_limit,
   inlineLimit,
 } = {}) {
+  // Validate task up front before registering in registry.jobs or calling
+  // publish()/clipTask(), preventing anonymous DoS crashes (H-06).
+  if (typeof task !== 'string' || task.trim() === '') {
+    throw new HubRequestError('task must be a non-empty string', { status: 400, code: 'INVALID_TASK' });
+  }
   // An explicit {provider, model} from the caller wins (the MCP process owns
   // session-level overrides, exactly as it does for presets); otherwise the
   // hub's own stored config decides, and failing that the tier default.
@@ -243,7 +248,9 @@ export async function spawnOneShot(registry, {
     maxPermission: maxPermission ?? max_permission,
   });
   // Accept POSIX, Windows drive (D:\x, C:/x) and UNC (\\srv\share) roots.
-  if (!isAbsoluteCwd(cwd)) throw new Error('cwd must be an absolute path');
+  if (!isAbsoluteCwd(cwd)) {
+    throw new HubRequestError('cwd must be an absolute path', { status: 400, code: 'INVALID_CWD' });
+  }
   // One canonical form for the job, the advisory lock and the workspace
   // lookup: D:/x and D:\x must map to the same workspace on Windows.
   const cwdPath = canonicalCwd(cwd);
@@ -506,6 +513,8 @@ export async function spawnOneShot(registry, {
       job.aclDetected = false;
       job._aclDegrading = false;
       job._allowAutoDegrade = false;
+      job.modifiedFiles = [];
+      job._modifiedFilesSet.clear();
       job._pendingWriteCalls.clear();
       job._activeTools?.clear?.();
       job.texts = [];
@@ -528,16 +537,19 @@ export async function spawnOneShot(registry, {
     .finally(async () => {
       registry.clearStallWatchdog(job);
       if (job._aborting) return;
+      // M-20: finish bounded handle disposal BEFORE settleJob() wakes waiters
+      // and releases callers (keeping settleJob itself synchronous).
+      if (job.persistent !== true) {
+        const handle = job.handle;
+        job.handle = null;
+        if (handle !== null) await registry.disposeJobHandle(job, handle, { publish: false });
+      }
+      if (job._aborting) return;
       settleJob(registry, job, {
         status: job.status === 'running' ? 'failed' : job.status,
         error: job.error ?? undefined,
         result: job.status === 'needs_input' ? job.result : (job.texts.at(-1) ?? ''),
       });
-      if (job.persistent !== true) {
-        const handle = job.handle;
-        job.handle = null;
-        await registry.disposeJobHandle(job, handle);
-      }
     });
 
   registry.publish();

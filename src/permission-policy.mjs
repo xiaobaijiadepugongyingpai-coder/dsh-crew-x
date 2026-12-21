@@ -208,7 +208,7 @@ const ACL_MARKER_PATTERNS = [
 // `CreateRestrictedToken` would fire on ordinary prose ("the code calls
 // CreateRestrictedToken"), and a false ACL failure silently moves a worker into a
 // throwaway worktree, which is a worse failure than not degrading.
-const ACL_WIN32_API_PATTERN = /\b(?:GetNamedSecurityInfoW|SetNamedSecurityInfoW|SetEntriesInAclW|CreateRestrictedToken)\b[\s\S]{0,80}?\bWin32\s*\d+\b/i;
+const ACL_WIN32_API_PATTERN = /\b(?:GetNamedSecurityInfoW|SetNamedSecurityInfoW|SetEntriesInAclW|CreateRestrictedToken)\b[\s\S]{0,80}?\bWin32(?:Error)?\b\s*(?:code\s*)?[:=]?\s*\d{1,5}\b/i;
 const ACL_WIN32_API_PATTERN_REVERSED = /\bWin32(?:Error)?\b\s*(?:code\s*)?[:=]?\s*\d{1,5}\b[\s\S]{0,80}?\b(?:GetNamedSecurityInfoW|SetNamedSecurityInfoW|SetEntriesInAclW|CreateRestrictedToken)\b/i;
 
 // A real sandbox-creation failure from `@deepseek-ai/dsh-sandbox-windows-acl` that
@@ -225,10 +225,10 @@ const ACL_WIN32_API_PATTERN_REVERSED = /\bWin32(?:Error)?\b\s*(?:code\s*)?[:=]?\
 const ACL_RESTRICTED_TOKEN_PREREQUISITE_PATTERN = /\bCreateRestrictedToken\b[\s\S]{0,40}?\bprerequisite\b[\s\S]{0,40}?\bfailed\b/i;
 
 const ACL_CONTEXT_PATTERNS = [
-  /(?:\bexit(?:\s*code)?\s*[:=]?\s*127\b|\bexitCode\b\s*[:=]\s*127\b)[\s\S]{0,240}(?:acl|windows-acl|sandbox|runner|securityinfo|win32\s*5)/i,
-  /(?:acl|windows-acl|sandbox\s*runner|SANDBOX_UNAVAILABLE|Win32\s*5)[\s\S]{0,240}(?:\bexit(?:\s*code)?\s*[:=]?\s*127\b|\bexitCode\b\s*[:=]\s*127\b)/i,
-  /(?:acl|dacl|grantWrite|sandbox)[\s\S]{0,120}Win32\s*5\b/i,
-  /Win32\s*5\b[\s\S]{0,120}(?:acl|dacl|grantWrite|sandbox)/i,
+  /(?:\bexit(?:\s*code)?\s*[:=]?\s*127\b|\bexitCode\b\s*[:=]\s*127\b)[\s\S]{0,240}\b(?:acl|windows-acl|sandbox|runner|securityinfo|win32\s*5)\b/i,
+  /\b(?:acl|windows-acl|sandbox\s*runner|SANDBOX_UNAVAILABLE|Win32\s*5)\b[\s\S]{0,240}(?:\bexit(?:\s*code)?\s*[:=]?\s*127\b|\bexitCode\b\s*[:=]\s*127\b)/i,
+  /\b(?:acl|dacl|grantWrite|sandbox)\b[\s\S]{0,120}\bWin32\s*5\b/i,
+  /\bWin32\s*5\b[\s\S]{0,120}\b(?:acl|dacl|grantWrite|sandbox)\b/i,
 ];
 
 function matchesAclText(text) {
@@ -403,7 +403,21 @@ export function detectPersistedWorktree({ sessionId, baseDir } = {}) {
   if (!stat.isDirectory()) return null;
   const facts = readWorktreeMarker({ worktreePath });
   const recordedCwd = typeof facts?.effectiveCwd === 'string' && facts.effectiveCwd !== '' ? facts.effectiveCwd : null;
-  return { worktreePath, cwd: recordedCwd ?? worktreePath, facts };
+  let validRecordedCwd = null;
+  if (recordedCwd !== null) {
+    try {
+      const wtReal = safeRealpath(worktreePath);
+      const cwdReal = safeRealpath(recordedCwd);
+      const rel = relative(wtReal, cwdReal);
+      const insideWorktree = rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+      if (insideWorktree && statSync(recordedCwd).isDirectory()) {
+        validRecordedCwd = recordedCwd;
+      }
+    } catch {
+      validRecordedCwd = null;
+    }
+  }
+  return { worktreePath, cwd: validRecordedCwd ?? worktreePath, facts };
 }
 
 /**
@@ -437,6 +451,10 @@ export async function createTempWorktree({ cwd, jobId, baseDir, runGit = default
   const workerCwd = rel && rel !== '.' && !isAbsolute(rel) && !rel.startsWith('..')
     ? join(worktreePath, rel)
     : worktreePath;
+
+  if (workerCwd !== worktreePath && !existsSync(workerCwd)) {
+    mkdirSync(workerCwd, { recursive: true });
+  }
 
   return { worktreePath, repoRoot, cwd: workerCwd };
 }
