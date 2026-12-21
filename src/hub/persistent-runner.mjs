@@ -14,11 +14,15 @@ import {
   resolveEffectivePreset,
   detectWindowsAclFailure,
   createTempWorktree,
+  removeTempWorktree,
   detectPersistedWorktree,
   writeWorktreeMarker,
 } from '../permission-policy.mjs';
 import { isKnownTier, resolveTierBinding } from '../tier-binding.mjs';
 import {
+  isJobLive,
+  isTurnLive,
+  resetJobForAclDegrade,
   resolveOnApproval,
   resolveOptionalCount,
   resolveStallTimeoutSec,
@@ -136,14 +140,10 @@ export async function openAgentHandle(registry, rec, { attemptCwd, attemptSessio
       registry.installRecordEventListeners(rec, agentCtx);
     },
   });
-  const turnLive = !turnJob.settled
-    && !turnJob._aborting
-    && turnJob.status !== 'cancelled'
-    && turnJob.status !== 'needs_input';
-  if (turnLive && rec.status !== 'closed' && registry.stillOwnsTurn(rec, turnJob)) {
+  if (isTurnLive(registry, rec, turnJob)) {
     rec.handle = handle;
   }
-  if (turnLive) {
+  if (isJobLive(turnJob)) {
     turnJob.handle = handle;
   }
   return handle;
@@ -161,47 +161,52 @@ export async function runPersistentAttempt(registry, rec, job, {
   attemptCwd, attemptSessionId, presetId, perm, allowDegrade, reuseHandle, task,
 }) {
   let handle = reuseHandle ? rec.handle : null;
+  let attachedToRec = reuseHandle && handle !== null;
   job.aclDetected = false;
   job._allowAutoDegrade = Boolean(allowDegrade && perm.permission === 'auto');
   job._aclDegrading = false;
-  const turnAborted = () => (
-    rec.status === 'closed'
-    || !registry.stillOwnsTurn(rec, job)
-    || job.settled
-    || job._aborting
-    || job.status === 'needs_input'
-    || job.status === 'cancelled'
-  );
-  try {
-    if (handle === null) {
-      handle = await registry.openAgentHandle(rec, { attemptCwd, attemptSessionId, presetId, turnJob: job });
-    } else {
-      job.handle = handle;
-    }
-    // The runtime can have been closed/cancelled WHILE create()/resume() was
-    // awaiting. Nothing else will dispose THIS handle (close saw no handle
-    // when it ran), so release it here instead of leaking the process.
-    if (turnAborted()) {
+
+  const bailIfAborted = async () => {
+    if (isTurnLive(registry, rec, job)) return false;
+    // Only dispose a handle freshly opened by THIS attempt (never a live reused
+    // session handle, and never one already detached/disposed by closePersistentSession
+    // or claimed by a running successor turn).
+    const ownsFreshHandle = handle !== null
+      && !reuseHandle
+      && (!attachedToRec || (rec.handle === handle && rec.status !== 'running'));
+    if (ownsFreshHandle) {
       if (rec.handle === handle) rec.handle = null;
       job.handle = null;
       await registry.disposeJobHandle(job, handle);
-      return { aclFailed: false };
+    } else if (job.handle === handle) {
+      job.handle = null;
     }
+    return true;
+  };
+
+  try {
+    if (handle === null) {
+      handle = await registry.openAgentHandle(rec, { attemptCwd, attemptSessionId, presetId, turnJob: job });
+      attachedToRec = rec.handle === handle;
+    } else {
+      job.handle = handle;
+    }
+    if (await bailIfAborted()) return { aclFailed: false };
     try {
       const wsRegistry = registry.ctx.get('workspaceRegistry');
       if (wsRegistry !== undefined) {
         let ws = await wsRegistry.resolveByPath(attemptCwd);
-        if (!turnAborted()) {
+        if (isTurnLive(registry, rec, job)) {
           if (!ws) ws = await wsRegistry.create(attemptCwd);
-          if (!turnAborted() && ws) await ws.attachSession(attemptSessionId);
+          if (isTurnLive(registry, rec, job) && ws) await ws.attachSession(attemptSessionId);
         }
       }
     } catch (err) {
       registry.ctx.logger?.warn?.(`dsh-crew: workspace attach failed for ${attemptCwd}: ${err?.message ?? err}`);
     }
-    if (turnAborted()) return { aclFailed: false };
+    if (await bailIfAborted()) return { aclFailed: false };
     await handle.agent.whenIdle();
-    if (turnAborted()) return { aclFailed: false };
+    if (await bailIfAborted()) return { aclFailed: false };
     if (typeof handle?.agent?.session?.append !== 'function') {
       throw new Error('agent session does not support sandbox/mode append');
     }
@@ -219,23 +224,21 @@ export async function runPersistentAttempt(registry, rec, job, {
           model: selected.model,
           ...(selected.reasoningEffort === undefined ? {} : { reasoningEffort: selected.reasoningEffort }),
         });
-        if (turnAborted()) return { aclFailed: false };
+        if (await bailIfAborted()) return { aclFailed: false };
       }
     }
     await handle.agent.session.append('sandbox/mode', { mode: perm.effective_sandbox_mode });
-    if (turnAborted()) return { aclFailed: false };
+    if (await bailIfAborted()) return { aclFailed: false };
     job.permission = perm.permission;
     job.effective_sandbox_mode = perm.effective_sandbox_mode;
     handle.agent.followup(userMessage(task));
     await handle.agent.whenIdle();
     if (!registry.stillOwnsTurn(rec, job) || job.settled || job._aborting) return { aclFailed: false };
     if (
-      !job.settled && !job._aborting && job.status !== 'cancelled' && registry.stillOwnsTurn(rec, job)
+      isTurnLive(registry, rec, job)
       && job._aclDegrading === true && allowDegrade && perm.permission === 'auto'
     ) {
-      job._aclDegrading = false;
-      job._allowAutoDegrade = false;
-      job.blockedAction = null;
+      resetJobForAclDegrade(job);
       if (rec.handle === handle) rec.handle = null;
       job.handle = null;
       await registry.disposeJobHandle(job, handle);
@@ -252,12 +255,9 @@ export async function runPersistentAttempt(registry, rec, job, {
     const isAcl = job._aclDegrading === true
       || job.aclDetected === true
       || detectWindowsAclFailure([job.error, job.reasonDetail, err]);
-    if (job.settled || job._aborting || job.status === 'cancelled') return { aclFailed: false };
-    if (registry.stillOwnsTurn(rec, job) && allowDegrade && perm.permission === 'auto' && isAcl) {
-      job.status = 'running';
-      job._aclDegrading = false;
-      job._allowAutoDegrade = false;
-      job.blockedAction = null;
+    if (!isJobLive(job)) return { aclFailed: false };
+    if (isTurnLive(registry, rec, job) && allowDegrade && perm.permission === 'auto' && isAcl) {
+      resetJobForAclDegrade(job);
       if (rec.handle === handle) rec.handle = null;
       job.handle = null;
       await registry.disposeJobHandle(job, handle);
@@ -275,14 +275,11 @@ export async function runPersistentAttempt(registry, rec, job, {
     || job.aclDetected === true
     || detectWindowsAclFailure([job.error, job.reasonDetail]);
   if (
-    !job.settled && !job._aborting && job.status !== 'cancelled' && registry.stillOwnsTurn(rec, job)
+    isTurnLive(registry, rec, job)
     && (job._aclDegrading === true || job.status === 'failed')
     && allowDegrade && perm.permission === 'auto' && isAcl
   ) {
-    job.status = 'running';
-    job._aclDegrading = false;
-    job._allowAutoDegrade = false;
-    job.blockedAction = null;
+    resetJobForAclDegrade(job);
     if (rec.handle === handle) rec.handle = null;
     job.handle = null;
     await registry.disposeJobHandle(job, handle);
@@ -409,15 +406,9 @@ export function startPersistentTurn(registry, rec, spec) {
   registry.armStallWatchdog(job, rec);
 
   const worktreeFn = spec.createWorktree ?? registry.createWorktree ?? createTempWorktree;
+  const removeWorktreeFn = spec.removeWorktree ?? registry.removeWorktree ?? removeTempWorktree;
 
   const run = async () => {
-    const turnLost = () => (
-      rec.status === 'closed'
-      || !registry.stillOwnsTurn(rec, job)
-      || job.settled
-      || job._aborting
-      || job.status === 'cancelled'
-    );
     const first = await registry.runPersistentAttempt(rec, job, {
       attemptCwd: rec.effectiveCwd,
       attemptSessionId: rec.dshSessionId,
@@ -427,30 +418,50 @@ export function startPersistentTurn(registry, rec, spec) {
       reuseHandle: rec.handle !== null,
       task,
     });
-    if (!first.aclFailed || turnLost() || rec.isolation === 'git-worktree') return;
+    if (!first.aclFailed || !isTurnLive(registry, rec, job) || rec.isolation === 'git-worktree') return;
 
     const firstAclError = job.error;
-    if (!rec.worktreePath) {
+    let createdWt = null;
+    let nextWorktreePath = rec.worktreePath;
+    let nextEffectiveCwd = rec.effectiveCwd;
+    if (!nextWorktreePath) {
       let wt;
       try {
         wt = await worktreeFn({ cwd: rec.cwd, jobId: rec.sessionId });
       } catch (wtErr) {
-        if (turnLost()) return;
+        if (!isTurnLive(registry, rec, job)) return;
         job.status = 'failed';
         job.error = firstAclError ? `${firstAclError}; ${wtErr?.message ?? wtErr}` : (wtErr?.message ?? String(wtErr));
         return;
       }
-      if (turnLost()) return;
+      if (!isTurnLive(registry, rec, job)) {
+        try { await removeWorktreeFn(wt); } catch {}
+        return;
+      }
       const worktreeCwd = wt?.cwd ?? wt?.worktreePath;
       if (!worktreeCwd) {
+        try { await removeWorktreeFn(wt); } catch {}
         job.status = 'failed';
         job.error = 'auto worktree fallback failed: missing worktree cwd';
         return;
       }
-      rec.worktreePath = wt.worktreePath;
-      rec.effectiveCwd = worktreeCwd;
+      createdWt = wt;
+      nextWorktreePath = wt.worktreePath;
+      nextEffectiveCwd = worktreeCwd;
     }
-    if (turnLost()) return;
+    if (rec.handle !== null) {
+      const staleHandle = rec.handle;
+      rec.handle = null;
+      await registry.disposeJobHandle(job, staleHandle);
+    }
+    if (!isTurnLive(registry, rec, job)) {
+      if (createdWt !== null) {
+        try { await removeWorktreeFn(createdWt); } catch {}
+      }
+      return;
+    }
+    rec.worktreePath = nextWorktreePath;
+    rec.effectiveCwd = nextEffectiveCwd;
     rec.isolation = 'git-worktree';
     rec.degradedFrom = perm.effective_sandbox_mode;
     rec.dshSessionId = `${rec.sessionId}-wt`;
@@ -466,12 +477,6 @@ export function startPersistentTurn(registry, rec, spec) {
         degradedFrom: rec.degradedFrom,
       },
     });
-    if (rec.handle !== null) {
-      const staleHandle = rec.handle;
-      rec.handle = null;
-      await registry.disposeJobHandle(job, staleHandle);
-    }
-    if (turnLost()) return;
     job.worktree_path = rec.worktreePath;
     job.isolation = rec.isolation;
     job.degraded_from = rec.degradedFrom;

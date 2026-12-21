@@ -7,7 +7,7 @@
 // truth without duplicate module realms.
 
 import { execFile } from 'node:child_process';
-import { mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -431,4 +431,33 @@ export async function createTempWorktree({ cwd, jobId, baseDir, runGit = default
     : worktreePath;
 
   return { worktreePath, repoRoot, cwd: workerCwd };
+}
+
+/**
+ * Best-effort removal of a temporary git worktree created for `auto` fallback.
+ * Never throws during teardown; returns true if removal succeeded.
+ *
+ * @param {{ worktreePath?: string, repoRoot?: string, runGit?: (args: string[]) => Promise<string> }} [options]
+ * @returns {Promise<boolean>}
+ */
+export async function removeTempWorktree({ worktreePath, repoRoot, runGit = defaultRunGit } = {}) {
+  if (typeof worktreePath !== 'string' || worktreePath.trim() === '') return false;
+  let removed = false;
+  if (typeof repoRoot === 'string' && repoRoot.trim() !== '') {
+    try {
+      await runGit(['-C', repoRoot, 'worktree', 'remove', '--force', worktreePath]);
+      removed = true;
+    } catch {}
+  }
+  try {
+    if (existsSync(worktreePath)) {
+      rmSync(worktreePath, { recursive: true, force: true });
+      removed = true;
+    }
+  } catch {}
+  try {
+    const markerPath = worktreeMarkerPath(worktreePath);
+    if (existsSync(markerPath)) rmSync(markerPath, { force: true });
+  } catch {}
+  return removed;
 }

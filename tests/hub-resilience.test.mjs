@@ -1662,3 +1662,51 @@ test('cancelling a one-shot job during wsRegistry.resolveByPath or create skips 
     assert.equal(fake.log.disposes, 1, `${stage}: handle must be disposed exactly once`);
   }
 });
+
+test('cancelling a one-shot job during createWorktree cleans up the orphaned worktree and keeps status cancelled', async () => {
+  const defer = () => {
+    let resolve;
+    const promise = new Promise((r) => { resolve = r; });
+    return { promise, resolve };
+  };
+
+  const wtEntered = defer();
+  const wtRelease = defer();
+  const removedWorktrees = [];
+  const fake = makeCtx({
+    onFollowup: async ({ emit }) => {
+      emit('turn/end', { reason: { kind: 'error', message: 'SetNamedSecurityInfoW failed: Win32 5' } });
+    },
+  });
+  const registry = makeRegistry(fake);
+
+  const worktreePath = join(WORKSPACE, 'wt-oneshot-cancel');
+  const job = await registry.spawn({
+    task: 'one-shot cancel during worktree',
+    cwd: WORKSPACE,
+    permission: 'auto',
+    createWorktree: async () => {
+      wtEntered.resolve();
+      await wtRelease.promise;
+      return { worktreePath, repoRoot: WORKSPACE, cwd: worktreePath };
+    },
+    removeWorktree: async (wt) => {
+      removedWorktrees.push(wt);
+      return true;
+    },
+  });
+  await wtEntered.promise;
+
+  await registry.cancel(job.id);
+  assert.equal(job.status, 'cancelled');
+
+  wtRelease.resolve();
+  await job.promise;
+
+  assert.equal(job.status, 'cancelled');
+  assert.equal(job.worktree_path, null);
+  assert.equal(job.isolation, null);
+  assert.equal(removedWorktrees.length, 1);
+  assert.equal(removedWorktrees[0]?.worktreePath, worktreePath);
+  assert.equal(fake.log.followups.length, 1);
+});

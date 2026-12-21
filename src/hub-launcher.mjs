@@ -17,7 +17,7 @@
 // here may import @deepseek-ai/* or any third-party package.
 
 import { spawn, spawnSync } from 'node:child_process';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync, truncateSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, statSync, truncateSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 import { HUB_PROFILE_ERROR, isValidHubProfile } from './config-store.mjs';
@@ -44,6 +44,13 @@ const inFlightBoots = new Map();
 
 /** Log files above this size are truncated before a new boot writes to them. */
 const MAX_LOG_BYTES = 256 * 1024;
+
+/** Chunk size and boundary overlap for incremental forward log scanning. */
+const SCAN_CHUNK_BYTES = 16 * 1024;
+const SCAN_OVERLAP_BYTES = 256;
+
+/** Minimum wall-clock window of repeated 401/403 responses before fast-failing. */
+export const AUTH_REJECT_GRACE_MS = 2000;
 
 const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -117,6 +124,65 @@ function extractLogOrigin(output) {
   const preferred = candidates.filter((c) => c.fromDshWebLine);
   const list = preferred.length > 0 ? preferred : candidates;
   return list.at(-1) ?? null;
+}
+
+/**
+ * Incrementally scan new bytes appended to `logFile` since `cursorOffset`,
+ * keeping a bounded overlap tail so URLs split across reads stay intact and
+ * latching any `dsh web:` origin against subsequent log noise.
+ *
+ * @param {string} logFile
+ * @param {number} cursorOffset
+ * @param {{ origin: string, fromDshWebLine: boolean } | null} currentLatched
+ * @param {number} [minOffset]
+ * @returns {{ nextCursor: number, latched: { origin: string, fromDshWebLine: boolean } | null, rotated: boolean }}
+ */
+function scanLogOriginSince(logFile, cursorOffset, currentLatched, minOffset = 0) {
+  let fd = null;
+  try {
+    fd = openSync(logFile, 'r');
+    const size = fstatSync(fd).size;
+    if (!Number.isFinite(size) || size < 0) {
+      return { nextCursor: cursorOffset, latched: currentLatched, rotated: false };
+    }
+    let rotated = false;
+    let offset = cursorOffset;
+    let floor = minOffset;
+    let latched = currentLatched;
+    if (size < offset) {
+      rotated = true;
+      offset = 0;
+      floor = 0;
+      latched = null;
+    }
+    if (size <= offset) {
+      return { nextCursor: offset, latched, rotated };
+    }
+    let pos = Math.max(floor, offset - SCAN_OVERLAP_BYTES);
+    const buffer = Buffer.alloc(Math.min(SCAN_CHUNK_BYTES, Math.max(1, size - pos)));
+    while (pos < size) {
+      const readLen = Math.min(buffer.length, size - pos);
+      const bytesRead = readSync(fd, buffer, 0, readLen, pos);
+      if (!bytesRead) break;
+      const candidate = extractLogOrigin(buffer.subarray(0, bytesRead).toString('utf8'));
+      if (candidate) {
+        if (candidate.fromDshWebLine || latched === null || !latched.fromDshWebLine) {
+          latched = candidate;
+        }
+      }
+      if (pos + bytesRead >= size) break;
+      const nextPos = pos + bytesRead - SCAN_OVERLAP_BYTES;
+      if (nextPos <= pos) break;
+      pos = nextPos;
+    }
+    return { nextCursor: size, latched, rotated };
+  } catch {
+    return { nextCursor: cursorOffset, latched: currentLatched, rotated: false };
+  } finally {
+    if (fd !== null) {
+      try { closeSync(fd); } catch {}
+    }
+  }
 }
 
 /**
@@ -275,8 +341,9 @@ function readProfilePackage(pkgPath) {
 }
 
 /** Append the managed-hub log tail to a failure message (no trailing newline). */
-function withLogTail(message, logFile) {
-  const tail = readLogTail(logFile);
+function withLogTail(message, logFile, minOffset = 0) {
+  const currentTail = minOffset > 0 ? readLogTailSince(logFile, minOffset) : '';
+  const tail = currentTail.trim() !== '' ? currentTail : readLogTail(logFile);
   return tail.trim() === '' ? message : `${message}\n${tail}`.trim();
 }
 
@@ -439,11 +506,8 @@ export function ensureManagedWebHub(options = {}) {
       try {
         if (existsSync(logFile) && statSync(logFile).size > MAX_LOG_BYTES) truncateSync(logFile, 0);
       } catch {}
-      let logStartOffset = 0;
-      try {
-        if (existsSync(logFile)) logStartOffset = statSync(logFile).size;
-      } catch {}
       logFd = openSync(logFile, 'a', 0o600);
+      let logStartOffset = fstatSync(logFd).size;
 
       // Every variable this launcher adds is DSHPLUGIN_-prefixed: the host's
       // DSH_* namespace is reserved and must never be touched here.
@@ -466,7 +530,7 @@ export function ensureManagedWebHub(options = {}) {
         child?.unref?.();
       } catch (err) {
         throw new Error(
-          withLogTail(`Failed to spawn managed web hub: ${err?.message ?? err}`, logFile),
+          withLogTail(`Failed to spawn managed web hub: ${err?.message ?? err}`, logFile, logStartOffset),
           { cause: err },
         );
       } finally {
@@ -480,20 +544,24 @@ export function ensureManagedWebHub(options = {}) {
         child.on('exit', onExit);
       }
 
+      let logCursor = logStartOffset;
+      /** @type {{ origin: string, fromDshWebLine: boolean } | null} */
+      let latchedOrigin = null;
       let authRejectOrigin = null;
       let authRejectStreak = 0;
+      let authRejectSinceMs = 0;
 
       for (;;) {
         if (spawnError) {
           throw new Error(
-            withLogTail(`Failed to spawn managed web hub: ${spawnError.message ?? spawnError}`, logFile),
+            withLogTail(`Failed to spawn managed web hub: ${spawnError.message ?? spawnError}`, logFile, logStartOffset),
           );
         }
         if (exitInfo !== null && (exitInfo.code !== 0 || exitInfo.signal != null)) {
           const how = exitInfo.signal != null
             ? `signal ${exitInfo.signal}`
             : `exit code ${exitInfo.code}`;
-          throw new Error(withLogTail(`Managed web hub exited before becoming ready (${how})`, logFile));
+          throw new Error(withLogTail(`Managed web hub exited before becoming ready (${how})`, logFile, logStartOffset));
         }
 
         const entry = readManagedHubDiscovery({ file: discoveryFile });
@@ -506,13 +574,17 @@ export function ensureManagedWebHub(options = {}) {
             }
           }
           if (exitInfo !== null && exitInfo.code === 0) {
-            throw new Error(withLogTail('Managed web hub exited with code 0 before becoming ready', logFile));
+            throw new Error(withLogTail('Managed web hub exited with code 0 before becoming ready', logFile, logStartOffset));
           }
         } else if (exitInfo !== null && exitInfo.code === 0) {
-          throw new Error(withLogTail('Managed web hub exited with code 0 before becoming ready', logFile));
+          throw new Error(withLogTail('Managed web hub exited with code 0 before becoming ready', logFile, logStartOffset));
         }
 
-        const detected = extractLogOrigin(readLogTailSince(logFile, logStartOffset));
+        const scan = scanLogOriginSince(logFile, logCursor, latchedOrigin, logStartOffset);
+        if (scan.rotated) logStartOffset = 0;
+        logCursor = scan.nextCursor;
+        latchedOrigin = scan.latched;
+        const detected = latchedOrigin;
         if (detected) {
           const { origin: logOrigin, fromDshWebLine } = detected;
           let status = null;
@@ -531,36 +603,42 @@ export function ensureManagedWebHub(options = {}) {
               withLogTail(
                 `Managed web hub at ${logOrigin} returned HTTP 404 on ${PING_PATH}; profile "${profile}" does not appear to include dsh-crew-x`,
                 logFile,
+                logStartOffset,
               ),
             );
           }
           if ((status === 401 || status === 403) && fromDshWebLine) {
+            const sampleMs = now();
             if (authRejectOrigin === logOrigin) {
               authRejectStreak += 1;
             } else {
               authRejectOrigin = logOrigin;
               authRejectStreak = 1;
+              authRejectSinceMs = sampleMs;
             }
-            if (authRejectStreak >= 2) {
+            if (authRejectStreak >= 2 && (sampleMs - authRejectSinceMs) >= AUTH_REJECT_GRACE_MS) {
               throw new Error(
                 withLogTail(
-                  `Managed web hub at ${logOrigin} returned HTTP ${status} on ${PING_PATH}; profile "${profile}" appears to run an older or incompatible dsh-crew-x (upgrade dsh-crew-x in that profile)`,
+                  `Managed web hub at ${logOrigin} returned HTTP ${status} on ${PING_PATH}; profile "${profile}" rejected auth or appears to run an older or incompatible dsh-crew-x (upgrade dsh-crew-x in that profile)`,
                   logFile,
+                  logStartOffset,
                 ),
               );
             }
           } else {
             authRejectOrigin = null;
             authRejectStreak = 0;
+            authRejectSinceMs = 0;
           }
         } else {
           authRejectOrigin = null;
           authRejectStreak = 0;
+          authRejectSinceMs = 0;
         }
 
         if (now() >= deadlineMs) {
           throw new Error(
-            withLogTail(`Timed out after ${bootTimeoutSec}s waiting for the managed web hub to become ready`, logFile),
+            withLogTail(`Timed out after ${bootTimeoutSec}s waiting for the managed web hub to become ready`, logFile, logStartOffset),
           );
         }
         await effectiveSleep(POLL_MS);

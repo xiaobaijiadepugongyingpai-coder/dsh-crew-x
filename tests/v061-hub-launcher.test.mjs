@@ -971,8 +971,9 @@ test('newly appended 404 or 401/403 hub URL fast-fails cleanly with redacted tai
     try {
       await assert.rejects(
         () => ensureManagedWebHub(baseOptions(sb, {
-          bootTimeoutSec: 2,
-          now: () => { clock += 250; return clock; },
+          bootTimeoutSec: 10,
+          now: () => clock,
+          sleep: async () => { clock += 2100; },
           spawnImpl: () => {
             appendFileSync(sb.logFile, `dsh web: ${origin}/?token=fresh-${status}-secret\n`);
             return child;
@@ -984,7 +985,7 @@ test('newly appended 404 or 401/403 hub URL fast-fails cleanly with redacted tai
           if (status === 404) {
             assert.match(err.message, /profile "web" does not appear to include dsh-crew-x/);
           } else {
-            assert.match(err.message, /profile "web" appears to run an older or incompatible dsh-crew-x/);
+            assert.match(err.message, /profile "web" rejected auth or appears to run an older or incompatible dsh-crew-x/);
           }
           assert.match(err.message, /token=<redacted>/);
           assert.equal(err.message.includes(`fresh-${status}-secret`), false);
@@ -1013,8 +1014,9 @@ test('newly appended 404 or 401/403 hub URL fast-fails cleanly with redacted tai
     try {
       await assert.rejects(
         () => ensureManagedWebHub(baseOptions(sb, {
-          bootTimeoutSec: 2,
-          now: () => { clock += 250; return clock; },
+          bootTimeoutSec: 10,
+          now: () => clock,
+          sleep: async () => { clock += 2100; },
           spawnImpl: () => {
             writeFileSync(sb.logFile, `dsh web: ${origin}/?token=injected-secret\n`);
             return makeFakeChild(DEAD_PID);
@@ -1051,10 +1053,11 @@ test('log shrinking/rotation below logStartOffset still detects a newly printed 
   try {
     await assert.rejects(
       () => ensureManagedWebHub(baseOptions(sb, {
-        bootTimeoutSec: 2,
-        now: () => { clock += 250; return clock; },
+        bootTimeoutSec: 10,
+        now: () => clock,
         sleep: async () => {
           sleeps += 1;
+          clock += 2100;
           if (sleeps === 1) {
             writeFileSync(sb.logFile, `dsh web: ${rotatedOrigin}/?token=new-rotated-secret\n`);
           }
@@ -1224,8 +1227,9 @@ test('transient 1-probe 401 on dsh web: recovers cleanly while sustained 401/403
     try {
       await assert.rejects(
         () => ensureManagedWebHub(baseOptions(sbFail, {
-          bootTimeoutSec: 5,
-          now: () => { clock += 250; return clock; },
+          bootTimeoutSec: 15,
+          now: () => clock,
+          sleep: async () => { clock += 2100; },
           spawnImpl: () => {
             writeFileSync(sbFail.logFile, `dsh web: ${failOrigin}/?token=sustained-secret\n`);
             return makeFakeChild(DEAD_PID);
@@ -1245,5 +1249,128 @@ test('transient 1-probe 401 on dsh web: recovers cleanly while sustained 401/403
     } finally {
       sbFail.cleanup();
     }
+  }
+});
+
+test('two rapid 401 probes within <2000ms wall-clock grace do not kill a healthy hub that recovers', async () => {
+  const sb = makeSandbox();
+  let pingCalls = 0;
+  const server = createServer((req, res) => {
+    res.setHeader('content-type', 'application/json');
+    if (req.url === PING_ROUTE) {
+      pingCalls += 1;
+      if (pingCalls <= 2) {
+        res.statusCode = 401;
+        res.end(JSON.stringify({ ok: false, error: 'auth warming up' }));
+        return;
+      }
+      res.statusCode = 200;
+      res.end(JSON.stringify({ ok: true, draining: false, managed: true, kind: 'web-managed', profile: 'web' }));
+      return;
+    }
+    res.statusCode = 404;
+    res.end(JSON.stringify({ ok: false }));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const terminateCalls = [];
+  let clock = 1_000_000;
+  let sleeps = 0;
+  try {
+    const result = await ensureManagedWebHub(baseOptions(sb, {
+      bootTimeoutSec: 10,
+      now: () => clock,
+      sleep: async () => {
+        sleeps += 1;
+        clock += 200;
+        if (sleeps === 2) {
+          writeManagedHubDiscovery({ url: origin, pid: LIVE_PID, file: sb.discoveryFile });
+        }
+      },
+      spawnImpl: () => {
+        writeFileSync(sb.logFile, `dsh web: ${origin}/?token=grace-secret\n`);
+        return makeFakeChild(LIVE_PID);
+      },
+      terminateChild: async (c) => { terminateCalls.push(c); },
+    }));
+    assert.equal(result.reused, false);
+    assert.equal(result.url, origin);
+    assert.equal(terminateCalls.length, 0);
+    assert.ok(pingCalls >= 3, 'two rapid 401 probes inside the 2000ms grace must allow recovery');
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(() => resolve()));
+    sb.cleanup();
+  }
+});
+
+test('over 2048 bytes of post-banner startup noise still triggers 404 and sustained 401/403 fast-fail', async () => {
+  for (const status of [404, 401, 403]) {
+    const sb = makeSandbox();
+    const origin = 'http://127.0.0.1:54410';
+    const noiseOrigin = 'http://127.0.0.1:54411';
+    const probed = [];
+    const terminateCalls = [];
+    let clock = 1_000_000;
+    try {
+      await assert.rejects(
+        () => ensureManagedWebHub(baseOptions(sb, {
+          bootTimeoutSec: 10,
+          now: () => clock,
+          sleep: async () => {
+            clock += 2100;
+            appendFileSync(sb.logFile, `extra noise ${'z'.repeat(1200)} ${noiseOrigin}/health\n`);
+          },
+          spawnImpl: () => {
+            const noise = `${'startup-plugin-log-line\n'.repeat(160)}helper listening at ${noiseOrigin}/status\n`;
+            writeFileSync(sb.logFile, `dsh web: ${origin}/?token=noisy-${status}-secret\n${noise}`);
+            return makeFakeChild(DEAD_PID);
+          },
+          probePingStatus: async (target) => {
+            probed.push(target);
+            return status;
+          },
+          terminateChild: async (c) => { terminateCalls.push(c); },
+        })),
+        (err) => {
+          assert.ok(err.message.includes(`Managed web hub at ${origin} returned HTTP ${status} on ${PING_ROUTE}`), err.message);
+          assert.equal(err.message.includes(`noisy-${status}-secret`), false);
+          return true;
+        },
+      );
+      assert.ok(probed.length >= (status === 404 ? 1 : 2));
+      assert.ok(probed.every((target) => target === origin), 'latched dsh web: origin must not be displaced by post-banner noise');
+      assert.equal(terminateCalls.length, 1);
+    } finally {
+      sb.cleanup();
+    }
+  }
+});
+
+test('withLogTail prefers current-boot log bytes on post-spawn failures', async () => {
+  const sb = makeSandbox();
+  writeFileSync(sb.logFile, 'STALE_PREVIOUS_BOOT_MARKER\n');
+  let clock = 1_000_000;
+  try {
+    await assert.rejects(
+      () => ensureManagedWebHub(baseOptions(sb, {
+        bootTimeoutSec: 2,
+        now: () => { clock += 1000; return clock; },
+        spawnImpl: () => {
+          appendFileSync(sb.logFile, 'CURRENT_BOOT_FAILURE_MARKER token=?token=cursecret\n');
+          return makeFakeChild(DEAD_PID);
+        },
+        pingUrl: async () => null,
+        terminateChild: async () => {},
+      })),
+      (err) => {
+        assert.match(err.message, /CURRENT_BOOT_FAILURE_MARKER/);
+        assert.equal(err.message.includes('STALE_PREVIOUS_BOOT_MARKER'), false);
+        assert.equal(err.message.includes('cursecret'), false);
+        return true;
+      },
+    );
+  } finally {
+    sb.cleanup();
   }
 });

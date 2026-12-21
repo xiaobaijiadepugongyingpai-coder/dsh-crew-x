@@ -1861,6 +1861,7 @@ test('cancelled Turn 1 awaiting createWorktree does not mutate rec, write .degra
   const markerPath = `${worktreePath}.degradation.json`;
   const wtEntered = defer();
   const wtRelease = defer();
+  const removedWorktrees = [];
   let followupCalls = 0;
 
   const fake = makeCtx({
@@ -1887,6 +1888,10 @@ test('cancelled Turn 1 awaiting createWorktree does not mutate rec, write .degra
       await wtRelease.promise;
       return { worktreePath, repoRoot: ISOLATED_HOME, cwd: worktreePath };
     },
+    removeWorktree: async (wt) => {
+      removedWorktrees.push(wt);
+      return true;
+    },
   });
   await wtEntered.promise;
 
@@ -1912,6 +1917,8 @@ test('cancelled Turn 1 awaiting createWorktree does not mutate rec, write .degra
   assert.equal(rec.degradedFrom, null);
   assert.equal(rec.dshSessionId, sessionId);
   assert.equal(existsSync(markerPath), false);
+  assert.equal(removedWorktrees.length, 1);
+  assert.equal(removedWorktrees[0]?.worktreePath, worktreePath);
   assert.equal(rec.handle, turn2Handle);
   assert.equal(fake.log.disposes, disposesAfterTurn2);
   assert.deepEqual(fake.log.followups.map((f) => f.text), ['acl turn 1', 'healthy turn 2']);

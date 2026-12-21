@@ -144,6 +144,7 @@ export interface DispatchSpec {
   sessionId?: string;
   session_id?: string;
   createWorktree?: (opts: { cwd: string; jobId: string }) => Promise<any>;
+  removeWorktree?: (wt: any) => Promise<any>;
   worktreeBaseDir?: string;
   report_dir?: string;
   inline_max_chars?: number;
@@ -420,6 +421,7 @@ export const execSync: any;
 export const existsSync: any;
 export const extname: any;
 export const fileURLToPath: any;
+export const fstatSync: any;
 export const homedir: any;
 export const isAbsolute: any;
 export const join: any;
