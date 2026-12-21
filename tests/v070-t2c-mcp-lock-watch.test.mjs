@@ -77,6 +77,24 @@ function writeGlobalConfig(cfg) {
   writeFileSync(join(dir, 'config.json'), JSON.stringify(cfg, null, 2), 'utf8');
 }
 
+// Under `node --test --test-isolation=none`, later-imported test files overwrite
+// process.env.HOME/USERPROFILE at module load before any test() runs. Re-assert
+// ISOLATED_HOME dynamically around tests that read/write ~/.config/dsh-crew.
+async function withIsolatedHome(fn) {
+  const prevHome = process.env.HOME;
+  const prevUserProfile = process.env.USERPROFILE;
+  process.env.HOME = ISOLATED_HOME;
+  process.env.USERPROFILE = ISOLATED_HOME;
+  try {
+    return await fn();
+  } finally {
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    if (prevUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = prevUserProfile;
+  }
+}
+
 async function startServer(handler) {
   const server = http.createServer(handler);
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
@@ -272,106 +290,114 @@ test('H-02, H-01, M-04, L-06, L-10: real MCP server enforces probe(false), job_i
 // ---------- H-03, M-03, M-06, M-08, L-05 ----------
 
 test('H-03, M-03, M-06, M-08, L-05: CLI ceiling, tasks[] override guard, prototype profile, watch_cmd filtering, inline_max_chars sanitize', async () => {
-  writeGlobalConfig({
-    default_tier: 'flash',
-    default_effort: 'off',
-    mode: 'hub',
-    default_timeout_seconds: 10,
-    tier_policy: 'flash-only',
-    flash_provider: 'p1',
-    flash_model: 'flash-m',
-    pro_provider: 'p2',
-    pro_model: 'pro-m',
-    custom_tiers: [{ id: 'vip', provider: 'p3', model: 'vip-m', preset: 'default' }],
+  await withIsolatedHome(async () => {
+    const prevMaxPerm = process.env.DSH_CREW_MAX_PERMISSION;
+    writeGlobalConfig({
+      default_tier: 'flash',
+      default_effort: 'off',
+      mode: 'hub',
+      default_timeout_seconds: 10,
+      tier_policy: 'flash-only',
+      flash_provider: 'p1',
+      flash_model: 'flash-m',
+      pro_provider: 'p2',
+      pro_model: 'pro-m',
+      custom_tiers: [{ id: 'vip', provider: 'p3', model: 'vip-m', preset: 'default' }],
+    });
+
+    const sessionCfg = {
+      enabled: true,
+      default_tier: 'flash',
+      default_effort: 'off',
+      mode: 'hub',
+      default_timeout_seconds: 10,
+      tier_policy: 'flash-only',
+      escalate_on_failure: false,
+      flash_provider: 'p1',
+      flash_model: 'flash-m',
+      pro_provider: 'p2',
+      pro_model: 'pro-m',
+      origin_depth_limit: 3,
+      hub_target: 'auto',
+      hub_auto_start: false,
+      hub_profile: 'web',
+      hub_boot_timeout_sec: 5,
+      hub_idle_shutdown_sec: 60,
+      persistent_sessions: false,
+      report_dir: '',
+      inline_max_chars: 50000,
+      custom_tiers: [{ id: 'vip', provider: 'p3', model: 'vip-m', preset: 'default' }],
+    };
+    let resolveCalls = 0;
+    const router = {
+      holderIsStale: async () => false,
+      hasSessionRoute: () => false,
+      resolveDispatchHub: async () => { resolveCalls += 1; return null; },
+    };
+    const dispatch = createSwarmDispatcher({
+      getSessionConfig: () => sessionCfg,
+      syncSessionConfig: () => sessionCfg,
+      hubRouter: router,
+      sharedKeys: ['tier', 'effort', 'worker', 'cwd', 'timeout_seconds', 'allow_concurrent_cwd', 'permission', 'preset', 'inline_limit', 'inline_max_chars', 'full_reply', 'stall_timeout_sec', 'on_approval', 'max_steps', 'max_output_tokens'],
+    });
+    const cwd = makeDir('dispatch');
+
+    try {
+      // H-03: CLI worker blocked under read-only and workspace-write ceiling.
+      for (const cap of ['read-only', 'workspace-write']) {
+        process.env.DSH_CREW_MAX_PERMISSION = cap;
+        const res = await dispatch({ task: 'run agy', worker: 'agy', cwd, wait: false });
+        assert.equal(res.isError, true);
+        const payload = JSON.parse(res.content[0].text);
+        assert.equal(payload.code, 'PERMISSION_CEILING_EXCEEDED');
+      }
+      delete process.env.DSH_CREW_MAX_PERMISSION;
+
+      // M-06: prototype keys rejected cleanly in resolveProfile and Phase 0.
+      for (const bad of ['toString', 'constructor', '__proto__']) {
+        assert.throws(() => resolveProfile(bad), /unknown worker profile/);
+        const res = await dispatch({ task: 'x', worker: bad, cwd, wait: false });
+        assert.equal(res.isError, true);
+        assert.equal(JSON.parse(res.content[0].text).code, 'INVALID_WORKER_PROFILE');
+      }
+
+      // M-03: tasks[] provider/model override bypassing flash-only / explicit_opt_in rejected.
+      const bypass1 = await dispatch({ tasks: [{ task: 'x', cwd, provider: 'p2', model: 'pro-m' }], wait: false });
+      assert.equal(bypass1.isError, true);
+      assert.equal(JSON.parse(bypass1.content[0].text).code, 'MODEL_NOT_ALLOWED');
+
+      const bypass2 = await dispatch({ tasks: [{ task: 'x', cwd, provider: 'p3', model: 'vip-m' }], wait: false });
+      assert.equal(bypass2.isError, true);
+      assert.equal(JSON.parse(bypass2.content[0].text).code, 'MODEL_NOT_ALLOWED');
+
+      // L-05: origin-guard blocks before resolveDispatchHub is ever called.
+      sessionCfg.origin_depth_limit = 0;
+      const originBlocked = await dispatch({ task: 'x', cwd, wait: false });
+      assert.equal(originBlocked.isError, true);
+      assert.equal(JSON.parse(originBlocked.content[0].text).code, 'origin-depth-exceeded');
+      assert.equal(resolveCalls, 0);
+
+      // M-08: buildWatchCommand omits cli-* IDs and keeps --hub-url for Hub IDs.
+      assert.equal(buildWatchCommand('scripts/dsh-watch.mjs', ['cli-1', 'cli-2'], 'http://127.0.0.1:3080'), null);
+      const mixedCmd = buildWatchCommand('scripts/dsh-watch.mjs', ['cli-1', 'hub-42'], 'http://127.0.0.1:3080');
+      assert.ok(mixedCmd.includes('--job hub-42'));
+      assert.ok(!mixedCmd.includes('cli-1'));
+      assert.ok(mixedCmd.includes('--hub-url http://127.0.0.1:3080'));
+
+      // L-05: sanitizeInlineMaxChars prevents RangeError on corrupted inline_max_chars.
+      assert.equal(sanitizeInlineMaxChars(-5), undefined);
+      assert.equal(sanitizeInlineMaxChars(1.5), undefined);
+      assert.equal(sanitizeInlineMaxChars(100), 100);
+      const out = finalizeWorkerResult(
+        { id: 'hub-9', status: 'done', result: 'ok', cwd },
+        { sessionConfig: { inline_max_chars: -99, report_dir: '' } },
+      );
+      assert.equal(out.result, 'ok');
+    } finally {
+      if (prevMaxPerm === undefined) delete process.env.DSH_CREW_MAX_PERMISSION;
+      else process.env.DSH_CREW_MAX_PERMISSION = prevMaxPerm;
+    }
   });
-
-  const sessionCfg = {
-    enabled: true,
-    default_tier: 'flash',
-    default_effort: 'off',
-    mode: 'hub',
-    default_timeout_seconds: 10,
-    tier_policy: 'flash-only',
-    escalate_on_failure: false,
-    flash_provider: 'p1',
-    flash_model: 'flash-m',
-    pro_provider: 'p2',
-    pro_model: 'pro-m',
-    origin_depth_limit: 3,
-    hub_target: 'auto',
-    hub_auto_start: false,
-    hub_profile: 'web',
-    hub_boot_timeout_sec: 5,
-    hub_idle_shutdown_sec: 60,
-    persistent_sessions: false,
-    report_dir: '',
-    inline_max_chars: 50000,
-    custom_tiers: [{ id: 'vip', provider: 'p3', model: 'vip-m', preset: 'default' }],
-  };
-  let resolveCalls = 0;
-  const router = {
-    holderIsStale: async () => false,
-    hasSessionRoute: () => false,
-    resolveDispatchHub: async () => { resolveCalls += 1; return null; },
-  };
-  const dispatch = createSwarmDispatcher({
-    getSessionConfig: () => sessionCfg,
-    syncSessionConfig: () => sessionCfg,
-    hubRouter: router,
-    sharedKeys: ['tier', 'effort', 'worker', 'cwd', 'timeout_seconds', 'allow_concurrent_cwd', 'permission', 'preset', 'inline_limit', 'inline_max_chars', 'full_reply', 'stall_timeout_sec', 'on_approval', 'max_steps', 'max_output_tokens'],
-  });
-  const cwd = makeDir('dispatch');
-
-  // H-03: CLI worker blocked under read-only and workspace-write ceiling.
-  for (const cap of ['read-only', 'workspace-write']) {
-    process.env.DSH_CREW_MAX_PERMISSION = cap;
-    const res = await dispatch({ task: 'run agy', worker: 'agy', cwd, wait: false });
-    assert.equal(res.isError, true);
-    const payload = JSON.parse(res.content[0].text);
-    assert.equal(payload.code, 'PERMISSION_CEILING_EXCEEDED');
-  }
-  delete process.env.DSH_CREW_MAX_PERMISSION;
-
-  // M-06: prototype keys rejected cleanly in resolveProfile and Phase 0.
-  for (const bad of ['toString', 'constructor', '__proto__']) {
-    assert.throws(() => resolveProfile(bad), /unknown worker profile/);
-    const res = await dispatch({ task: 'x', worker: bad, cwd, wait: false });
-    assert.equal(res.isError, true);
-    assert.equal(JSON.parse(res.content[0].text).code, 'INVALID_WORKER_PROFILE');
-  }
-
-  // M-03: tasks[] provider/model override bypassing flash-only / explicit_opt_in rejected.
-  const bypass1 = await dispatch({ tasks: [{ task: 'x', cwd, provider: 'p2', model: 'pro-m' }], wait: false });
-  assert.equal(bypass1.isError, true);
-  assert.equal(JSON.parse(bypass1.content[0].text).code, 'MODEL_NOT_ALLOWED');
-
-  const bypass2 = await dispatch({ tasks: [{ task: 'x', cwd, provider: 'p3', model: 'vip-m' }], wait: false });
-  assert.equal(bypass2.isError, true);
-  assert.equal(JSON.parse(bypass2.content[0].text).code, 'MODEL_NOT_ALLOWED');
-
-  // L-05: origin-guard blocks before resolveDispatchHub is ever called.
-  sessionCfg.origin_depth_limit = 0;
-  const originBlocked = await dispatch({ task: 'x', cwd, wait: false });
-  assert.equal(originBlocked.isError, true);
-  assert.equal(JSON.parse(originBlocked.content[0].text).code, 'origin-depth-exceeded');
-  assert.equal(resolveCalls, 0);
-
-  // M-08: buildWatchCommand omits cli-* IDs and keeps --hub-url for Hub IDs.
-  assert.equal(buildWatchCommand('scripts/dsh-watch.mjs', ['cli-1', 'cli-2'], 'http://127.0.0.1:3080'), null);
-  const mixedCmd = buildWatchCommand('scripts/dsh-watch.mjs', ['cli-1', 'hub-42'], 'http://127.0.0.1:3080');
-  assert.ok(mixedCmd.includes('--job hub-42'));
-  assert.ok(!mixedCmd.includes('cli-1'));
-  assert.ok(mixedCmd.includes('--hub-url http://127.0.0.1:3080'));
-
-  // L-05: sanitizeInlineMaxChars prevents RangeError on corrupted inline_max_chars.
-  assert.equal(sanitizeInlineMaxChars(-5), undefined);
-  assert.equal(sanitizeInlineMaxChars(1.5), undefined);
-  assert.equal(sanitizeInlineMaxChars(100), 100);
-  const out = finalizeWorkerResult(
-    { id: 'hub-9', status: 'done', result: 'ok', cwd },
-    { sessionConfig: { inline_max_chars: -99, report_dir: '' } },
-  );
-  assert.equal(out.result, 'ok');
 });
 
 // ---------- H-04, M-12, L-08 ----------
@@ -432,33 +458,35 @@ test('H-04, M-12, L-08: dsh-watch keeps structured object summaries, handles pol
 // ---------- H-05, M-01, M-11, L-04 ----------
 
 test('H-05, M-01, M-11, L-04: status-shard detaches listeners, never resurrects after dispose, expires bad updatedAt', async () => {
-  const beforeSigint = process.listenerCount('SIGINT');
-  const beforeSigterm = process.listenerCount('SIGTERM');
-  const beforeExit = process.listenerCount('exit');
+  await withIsolatedHome(async () => {
+    const beforeSigint = process.listenerCount('SIGINT');
+    const beforeSigterm = process.listenerCount('SIGTERM');
+    const beforeExit = process.listenerCount('exit');
 
-  const w = createShardWriter('test-h05', { debounceMs: 50 });
-  assert.equal(process.listenerCount('SIGINT'), beforeSigint);
-  assert.equal(process.listenerCount('SIGTERM'), beforeSigterm);
-  assert.equal(process.listenerCount('exit'), beforeExit + 1);
-  w.dispose();
-  assert.equal(process.listenerCount('exit'), beforeExit);
+    const w = createShardWriter('test-h05', { debounceMs: 50 });
+    assert.equal(process.listenerCount('SIGINT'), beforeSigint);
+    assert.equal(process.listenerCount('SIGTERM'), beforeSigterm);
+    assert.equal(process.listenerCount('exit'), beforeExit + 1);
+    w.dispose();
+    assert.equal(process.listenerCount('exit'), beforeExit);
 
-  // M-11: dispose() while async flush() is in flight must not resurrect shard file.
-  const w2 = createShardWriter('test-m11', { debounceMs: 50 });
-  w2.publish([{ id: 'hub-1', status: 'running' }]);
-  const flushing = w2.flush();
-  w2.dispose();
-  await flushing;
-  assert.equal(existsSync(w2.file), false, 'shard file must never resurrect after dispose()');
-  assert.equal(existsSync(w2.tmpFile), false, 'temp file must be cleaned up after dispose()');
+    // M-11: dispose() while async flush() is in flight must not resurrect shard file.
+    const w2 = createShardWriter('test-m11', { debounceMs: 50 });
+    w2.publish([{ id: 'hub-1', status: 'running' }]);
+    const flushing = w2.flush();
+    w2.dispose();
+    await flushing;
+    assert.equal(existsSync(w2.file), false, 'shard file must never resurrect after dispose()');
+    assert.equal(existsSync(w2.tmpFile), false, 'temp file must be cleaned up after dispose()');
 
-  // L-04: missing / non-finite updatedAt shard is ignored as stale.
-  const shardDir = join(ISOLATED_HOME, '.config', 'dsh-crew', 'status.d');
-  mkdirSync(shardDir, { recursive: true });
-  const badShard = join(shardDir, 'hub-9999999.json');
-  writeFileSync(badShard, JSON.stringify({ writer: 'hub-9999999', updatedAt: 'not-a-date', jobs: [{ id: 'ghost-bad', status: 'running' }] }), 'utf8');
-  const merged = readMergedStatus();
-  assert.equal(merged.some((j) => j.id === 'ghost-bad'), false);
+    // L-04: missing / non-finite updatedAt shard is ignored as stale.
+    const shardDir = join(ISOLATED_HOME, '.config', 'dsh-crew', 'status.d');
+    mkdirSync(shardDir, { recursive: true });
+    const badShard = join(shardDir, 'hub-9999999.json');
+    writeFileSync(badShard, JSON.stringify({ writer: 'hub-9999999', updatedAt: 'not-a-date', jobs: [{ id: 'ghost-bad', status: 'running' }] }), 'utf8');
+    const merged = readMergedStatus();
+    assert.equal(merged.some((j) => j.id === 'ghost-bad'), false);
+  });
 });
 
 // ---------- M-02, M-10 ----------
@@ -488,24 +516,26 @@ test('M-02 & M-10: hub-router LRU protects active locks, bounds metadata, prefer
   }
 
   // M-10: originWriterAlive === false immediately releases lock in listAndReconcileStatus.
-  const deadCwd = makeDir('m10-dead');
-  acquireCwdLock({ cwd: deadCwd, jobId: 'hub-dead-writer', backend: 'hub', mode: 'hub', startedAt: 't0' });
-  const { url } = await startServer((req, res) => {
-    if (req.url === '/_dsh/dsh-crew/ping') return sendJson(res, 200, { ok: true, service: 'dsh-crew-hub' });
-    if (req.url === '/_dsh/dsh-crew/jobs') {
-      return sendJson(res, 200, {
-        ok: true,
-        jobs: [{ id: 'hub-dead-writer', status: 'running', origin: 'hub-9999999', originWriterAlive: false, originShardUpdatedAt: new Date().toISOString() }],
-      });
-    }
-    return sendJson(res, 404, { ok: false });
+  await withIsolatedHome(async () => {
+    const deadCwd = makeDir('m10-dead');
+    acquireCwdLock({ cwd: deadCwd, jobId: 'hub-dead-writer', backend: 'hub', mode: 'hub', startedAt: 't0' });
+    const { url } = await startServer((req, res) => {
+      if (req.url === '/_dsh/dsh-crew/ping') return sendJson(res, 200, { ok: true, service: 'dsh-crew-hub' });
+      if (req.url === '/_dsh/dsh-crew/jobs') {
+        return sendJson(res, 200, {
+          ok: true,
+          jobs: [{ id: 'hub-dead-writer', status: 'running', origin: 'hub-9999999', originWriterAlive: false, originShardUpdatedAt: new Date().toISOString() }],
+        });
+      }
+      return sendJson(res, 404, { ok: false });
+    });
+    const m10Router = createHubRouter({
+      getConfig: () => ({ hub_target: 'auto', hub_auto_start: false, hub_profile: 'web', hub_boot_timeout_sec: 5, hub_idle_shutdown_sec: 60 }),
+    });
+    m10Router.recordJobRoute('hub-dead-writer', { url, kind: 'desktop' });
+    await m10Router.listAndReconcileStatus();
+    assert.equal(holderOf(deadCwd), null, 'dead writer lock must self-heal immediately');
   });
-  const m10Router = createHubRouter({
-    getConfig: () => ({ hub_target: 'auto', hub_auto_start: false, hub_profile: 'web', hub_boot_timeout_sec: 5, hub_idle_shutdown_sec: 60 }),
-  });
-  m10Router.recordJobRoute('hub-dead-writer', { url, kind: 'desktop' });
-  await m10Router.listAndReconcileStatus();
-  assert.equal(holderOf(deadCwd), null, 'dead writer lock must self-heal immediately');
 });
 
 // ---------- M-04, M-26, L-01, L-02 ----------
@@ -605,36 +635,38 @@ test('M-04, M-26, L-01, L-02: reportDir validation, loopback-only candidates, bo
 // ---------- Wave 2 Audit Additional Regression Tests ----------
 
 test('Audit H-02: runWithDrainingRetry with allowAutoStart=false never cold-starts a hub on 503 draining', async () => {
-  const { url } = await startServer((req, res) => {
-    if (req.url === '/_dsh/dsh-crew/worker-probe') {
-      return sendJson(res, 503, { ok: false, error: 'hub shutting down', code: 'HUB_SHUTTING_DOWN' });
+  await withIsolatedHome(async () => {
+    const { url } = await startServer((req, res) => {
+      if (req.url === '/_dsh/dsh-crew/worker-probe') {
+        return sendJson(res, 503, { ok: false, error: 'hub shutting down', code: 'HUB_SHUTTING_DOWN' });
+      }
+      return sendJson(res, 404, { ok: false });
+    });
+    const router = createHubRouter({
+      getConfig: () => ({
+        hub_target: 'web',
+        hub_auto_start: true,
+        hub_profile: 'web',
+        hub_boot_timeout_sec: 1,
+        hub_idle_shutdown_sec: 60,
+      }),
+    });
+    // Point env at dead port so resolveTarget(false) finds nothing without trying to cold-start.
+    const origEnv = process.env.DSHPLUGIN_CREW_HUB;
+    process.env.DSHPLUGIN_CREW_HUB = 'http://127.0.0.1:1';
+    try {
+      await assert.rejects(
+        () => router.runWithDrainingRetry(
+          { initialHub: { url, kind: 'web-managed', managed: true }, allowAutoStart: false },
+          (client) => client.probe({ provider: 'p', model: 'm' }),
+        ),
+        (err) => err?.code === 'HUB_SHUTTING_DOWN',
+      );
+    } finally {
+      if (origEnv === undefined) delete process.env.DSHPLUGIN_CREW_HUB;
+      else process.env.DSHPLUGIN_CREW_HUB = origEnv;
     }
-    return sendJson(res, 404, { ok: false });
   });
-  const router = createHubRouter({
-    getConfig: () => ({
-      hub_target: 'web',
-      hub_auto_start: true,
-      hub_profile: 'web',
-      hub_boot_timeout_sec: 1,
-      hub_idle_shutdown_sec: 60,
-    }),
-  });
-  // Point env at dead port so resolveTarget(false) finds nothing without trying to cold-start.
-  const origEnv = process.env.DSHPLUGIN_CREW_HUB;
-  process.env.DSHPLUGIN_CREW_HUB = 'http://127.0.0.1:1';
-  try {
-    await assert.rejects(
-      () => router.runWithDrainingRetry(
-        { initialHub: { url, kind: 'web-managed', managed: true }, allowAutoStart: false },
-        (client) => client.probe({ provider: 'p', model: 'm' }),
-      ),
-      (err) => err?.code === 'HUB_SHUTTING_DOWN',
-    );
-  } finally {
-    if (origEnv === undefined) delete process.env.DSHPLUGIN_CREW_HUB;
-    else process.env.DSHPLUGIN_CREW_HUB = origEnv;
-  }
 });
 
 test('Audit H-01, H-03, M-04, M-09, M-26, L-01: extra adversarial inputs', async () => {
@@ -682,62 +714,66 @@ test('Audit H-01, H-03, M-04, M-09, M-26, L-01: extra adversarial inputs', async
 
   // H-03: batch tasks[] with worker: "agy" and "grok" blocked under read-only & workspace-write
   // both when permission is omitted and when explicitly passed.
-  writeGlobalConfig({
-    default_tier: 'flash',
-    default_effort: 'off',
-    mode: 'hub',
-    default_timeout_seconds: 10,
-    tier_policy: 'auto',
-    flash_provider: 'p1',
-    flash_model: 'm1',
-    pro_provider: 'p2',
-    pro_model: 'm2',
-  });
-  const cfg = {
-    enabled: true,
-    default_tier: 'flash',
-    default_effort: 'off',
-    mode: 'hub',
-    default_timeout_seconds: 10,
-    tier_policy: 'auto',
-    escalate_on_failure: false,
-    flash_provider: 'p1',
-    flash_model: 'm1',
-    pro_provider: 'p2',
-    pro_model: 'm2',
-    origin_depth_limit: 3,
-    hub_target: 'auto',
-    hub_auto_start: false,
-    hub_profile: 'web',
-    hub_boot_timeout_sec: 5,
-    hub_idle_shutdown_sec: 60,
-    persistent_sessions: false,
-    report_dir: '',
-    inline_max_chars: 50000,
-    custom_tiers: [],
-  };
-  const dispatch = createSwarmDispatcher({
-    getSessionConfig: () => cfg,
-    syncSessionConfig: () => cfg,
-    hubRouter: { holderIsStale: async () => false, hasSessionRoute: () => false, resolveDispatchHub: async () => null },
-    sharedKeys: ['tier', 'effort', 'worker', 'cwd', 'timeout_seconds', 'allow_concurrent_cwd', 'permission', 'preset', 'inline_limit', 'inline_max_chars', 'full_reply', 'stall_timeout_sec', 'on_approval', 'max_steps', 'max_output_tokens'],
-  });
-  const cwd = makeDir('h03-batch');
-  try {
-    for (const cap of ['read-only', 'workspace-write']) {
-      process.env.DSH_CREW_MAX_PERMISSION = cap;
-      for (const w of ['agy', 'grok']) {
-        const omitRes = await dispatch({ tasks: [{ task: 'x', worker: w, cwd }], wait: false });
-        assert.equal(omitRes.isError, true, `${w} under ${cap} (omitted perm) must be refused`);
-        assert.equal(JSON.parse(omitRes.content[0].text).code, 'PERMISSION_CEILING_EXCEEDED');
+  await withIsolatedHome(async () => {
+    const prevMaxPerm = process.env.DSH_CREW_MAX_PERMISSION;
+    writeGlobalConfig({
+      default_tier: 'flash',
+      default_effort: 'off',
+      mode: 'hub',
+      default_timeout_seconds: 10,
+      tier_policy: 'auto',
+      flash_provider: 'p1',
+      flash_model: 'm1',
+      pro_provider: 'p2',
+      pro_model: 'm2',
+    });
+    const cfg = {
+      enabled: true,
+      default_tier: 'flash',
+      default_effort: 'off',
+      mode: 'hub',
+      default_timeout_seconds: 10,
+      tier_policy: 'auto',
+      escalate_on_failure: false,
+      flash_provider: 'p1',
+      flash_model: 'm1',
+      pro_provider: 'p2',
+      pro_model: 'm2',
+      origin_depth_limit: 3,
+      hub_target: 'auto',
+      hub_auto_start: false,
+      hub_profile: 'web',
+      hub_boot_timeout_sec: 5,
+      hub_idle_shutdown_sec: 60,
+      persistent_sessions: false,
+      report_dir: '',
+      inline_max_chars: 50000,
+      custom_tiers: [],
+    };
+    const dispatch = createSwarmDispatcher({
+      getSessionConfig: () => cfg,
+      syncSessionConfig: () => cfg,
+      hubRouter: { holderIsStale: async () => false, hasSessionRoute: () => false, resolveDispatchHub: async () => null },
+      sharedKeys: ['tier', 'effort', 'worker', 'cwd', 'timeout_seconds', 'allow_concurrent_cwd', 'permission', 'preset', 'inline_limit', 'inline_max_chars', 'full_reply', 'stall_timeout_sec', 'on_approval', 'max_steps', 'max_output_tokens'],
+    });
+    const cwd = makeDir('h03-batch');
+    try {
+      for (const cap of ['read-only', 'workspace-write']) {
+        process.env.DSH_CREW_MAX_PERMISSION = cap;
+        for (const w of ['agy', 'grok']) {
+          const omitRes = await dispatch({ tasks: [{ task: 'x', worker: w, cwd }], wait: false });
+          assert.equal(omitRes.isError, true, `${w} under ${cap} (omitted perm) must be refused`);
+          assert.equal(JSON.parse(omitRes.content[0].text).code, 'PERMISSION_CEILING_EXCEEDED');
 
-        const explicitRes = await dispatch({ tasks: [{ task: 'x', worker: w, cwd, permission: 'read-only' }], wait: false });
-        assert.equal(explicitRes.isError, true, `${w} under ${cap} (explicit perm) must be refused`);
+          const explicitRes = await dispatch({ tasks: [{ task: 'x', worker: w, cwd, permission: 'read-only' }], wait: false });
+          assert.equal(explicitRes.isError, true, `${w} under ${cap} (explicit perm) must be refused`);
+        }
       }
+    } finally {
+      if (prevMaxPerm === undefined) delete process.env.DSH_CREW_MAX_PERMISSION;
+      else process.env.DSH_CREW_MAX_PERMISSION = prevMaxPerm;
     }
-  } finally {
-    delete process.env.DSH_CREW_MAX_PERMISSION;
-  }
+  });
 });
 
 test('Audit L-08 & M-11: dsh-watch preserves --mode any --coalesce across 60s slice boundary; writeShardAtomically honors shouldAbort', async () => {

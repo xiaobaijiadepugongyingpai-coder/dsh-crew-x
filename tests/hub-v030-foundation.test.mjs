@@ -259,9 +259,33 @@ test('settleJob writes a .dsh-reports report in a real workspace and KEEPS job.r
   assert.equal(Number.isInteger(job.settleSeq), true);
   assert.ok(job.settleSeq > 0);
 
-  // .gitignore is kept idempotent for the default report dir.
-  const gitignore = readFileSync(join(WORKSPACE, '.gitignore'), 'utf8');
-  assert.match(gitignore, /\.dsh-reports\//);
+  // L-02: non-Git workspaces must never get a .gitignore created automatically.
+  assert.equal(existsSync(join(WORKSPACE, '.gitignore')), false, 'non-git workspace must not gain a .gitignore');
+
+  // In a Git workspace, .gitignore is created/updated idempotently for the default report dir.
+  const gitWorkspace = mkdtempSync(join(tmpdir(), 'dsh-crew-v030-gitws-'));
+  try {
+    mkdirSync(join(gitWorkspace, '.git'));
+    const gitJob = await registry.spawn({ task: 'write it down in git', cwd: gitWorkspace, permission: 'workspace-write' });
+    await gitJob.promise;
+    assert.equal(gitJob.status, 'done');
+    const gitignore = readFileSync(join(gitWorkspace, '.gitignore'), 'utf8');
+    assert.match(gitignore, /\.dsh-reports\//);
+
+    // Second settlement must keep .gitignore idempotent (no duplicate entries).
+    const gitJob2 = await registry.spawn({ task: 'write it down in git again', cwd: gitWorkspace, permission: 'workspace-write' });
+    await gitJob2.promise;
+    assert.equal(gitJob2.status, 'done');
+    const gitignoreAfter = readFileSync(join(gitWorkspace, '.gitignore'), 'utf8');
+    assert.equal(gitignoreAfter, gitignore, 'Git .gitignore must stay idempotent across settlements');
+    assert.equal(
+      gitignoreAfter.split(/\r?\n/).filter((line) => line.trim() === '.dsh-reports/').length,
+      1,
+      '.dsh-reports/ must appear exactly once in .gitignore',
+    );
+  } finally {
+    rmSync(gitWorkspace, { recursive: true, force: true });
+  }
 });
 
 test('settleJob creates no stray directories for a virtual (nonexistent) cwd', async () => {
