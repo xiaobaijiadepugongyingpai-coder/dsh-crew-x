@@ -7,7 +7,7 @@
 // truth without duplicate module realms.
 
 import { execFile } from 'node:child_process';
-import { mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -145,12 +145,15 @@ export function resolveWorkerPermission({
 
 /**
  * Resolve the effective agent preset:
- * explicit preset > built-in preset_flash/preset_pro > custom tier preset > 'default'.
+ * explicit preset > preset_readonly (when permission === 'read-only') > built-in preset_flash/preset_pro > custom tier preset > 'default'.
  *
- * @param {{ preset?: string | null, tier?: string, config?: Record<string, any> }} [options]
+ * @param {{ preset?: string | null, tier?: string, permission?: string | null, config?: Record<string, any> }} [options]
  */
-export function resolveEffectivePreset({ preset, tier = 'flash', config = {} } = {}) {
+export function resolveEffectivePreset({ preset, tier = 'flash', permission, config = {} } = {}) {
   if (typeof preset === 'string' && preset.trim() !== '') return preset.trim();
+  if (permission === 'read-only' && typeof config?.preset_readonly === 'string' && config.preset_readonly.trim() !== '') {
+    return config.preset_readonly.trim();
+  }
   const configured = tier === 'flash'
     ? config?.preset_flash
     : (tier === 'pro' ? config?.preset_pro : undefined);
@@ -298,8 +301,13 @@ export function buildWorktreePath(jobId, baseDir = join(tmpdir(), 'dsh-crew-work
   return candidate;
 }
 
-async function defaultRunGit(args) {
-  const { stdout } = await execFileAsync('git', args, { windowsHide: true });
+const DEFAULT_GIT_CLEANUP_TIMEOUT_MS = 15_000;
+
+async function defaultRunGit(args, options = {}) {
+  const execOpts = options.timeout !== undefined
+    ? { windowsHide: true, timeout: options.timeout }
+    : { windowsHide: true };
+  const { stdout } = await execFileAsync('git', args, execOpts);
   return stdout;
 }
 
@@ -431,4 +439,44 @@ export async function createTempWorktree({ cwd, jobId, baseDir, runGit = default
     : worktreePath;
 
   return { worktreePath, repoRoot, cwd: workerCwd };
+}
+
+/**
+ * Best-effort removal of a temporary git worktree created for `auto` fallback.
+ * Never throws during teardown; returns true if removal succeeded.
+ *
+ * @param {{ worktreePath?: string, repoRoot?: string, runGit?: (args: string[]) => Promise<string> }} [options]
+ * @returns {Promise<boolean>}
+ */
+export async function removeTempWorktree({ worktreePath, repoRoot, runGit = defaultRunGit } = {}) {
+  if (typeof worktreePath !== 'string' || worktreePath.trim() === '') return false;
+  const runCleanupGit = runGit === defaultRunGit
+    ? (args) => defaultRunGit(args, { timeout: DEFAULT_GIT_CLEANUP_TIMEOUT_MS })
+    : runGit;
+  let removed = false;
+  let worktreeRemoveFailed = false;
+  if (typeof repoRoot === 'string' && repoRoot.trim() !== '') {
+    try {
+      await runCleanupGit(['-C', repoRoot, 'worktree', 'remove', '--force', worktreePath]);
+      removed = true;
+    } catch {
+      worktreeRemoveFailed = true;
+    }
+  }
+  try {
+    if (existsSync(worktreePath)) {
+      rmSync(worktreePath, { recursive: true, force: true });
+      removed = true;
+    }
+  } catch {}
+  if (worktreeRemoveFailed && typeof repoRoot === 'string' && repoRoot.trim() !== '') {
+    try {
+      await runCleanupGit(['-C', repoRoot, 'worktree', 'prune']);
+    } catch {}
+  }
+  try {
+    const markerPath = worktreeMarkerPath(worktreePath);
+    if (existsSync(markerPath)) rmSync(markerPath, { force: true });
+  } catch {}
+  return removed;
 }

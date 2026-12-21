@@ -3,6 +3,7 @@
 // and validated draft state with Escape rollback semantics.
 
 import { useCallback, useRef, useState } from 'react';
+import { isValidHubProfile } from '../../hub-profile.mjs';
 import type { Copy } from '../copy';
 import type { ClientPostFn, CrewConfig } from '../types';
 
@@ -177,6 +178,10 @@ export function useCrewConfig({ copy, post, setNotice }: UseCrewConfigArgs) {
     setHubProfileDraft(null);
     if (trimmed === '') {
       setHubProfileError(copy.hubProfileEmpty);
+      return;
+    }
+    if (!isValidHubProfile(trimmed)) {
+      setHubProfileError(copy.hubProfileInvalid);
       return;
     }
     setHubProfileError('');

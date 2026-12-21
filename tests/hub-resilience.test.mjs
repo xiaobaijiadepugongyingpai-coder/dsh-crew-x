@@ -22,7 +22,7 @@
 
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -39,11 +39,13 @@ process.env.HOME = ISOLATED_HOME;
 process.env.USERPROFILE = ISOLATED_HOME;
 delete process.env.DSH_CREW_MAX_PERMISSION;
 
+const hubMod = await import('../src/hub/index.mjs');
 const {
   WorkerRegistry,
   DEFAULT_DISPOSE_TIMEOUT_MS,
   DEFAULT_STALL_TIMEOUT_SEC,
   DISPOSE_TIMEOUT_WARNING,
+  MAX_STALL_TIMEOUT_SEC,
   WRITE_TOOLS,
   disposeHandleBounded,
   isLoopbackRequest,
@@ -53,10 +55,11 @@ const {
   resolveOptionalCount,
   resolveStallTimeoutSec,
   settleJob,
-} = await import('../src/hub/index.mjs');
+} = hubMod;
 // The same guards are also importable directly; the hub re-exports them so
 // callers (and these tests) keep one entry point.
 const guards = await import('../src/hub/job-guards.mjs');
+const watchdogs = await import('../src/hub/watchdogs.mjs');
 
 after(() => {
   if (ORIG_HOME === undefined) delete process.env.HOME;
@@ -100,7 +103,7 @@ async function until(predicate, timeoutMs = 4000, stepMs = 10) {
  * teardown is simulated. `agents` keeps every built agent so a test can raise a
  * LATE event after the job already settled.
  */
-function makeCtx({ onFollowup, dispose } = {}) {
+function makeCtx({ onFollowup, dispose, whenIdle } = {}) {
   const log = { creates: [], followups: [], appends: [], disposes: 0, flushes: 0, cancels: [], modelSelectCalls: [] };
   const agents = new Map();
 
@@ -126,11 +129,14 @@ function makeCtx({ onFollowup, dispose } = {}) {
       header: { cwd: record.cwd },
       events: [],
       async append(type, data) {
-        log.appends.push({ type, mode: data?.mode, sessionId: options.sessionId });
+        log.appends.push({ type, mode: data?.mode, policy: data?.policy, sessionId: options.sessionId });
       },
     };
     const emit = (type, data) => {
       for (const fn of listeners['session/event'] ?? []) fn(session, { type, data });
+    };
+    const emitStream = (frame) => {
+      for (const fn of listeners['agent/assistant-stream'] ?? []) fn({ frame });
     };
     const agent = {
       session,
@@ -142,13 +148,16 @@ function makeCtx({ onFollowup, dispose } = {}) {
           activeModel = { ...sel };
         },
       },
-      async whenIdle() { await record.pending; },
+      async whenIdle() {
+        if (whenIdle !== undefined) return whenIdle({ record, defaultWait: () => record.pending });
+        await record.pending;
+      },
       followup(message) {
         record.followups += 1;
         log.followups.push({ sessionId: options.sessionId, text: message?.content?.[0]?.text ?? null });
         record.pending = Promise.resolve()
           .then(() => (onFollowup
-            ? onFollowup({ emit, record, agent, session, log })
+            ? onFollowup({ emit, emitStream, record, agent, session, log })
             : defaultTurn(emit)))
           .catch(() => {});
       },
@@ -157,7 +166,7 @@ function makeCtx({ onFollowup, dispose } = {}) {
         log.cancels.push(cause);
       },
     };
-    agents.set(options.sessionId, { emit, record, agent, session, listeners });
+    agents.set(options.sessionId, { emit, emitStream, record, agent, session, listeners });
     return { record, agent, listeners, session };
   };
 
@@ -175,6 +184,7 @@ function makeCtx({ onFollowup, dispose } = {}) {
     sessions: { async flush() { log.flushes += 1; } },
     agents: {
       async create(options) {
+        const index = log.creates.length;
         const built = buildAgent(options);
         log.creates.push(built.record);
         await options.setup({
@@ -185,7 +195,7 @@ function makeCtx({ onFollowup, dispose } = {}) {
           agent: built.agent,
           async dispose() {
             log.disposes += 1;
-            if (dispose !== undefined) return dispose();
+            if (dispose !== undefined) return dispose(index);
             return undefined;
           },
         };
@@ -198,7 +208,8 @@ function makeCtx({ onFollowup, dispose } = {}) {
 
 /** A registry whose reaper timer is off and whose tier bindings are pinned. */
 function makeRegistry(fake, options = {}) {
-  const registry = new WorkerRegistry(fake.ctx, { publish() {} }, { reaperIntervalMs: 0, ...options });
+  const { shard = { publish() {} }, ...rest } = options;
+  const registry = new WorkerRegistry(fake.ctx, shard, { reaperIntervalMs: 0, ...rest });
   registry.getConfig = () => ({
     preset_flash: 'resilience-flash-preset',
     preset_pro: 'resilience-pro-preset',
@@ -221,8 +232,11 @@ test('the hub re-exports the lifecycle guards, so callers have one entry point',
     'DEFAULT_DISPOSE_TIMEOUT_MS',
     'DEFAULT_STALL_TIMEOUT_SEC',
     'DISPOSE_TIMEOUT_WARNING',
+    'MAX_STALL_TIMEOUT_SEC',
     'WRITE_TOOLS',
     'disposeHandleBounded',
+    'isJobLive',
+    'isTurnLive',
     'pendingWritePath',
     'resolveOnApproval',
     'resolveOptionalCount',
@@ -234,11 +248,15 @@ test('the hub re-exports the lifecycle guards, so callers have one entry point',
   // Identity, not just presence: a second module instance would break identity
   // checks (the realm rule the hub file documents).
   assert.equal(guards.disposeHandleBounded, disposeHandleBounded);
+  assert.equal(guards.isJobLive, hubMod.isJobLive);
+  assert.equal(guards.isTurnLive, hubMod.isTurnLive);
   assert.equal(guards.settleJob, settleJob);
   assert.equal(guards.resolveStallTimeoutSec, resolveStallTimeoutSec);
+  assert.equal(guards.MAX_STALL_TIMEOUT_SEC, MAX_STALL_TIMEOUT_SEC);
   assert.equal(guards.WRITE_TOOLS, WRITE_TOOLS);
   assert.equal(DEFAULT_DISPOSE_TIMEOUT_MS, 5_000);
   assert.equal(DEFAULT_STALL_TIMEOUT_SEC, 180);
+  assert.equal(MAX_STALL_TIMEOUT_SEC, 86_400);
   assert.match(DISPOSE_TIMEOUT_WARNING, /timed out/);
 });
 
@@ -562,8 +580,9 @@ test('a worker that goes silent is reclaimed as stalled and the error names the 
 
   assert.equal(job.status, 'failed');
   assert.equal(job.stopReason, 'stalled');
-  assert.match(job.error, /no session events for 1s/);
-  assert.match(job.error, /lastTool=bash/, 'the error says WHAT the worker was last doing');
+  assert.match(job.error, /no activity for 1s/);
+  assert.match(job.error, /phase=tool/);
+  assert.match(job.error, /currentTool=bash/, 'the error says WHICH active tool stalled');
   assert.equal(job.stallTimer, null, 'the watchdog is disarmed by the terminal transition');
   assert.equal(job.handle, null, 'the runtime is yielded, not left hanging off the job');
   assert.ok(fake.log.disposes >= 1, 'the abandoned runtime is torn down on the way out');
@@ -1502,4 +1521,1170 @@ test('one-shot cancel() signals agent.cancel({ kind: "user" }) before dispose wh
   assert.equal(view.status, 'cancelled');
   assert.equal(view.dispose_timed_out, true);
   registry.clearStallWatchdog(job);
+});
+
+
+
+
+
+test('cancelling a one-shot job during pre-turn whenIdle, model.select, or session.append never invokes followup and disposes once', async () => {
+  const defer = () => {
+    let resolve;
+    const promise = new Promise((r) => { resolve = r; });
+    return { promise, resolve };
+  };
+
+  for (const stage of ['whenIdle', 'modelSelect', 'sessionAppend']) {
+    const entered = defer();
+    const release = defer();
+    const log = { modelSelects: 0, appends: 0, followups: 0, disposes: 0 };
+
+    const ctx = {
+      logger: { warn() {}, info() {} },
+      get(name) {
+        if (name === 'agentPresets') {
+          return { async resolve(id) { return { id: id ?? 'builtin-default' }; }, async mount() {} };
+        }
+        return undefined;
+      },
+      sessions: { async flush() {} },
+      agents: {
+        async create(options) {
+          let activeModel = {
+            provider: options.agentOptions?.provider,
+            model: options.agentOptions?.model,
+            reasoningEffort: undefined,
+          };
+          const session = {
+            header: { cwd: options.meta?.cwd ?? null },
+            events: [],
+            async append() {
+              log.appends += 1;
+              if (stage === 'sessionAppend') {
+                entered.resolve();
+                await release.promise;
+              }
+            },
+          };
+          const agent = {
+            session,
+            id: options.sessionId,
+            model: {
+              current() { return { ...activeModel }; },
+              async select(sel) {
+                log.modelSelects += 1;
+                if (stage === 'modelSelect') {
+                  entered.resolve();
+                  await release.promise;
+                }
+                activeModel = { ...sel };
+              },
+            },
+            async whenIdle() {
+              if (stage === 'whenIdle') {
+                entered.resolve();
+                await release.promise;
+              }
+            },
+            followup() {
+              log.followups += 1;
+            },
+            cancel() {},
+          };
+          await options.setup({
+            agent: { session, id: options.sessionId },
+            on() {},
+          });
+          return {
+            agent,
+            async dispose() {
+              log.disposes += 1;
+            },
+          };
+        },
+      },
+    };
+
+    const registry = makeRegistry({ ctx });
+    const job = await registry.spawn({ task: `cancel one-shot at ${stage}`, cwd: WORKSPACE, effort: 'high' });
+    await entered.promise;
+
+    await registry.cancel(job.id);
+    assert.equal(job.status, 'cancelled', stage);
+
+    release.resolve();
+    await job.promise;
+
+    assert.equal(log.followups, 0, `${stage}: cancelled one-shot job must never invoke followup`);
+    if (stage === 'whenIdle') {
+      assert.equal(log.modelSelects, 0, 'whenIdle cancel must skip model.select');
+      assert.equal(log.appends, 0, 'whenIdle cancel must skip session.append');
+    } else if (stage === 'modelSelect') {
+      assert.equal(log.appends, 0, 'model.select cancel must skip session.append');
+    }
+    assert.equal(log.disposes, 1, `${stage}: handle must be disposed exactly once`);
+  }
+});
+
+test('cancelling a one-shot job during wsRegistry.resolveByPath or create skips downstream workspace calls and disposes once', async () => {
+  const defer = () => {
+    let resolve;
+    const promise = new Promise((r) => { resolve = r; });
+    return { promise, resolve };
+  };
+
+  for (const stage of ['resolveByPath', 'create']) {
+    const entered = defer();
+    const release = defer();
+    const wsLog = { resolves: 0, creates: 0, attaches: [] };
+    const fake = makeCtx();
+    const origGet = fake.ctx.get.bind(fake.ctx);
+    fake.ctx.get = (name) => {
+      if (name === 'workspaceRegistry') {
+        return {
+          async resolveByPath() {
+            wsLog.resolves += 1;
+            if (stage === 'resolveByPath') {
+              entered.resolve();
+              await release.promise;
+            }
+            return null;
+          },
+          async create() {
+            wsLog.creates += 1;
+            if (stage === 'create') {
+              entered.resolve();
+              await release.promise;
+            }
+            return {
+              async attachSession(sid) {
+                wsLog.attaches.push(sid);
+              },
+            };
+          },
+        };
+      }
+      return origGet(name);
+    };
+
+    const registry = makeRegistry(fake);
+    const job = await registry.spawn({ task: `cancel one-shot during ${stage}`, cwd: WORKSPACE });
+    await entered.promise;
+
+    await registry.cancel(job.id);
+    assert.equal(job.status, 'cancelled', stage);
+
+    release.resolve();
+    await job.promise;
+
+    assert.equal(wsLog.resolves, 1, stage);
+    assert.equal(wsLog.creates, stage === 'resolveByPath' ? 0 : 1, stage);
+    assert.deepEqual(wsLog.attaches, [], stage);
+    assert.equal(fake.log.followups.length, 0, stage);
+    assert.equal(fake.log.appends.length, 0, stage);
+    assert.equal(fake.log.disposes, 1, `${stage}: handle must be disposed exactly once`);
+  }
+});
+
+test('cancelling a one-shot job during createWorktree cleans up the orphaned worktree and keeps status cancelled', async () => {
+  const defer = () => {
+    let resolve;
+    const promise = new Promise((r) => { resolve = r; });
+    return { promise, resolve };
+  };
+
+  const wtEntered = defer();
+  const wtRelease = defer();
+  const removedWorktrees = [];
+  const fake = makeCtx({
+    onFollowup: async ({ emit }) => {
+      emit('turn/end', { reason: { kind: 'error', message: 'SetNamedSecurityInfoW failed: Win32 5' } });
+    },
+  });
+  const registry = makeRegistry(fake);
+
+  const worktreePath = join(WORKSPACE, 'wt-oneshot-cancel');
+  const job = await registry.spawn({
+    task: 'one-shot cancel during worktree',
+    cwd: WORKSPACE,
+    permission: 'auto',
+    createWorktree: async () => {
+      wtEntered.resolve();
+      await wtRelease.promise;
+      return { worktreePath, repoRoot: WORKSPACE, cwd: worktreePath };
+    },
+    removeWorktree: async (wt) => {
+      removedWorktrees.push(wt);
+      return true;
+    },
+  });
+  await wtEntered.promise;
+
+  await registry.cancel(job.id);
+  assert.equal(job.status, 'cancelled');
+
+  wtRelease.resolve();
+  await job.promise;
+
+  assert.equal(job.status, 'cancelled');
+  assert.equal(job.worktree_path, null);
+  assert.equal(job.isolation, null);
+  assert.equal(removedWorktrees.length, 1);
+  assert.equal(removedWorktrees[0]?.worktreePath, worktreePath);
+  assert.equal(fake.log.followups.length, 1);
+});
+
+
+
+test('on_approval deny domain helpers map deny to never and abort/wait/unknown to ask', () => {
+  assert.equal(guards.MAX_DENIED_APPROVALS, 20);
+  assert.equal(typeof guards.dshApprovalPolicyFor, 'function');
+  assert.equal(hubMod.dshApprovalPolicyFor, guards.dshApprovalPolicyFor);
+
+  assert.equal(resolveOnApproval([{ value: 'deny' }]), 'deny');
+  assert.equal(resolveOnApproval([{ value: '  DENY ' }]), 'deny');
+  assert.equal(resolveOnApproval([{ value: 'unknown' }, { value: 'deny' }]), 'deny');
+  assert.equal(resolveOnApproval([{ value: 'ask' }]), 'abort');
+
+  assert.equal(guards.dshApprovalPolicyFor('deny'), 'never');
+  assert.equal(guards.dshApprovalPolicyFor('abort'), 'ask');
+  assert.equal(guards.dshApprovalPolicyFor('wait'), 'ask');
+  assert.equal(guards.dshApprovalPolicyFor('bogus'), 'ask');
+  assert.equal(guards.dshApprovalPolicyFor(undefined), 'ask');
+});
+
+test("one-shot on_approval: 'deny' appends approval/policy never, records bounded denials, clears blockedAction, and completes", async () => {
+  const fake = makeCtx({
+    onFollowup: async ({ emit }) => {
+      for (let i = 1; i <= 23; i += 1) {
+        emit('tool/call', { name: 'fl_bash', callId: `c-${i}` });
+        emit('approval/asked', { id: `req-${i}`, toolName: 'fl_bash', callId: `c-${i}`, reason: `escalation ${i}` });
+        emit('approval/decided', { id: `req-${i}`, outcome: 'rejected' });
+        emit('tool/result', { callId: `c-${i}`, error: 'approval rejected' });
+      }
+      emit('assistant/message', { message: { content: [{ type: 'text', text: 'completed with read tools' }] } });
+      emit('turn/end', { reason: { kind: 'completed' } });
+    },
+  });
+  const registry = makeRegistry(fake);
+
+  const job = await registry.spawn({
+    task: 'audit read-only',
+    cwd: WORKSPACE,
+    permission: 'read-only',
+    on_approval: 'deny',
+  });
+  await job.promise;
+
+  assert.equal(job.onApproval, 'deny');
+  assert.equal(job.status, 'done', `deny run must complete without aborting: ${job.error}`);
+  assert.equal(job.stopReason, 'completed');
+  assert.equal(fake.log.cancels.length, 0);
+  assert.deepEqual(
+    fake.log.appends.filter((a) => a.sessionId === job.sessionId).map((a) => ({ type: a.type, mode: a.mode, policy: a.policy })),
+    [
+      { type: 'sandbox/mode', mode: 'read-only', policy: undefined },
+      { type: 'approval/policy', mode: undefined, policy: 'never' },
+    ],
+  );
+
+  const view = registry.view(job, true);
+  assert.equal(view.blockedAction, undefined);
+  assert.equal(job.blockedAction, null);
+  assert.equal(view.approvalDenials, 23);
+  assert.equal(view.deniedApprovals.length, 20);
+  assert.equal(view.deniedApprovals[0].id, 'req-4');
+  assert.equal(view.deniedApprovals.at(-1).id, 'req-23');
+  assert.equal(view.result, 'completed with read tools');
+
+  const cleanFake = makeCtx();
+  const cleanRegistry = makeRegistry(cleanFake);
+  const cleanJob = await cleanRegistry.spawn({ task: 'no approvals', cwd: WORKSPACE, on_approval: 'deny' });
+  await cleanJob.promise;
+  const cleanView = cleanRegistry.view(cleanJob, true);
+  assert.equal(Object.hasOwn(cleanView, 'approvalDenials'), false);
+  assert.equal(Object.hasOwn(cleanView, 'deniedApprovals'), false);
+});
+
+test("approval/decided clears blockedAction in 'wait' (matching id only) while 'abort' preserves blockedAction and skips approval/policy", async () => {
+  let observedMidTurn = null;
+  const waitFake = makeCtx({
+    onFollowup: async ({ emit }) => {
+      emit('approval/asked', { id: 'req-w1', toolName: 'edit', callId: 'w1', reason: 'confirm edit' });
+      emit('approval/decided', { id: 'req-other', outcome: 'approved' });
+      observedMidTurn = soleJob(waitRegistry).blockedAction;
+      emit('approval/decided', { id: 'req-w1', outcome: 'approved' });
+      emit('assistant/message', { message: { content: [{ type: 'text', text: 'approved and done' }] } });
+      emit('turn/end', { reason: { kind: 'completed' } });
+    },
+  });
+  const waitRegistry = makeRegistry(waitFake);
+
+  const waitJob = await waitRegistry.spawn({ task: 'wait approval', cwd: WORKSPACE, on_approval: 'wait' });
+  await waitJob.promise;
+  assert.equal(waitJob.status, 'done');
+  assert.deepEqual(observedMidTurn, { id: 'req-w1', toolName: 'edit', callId: 'w1', reason: 'confirm edit' });
+  assert.equal(waitJob.blockedAction, null);
+  assert.equal(waitRegistry.view(waitJob, true).blockedAction, undefined);
+  assert.deepEqual(
+    waitFake.log.appends.filter((a) => a.type === 'approval/policy').map((a) => a.policy),
+    ['ask'],
+  );
+
+  const abortFake = makeCtx({
+    onFollowup: async ({ emit }) => {
+      emit('approval/asked', { id: 'req-a1', toolName: 'bash', callId: 'a1', reason: 'needs root' });
+      emit('approval/decided', { id: 'req-a1', outcome: 'rejected' });
+      return never();
+    },
+  });
+  const abortRegistry = makeRegistry(abortFake);
+
+  const abortJob = await abortRegistry.spawn({ task: 'abort approval', cwd: WORKSPACE, on_approval: 'abort' });
+  assert.equal(await until(() => abortJob.settled, 4000), true);
+  assert.equal(abortJob.status, 'failed');
+  assert.equal(abortJob.stopReason, 'approval_required');
+  assert.deepEqual(abortRegistry.view(abortJob, true).blockedAction, {
+    id: 'req-a1', toolName: 'bash', callId: 'a1', reason: 'needs root',
+  });
+  assert.deepEqual(
+    abortFake.log.appends.filter((a) => a.type === 'approval/policy').map((a) => a.policy),
+    ['ask'],
+  );
+});
+
+test('approval/decided with falsy or null id never clears a tracked blockedAction with a non-null id', async () => {
+  let afterZero = null;
+  let afterEmpty = null;
+  let afterNull = null;
+  let afterMissing = null;
+  let afterMatch = null;
+  let afterZeroMatch = null;
+  let afterUnidentifiedBlocked = null;
+  const fake = makeCtx({
+    onFollowup: async ({ emit }) => {
+      const job = soleJob(registry);
+      emit('approval/asked', { id: 'req-2', toolName: 'edit', callId: 'c2', reason: 'confirm edit' });
+      emit('approval/decided', { id: 0, outcome: 'rejected' });
+      afterZero = job.blockedAction;
+      emit('approval/decided', { id: '', outcome: 'rejected' });
+      afterEmpty = job.blockedAction;
+      emit('approval/decided', { id: null, outcome: 'approved' });
+      afterNull = job.blockedAction;
+      emit('approval/decided', { outcome: 'approved' });
+      afterMissing = job.blockedAction;
+      emit('approval/decided', { id: 'req-2', outcome: 'approved' });
+      afterMatch = job.blockedAction;
+
+      emit('approval/asked', { id: 0, toolName: 'bash', callId: 'c0', reason: 'zero id' });
+      emit('approval/decided', { id: 0, outcome: 'approved' });
+      afterZeroMatch = job.blockedAction;
+
+      emit('approval/asked', { toolName: 'bash', callId: 'c3', reason: 'no blocked id' });
+      emit('approval/decided', { id: null, outcome: 'approved' });
+      afterUnidentifiedBlocked = job.blockedAction;
+
+      emit('turn/end', { reason: { kind: 'completed' } });
+    },
+  });
+  const registry = makeRegistry(fake);
+
+  const job = await registry.spawn({ task: 'falsy decided ids', cwd: WORKSPACE, on_approval: 'wait' });
+  await job.promise;
+
+  assert.equal(job.status, 'done');
+  assert.deepEqual(afterZero, { id: 'req-2', toolName: 'edit', callId: 'c2', reason: 'confirm edit' });
+  assert.deepEqual(afterEmpty, { id: 'req-2', toolName: 'edit', callId: 'c2', reason: 'confirm edit' });
+  assert.deepEqual(afterNull, { id: 'req-2', toolName: 'edit', callId: 'c2', reason: 'confirm edit' });
+  assert.deepEqual(afterMissing, { id: 'req-2', toolName: 'edit', callId: 'c2', reason: 'confirm edit' });
+  assert.equal(afterMatch, null);
+  assert.equal(afterZeroMatch, null);
+  assert.equal(afterUnidentifiedBlocked, null);
+});
+
+test("on_approval: 'deny' completing as done without approval/decided clears blockedAction while retaining denial audit in view and report", async () => {
+  const fake = makeCtx({
+    onFollowup: async ({ emit }) => {
+      emit('tool/call', { name: 'fl_bash', callId: 'c-no-decided' });
+      emit('approval/asked', { id: 'req-no-decided', toolName: 'fl_bash', callId: 'c-no-decided', reason: 'read-only bash' });
+      emit('tool/result', { callId: 'c-no-decided', error: 'approval rejected' });
+      emit('assistant/message', { message: { content: [{ type: 'text', text: 'finished via read-only tools' }] } });
+      emit('turn/end', { reason: { kind: 'completed' } });
+    },
+  });
+  const registry = makeRegistry(fake);
+
+  const job = await registry.spawn({
+    task: 'deny without approval/decided',
+    cwd: WORKSPACE,
+    permission: 'read-only',
+    on_approval: 'deny',
+  });
+  await job.promise;
+
+  assert.equal(job.status, 'done');
+  assert.equal(job.blockedAction, null);
+  const view = registry.view(job, true);
+  assert.equal(view.blockedAction, undefined);
+  assert.equal(view.approvalDenials, 1);
+  assert.deepEqual(view.deniedApprovals, [{
+    id: 'req-no-decided', toolName: 'fl_bash', callId: 'c-no-decided', reason: 'read-only bash',
+  }]);
+
+  assert.ok(typeof job.report_path === 'string' && job.report_path.length > 0);
+  const reportMarkdown = readFileSync(job.report_path, 'utf8');
+  assert.equal(reportMarkdown.includes('- blockedAction:'), false);
+  assert.match(reportMarkdown, /- approvalDenials: 1\b/);
+  assert.match(reportMarkdown, /- deniedApprovals:/);
+  assert.match(reportMarkdown, /req-no-decided/);
+});
+
+test("one-shot cancelled while awaiting approval/policy: 'never' does not trigger followup", async () => {
+  const fake = makeCtx();
+  let releaseNeverAppend;
+  const neverGate = new Promise((resolve) => { releaseNeverAppend = resolve; });
+  let neverStarted = false;
+  const origCreate = fake.ctx.agents.create;
+  fake.ctx.agents.create = async (options) => {
+    const handle = await origCreate(options);
+    const origAppend = handle.agent.session.append.bind(handle.agent.session);
+    handle.agent.session.append = async (type, data) => {
+      const out = await origAppend(type, data);
+      if (type === 'approval/policy' && data?.policy === 'never') {
+        neverStarted = true;
+        await neverGate;
+      }
+      return out;
+    };
+    return handle;
+  };
+  const registry = makeRegistry(fake);
+
+  const job = await registry.spawn({
+    task: 'cancel during policy append',
+    cwd: WORKSPACE,
+    permission: 'read-only',
+    on_approval: 'deny',
+  });
+  assert.equal(await until(() => neverStarted, 4000), true);
+
+  await registry.cancel(job.id);
+  releaseNeverAppend();
+  await job.promise;
+
+  assert.equal(job.status, 'cancelled');
+  assert.equal(fake.log.followups.length, 0);
+});
+
+test('late handleApprovalAsked after settleJob does not mutate blockedAction or publish for deny or wait', async () => {
+  for (const mode of ['deny', 'wait']) {
+    let publishCalls = 0;
+    const fake = makeCtx();
+    const registry = new WorkerRegistry(fake.ctx, { publish() { publishCalls += 1; } }, { reaperIntervalMs: 0 });
+    const job = {
+      id: `job-late-${mode}`,
+      status: 'running',
+      settled: false,
+      _aborting: false,
+      _aclDegrading: false,
+      onApproval: mode,
+      blockedAction: null,
+      approvalDenials: 0,
+      deniedApprovals: [],
+      texts: [],
+      waiters: [],
+      _disposers: [],
+      _pendingWriteCalls: new Map(),
+    };
+    settleJob(registry, job, { status: 'done', stopReason: 'completed' });
+    publishCalls = 0;
+
+    await registry.handleApprovalAsked(job, {
+      type: 'approval/asked',
+      data: { id: 'req-late', toolName: 'bash', callId: 'c-late', reason: 'late event' },
+    });
+
+    assert.equal(job.blockedAction, null, `${mode}: late event must not set blockedAction`);
+    assert.equal(job.approvalDenials, 0, `${mode}: late event must not increment approvalDenials`);
+    assert.deepEqual(job.deniedApprovals, [], `${mode}: late event must not append deniedApprovals`);
+    assert.equal(publishCalls, 0, `${mode}: late event must not publish`);
+  }
+});
+
+test("settleJob on a 'deny' job failing with budget_exceeded clears blockedAction while preserving approvalDenials and deniedApprovals", async () => {
+  const fake = makeCtx({
+    onFollowup: async ({ emit }) => {
+      emit('step/start', { turn: 1, step: 1 });
+      emit('tool/call', { name: 'fl_bash', callId: 'c-b1' });
+      emit('approval/asked', { id: 'req-b1', toolName: 'fl_bash', callId: 'c-b1', reason: 'read-only bash' });
+      emit('step/start', { turn: 1, step: 2 });
+      return never();
+    },
+  });
+  const registry = makeRegistry(fake);
+
+  const job = await registry.spawn({
+    task: 'deny hits budget_exceeded',
+    cwd: WORKSPACE,
+    permission: 'read-only',
+    on_approval: 'deny',
+    max_steps: 1,
+  });
+  assert.equal(await until(() => job.settled, 4000), true);
+
+  assert.equal(job.status, 'failed');
+  assert.equal(job.stopReason, 'budget_exceeded');
+  assert.equal(job.blockedAction, null);
+
+  const view = registry.view(job, true);
+  assert.equal(view.blockedAction, undefined);
+  assert.equal(view.approvalDenials, 1);
+  assert.deepEqual(view.deniedApprovals, [{
+    id: 'req-b1', toolName: 'fl_bash', callId: 'c-b1', reason: 'read-only bash',
+  }]);
+});
+
+
+
+test('one-shot streaming chunks keep the stall watchdog alive without shard publish spam', async () => {
+  let publishes = 0;
+  let publishesBeforeStream = 0;
+  let publishesAfterChunks = 0;
+  const fake = makeCtx({
+    onFollowup: async ({ emit, emitStream }) => {
+      emit('step/start', { turn: 1, step: 1 });
+      publishesBeforeStream = publishes;
+      emitStream({ type: 'start' });
+      for (let i = 0; i < 28; i += 1) {
+        await sleep(50);
+        emitStream({
+          type: 'chunk',
+          chunk: i < 14
+            ? { type: 'reasoning-delta', text: `think-${i}` }
+            : { type: 'text-delta', text: `answer-${i}` },
+        });
+      }
+      publishesAfterChunks = publishes;
+      emit('assistant/message', { message: { content: [{ type: 'text', text: 'streamed result' }] } });
+      emitStream({ type: 'end' });
+      emit('turn/end', { reason: { kind: 'completed' } });
+    },
+  });
+  const registry = makeRegistry(fake, { shard: { publish() { publishes += 1; } } });
+
+  const job = await registry.spawn({ task: 'one-shot streaming liveness', cwd: WORKSPACE, stall_timeout_sec: 1 });
+  await job.promise;
+
+  assert.equal(job.status, 'done', `streaming chunks must keep a one-shot worker alive: ${job.error}`);
+  assert.equal(job.stopReason, 'completed');
+  assert.equal(job.error, null);
+  assert.notEqual(job.lastEventAt, null, 'stream liveness must populate lastEventAt');
+  assert.equal(publishesAfterChunks, publishesBeforeStream, 'stream chunks must not trigger shard publishes');
+  assert.equal(registry.view(job, true).result, 'streamed result');
+});
+
+test('persistent session streaming chunks keep both initial and reused-session follow-up turns alive', async () => {
+  const fake = makeCtx({
+    onFollowup: async ({ emit, emitStream, record }) => {
+      const turnNo = record.followups;
+      emit('step/start', { turn: turnNo, step: 1 });
+      emitStream({ type: 'start' });
+      for (let i = 0; i < 9; i += 1) {
+        await sleep(150);
+        emitStream({
+          type: 'chunk',
+          chunk: i < 5
+            ? { type: 'reasoning-delta', text: `t${turnNo}-r${i}` }
+            : { type: 'text-delta', text: `t${turnNo}-a${i}` },
+        });
+      }
+      emit('assistant/message', { message: { content: [{ type: 'text', text: `persistent turn ${turnNo}` }] } });
+      emitStream({ type: 'end' });
+      emit('turn/end', { reason: { kind: 'completed' } });
+    },
+  });
+  const registry = makeRegistry(fake);
+
+  const first = await registry.spawnPersistentSession({
+    task: 'persistent stream turn 1',
+    cwd: WORKSPACE,
+    stall_timeout_sec: 1,
+  });
+  await first.promise;
+
+  assert.equal(first.status, 'done', `initial persistent turn must stay alive while streaming: ${first.error}`);
+  assert.equal(first.stopReason, 'completed');
+  assert.equal(first.error, null);
+  assert.equal(first.result, 'persistent turn 1');
+
+  const createsAfterFirst = fake.log.creates.length;
+  const second = await registry.spawnPersistentTurn({
+    sessionId: first.sessionId,
+    task: 'persistent stream turn 2',
+    stall_timeout_sec: 1,
+  });
+  await second.promise;
+
+  assert.equal(second.status, 'done', `follow-up persistent turn must stay alive while streaming: ${second.error}`);
+  assert.equal(second.stopReason, 'completed');
+  assert.equal(second.error, null);
+  assert.equal(second.result, 'persistent turn 2');
+  assert.equal(fake.log.creates.length, createsAfterFirst, 'follow-up turn must reuse the live persistent runtime');
+});
+
+test('stream start without chunks still stalls and attributes phase=llm_waiting', async () => {
+  const fake = makeCtx({
+    onFollowup: async ({ emit, emitStream }) => {
+      emit('step/start', { turn: 1, step: 1 });
+      emitStream({ type: 'start' });
+      return never();
+    },
+  });
+  const registry = makeRegistry(fake);
+
+  const job = await registry.spawn({ task: 'ttft hang', cwd: WORKSPACE, stall_timeout_sec: 1 });
+  assert.equal(await until(() => job.settled, 4000), true, 'a TTFT hang after stream start must still stall');
+
+  assert.equal(job.status, 'failed');
+  assert.equal(job.stopReason, 'stalled');
+  assert.match(job.error, /phase=llm_waiting/);
+  assert.match(job.error, /currentTool=none/);
+});
+
+test('mid-stream silence after chunks stalls after a full budget from the last chunk with phase=llm_streaming', async () => {
+  let lastChunkAt = 0;
+  const fake = makeCtx({
+    onFollowup: async ({ emit, emitStream }) => {
+      emit('step/start', { turn: 1, step: 1 });
+      emitStream({ type: 'start' });
+      for (let i = 0; i < 3; i += 1) {
+        await sleep(150);
+        emitStream({ type: 'chunk', chunk: { type: 'text-delta', text: `chunk-${i}` } });
+        lastChunkAt = Date.now();
+      }
+      return never();
+    },
+  });
+  const registry = makeRegistry(fake);
+
+  const job = await registry.spawn({ task: 'mid-stream hang', cwd: WORKSPACE, stall_timeout_sec: 1 });
+  assert.equal(await until(() => job.settled, 4000), true, 'mid-stream silence after chunks must still stall');
+
+  assert.ok(lastChunkAt > 0, 'stream chunks must have been emitted before going silent');
+  const elapsedSinceLastChunk = Date.parse(job.endedAt) - lastChunkAt;
+  assert.equal(job.status, 'failed');
+  assert.equal(job.stopReason, 'stalled');
+  assert.ok(
+    elapsedSinceLastChunk >= 850,
+    `stall deadline must extend from the last chunk, elapsed=${elapsedSinceLastChunk}ms`,
+  );
+  assert.match(job.error, /phase=llm_streaming/);
+  assert.match(job.error, /currentTool=none/);
+});
+
+test('post-tool/result stall attributes LLM phase and currentTool=none while preserving lastTool', async () => {
+  const cases = [
+    { label: 'without stream start', emitStart: false, expectedPhase: /phase=llm_or_step_gap/ },
+    { label: 'with stream start', emitStart: true, expectedPhase: /phase=llm_waiting/ },
+  ];
+
+  for (const { label, emitStart, expectedPhase } of cases) {
+    const fake = makeCtx({
+      onFollowup: async ({ emit, emitStream }) => {
+        emit('step/start', { turn: 1, step: 16 });
+        emit('tool/call', { name: 'run_code', callId: 'call-16' });
+        emit('tool/result', {
+          callId: 'call-16',
+          message: {
+            toolCallId: 'call-16',
+            isError: false,
+            content: [{ type: 'tool-result', toolCallId: 'call-16', isError: false, content: [] }],
+          },
+        });
+        emit('step/end', { turn: 1, step: 16 });
+        emit('step/start', { turn: 1, step: 17 });
+        if (emitStart) emitStream({ type: 'start' });
+        return never();
+      },
+    });
+    const registry = makeRegistry(fake);
+
+    const job = await registry.spawn({ task: `post-tool stall (${label})`, cwd: WORKSPACE, stall_timeout_sec: 1 });
+    assert.equal(await until(() => job.settled, 4000), true, `${label}: stalled worker must settle`);
+
+    assert.equal(job.status, 'failed', label);
+    assert.equal(job.stopReason, 'stalled', label);
+    assert.match(job.error, expectedPhase, label);
+    assert.match(job.error, /currentTool=none/, label);
+    assert.match(job.error, /lastTool=run_code/, label);
+    assert.doesNotMatch(job.error, /currentTool=run_code/, label);
+
+    const view = registry.view(job, true);
+    assert.equal(view.lastTool, 'run_code', label);
+    assert.equal(view.currentTool, null, label);
+  }
+});
+
+test('parallel tool calls keep the still-running tool as currentTool on stall', async () => {
+  let activeToolAfterFirstResult = null;
+  const fake = makeCtx({
+    onFollowup: async ({ emit }) => {
+      emit('step/start', { turn: 1, step: 1 });
+      emit('tool/call', { callId: 'c1', name: 'read' });
+      emit('tool/call', { callId: 'c2', name: 'bash' });
+      emit('tool/result', { callId: 'c1', output: 'ok' });
+      activeToolAfterFirstResult = registry.view(soleJob(registry)).currentTool;
+      return never();
+    },
+  });
+  const registry = makeRegistry(fake);
+
+  const job = await registry.spawn({ task: 'parallel tool stall', cwd: WORKSPACE, stall_timeout_sec: 1 });
+  assert.equal(await until(() => job.settled, 4000), true, 'a stalled parallel tool call must settle');
+
+  assert.equal(activeToolAfterFirstResult, 'bash', 'completing c1 must leave c2 active on the job view');
+  assert.equal(job.status, 'failed');
+  assert.equal(job.stopReason, 'stalled');
+  assert.match(job.error, /phase=tool/);
+  assert.match(job.error, /currentTool=bash/);
+});
+
+test('unrecognized and non-chunk stream frames neither throw nor keep a silent worker alive', async () => {
+  const frames = [null, { type: 'end' }, { type: 'ping' }];
+  const streamErrors = [];
+  let beats = 0;
+  const fake = makeCtx({
+    onFollowup: async ({ emit, emitStream }) => {
+      emit('step/start', { turn: 1, step: 1 });
+      for (let i = 0; i < 12; i += 1) {
+        if (soleJob(registry).settled) break;
+        for (const frame of frames) {
+          try { emitStream(frame); } catch (err) { streamErrors.push(err); }
+        }
+        beats += 1;
+        await sleep(200);
+      }
+      return never();
+    },
+  });
+  const registry = makeRegistry(fake);
+
+  const job = await registry.spawn({ task: 'non-chunk stream frames', cwd: WORKSPACE, stall_timeout_sec: 1 });
+  assert.equal(await until(() => job.settled, 4000), true, 'non-chunk stream frames must not prevent stall reclamation');
+
+  assert.deepEqual(streamErrors, [], 'unrecognized or non-chunk stream frames must not throw');
+  assert.equal(job.status, 'failed');
+  assert.equal(job.stopReason, 'stalled');
+  assert.ok(beats >= 1 && beats < 12, `expected stall before non-chunk frame loop finished, got beats=${beats}`);
+});
+
+test('huge stall_timeout_sec clamps to MAX_STALL_TIMEOUT_SEC and avoids 32-bit setTimeout overflow', async () => {
+  assert.equal(resolveStallTimeoutSec([{ value: 3_000_000 }]), MAX_STALL_TIMEOUT_SEC);
+  assert.equal(resolveStallTimeoutSec([{ value: MAX_STALL_TIMEOUT_SEC }]), MAX_STALL_TIMEOUT_SEC);
+
+  let warnings = 0;
+  const onWarning = (w) => {
+    if (w?.name === 'TimeoutOverflowWarning') warnings += 1;
+  };
+  const realSetTimeout = globalThis.setTimeout;
+  let timerCalls = 0;
+  let lastDelayMs = null;
+  const job = {
+    id: 'overflow-guard',
+    settled: false,
+    _aborting: false,
+    stallTimeoutSec: 3_000_000,
+    stallTimer: null,
+  };
+  process.on('warning', onWarning);
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    timerCalls += 1;
+    lastDelayMs = ms;
+    return realSetTimeout(fn, ms, ...args);
+  };
+  try {
+    watchdogs.armStallWatchdog({ fireStallWatchdog: async () => {} }, job);
+    await new Promise((resolve) => { realSetTimeout(resolve, 60); });
+  } finally {
+    watchdogs.clearStallWatchdog(job);
+    globalThis.setTimeout = realSetTimeout;
+    process.off('warning', onWarning);
+  }
+
+  assert.equal(timerCalls, 1, 'clamped stall timer must schedule once without busy-looping');
+  assert.equal(lastDelayMs, 2_147_483_647, 'direct armStallWatchdog must clamp delay to signed 32-bit max');
+  assert.equal(warnings, 0, 'must not emit TimeoutOverflowWarning');
+});
+
+test('forward Date.now() jump does not prematurely stall an active watchdog', async () => {
+  const realNow = Date.now;
+  let offsetMs = 0;
+  Date.now = () => realNow() + offsetMs;
+
+  let fired = 0;
+  const registry = {
+    armStallWatchdog(j, r) { watchdogs.armStallWatchdog(registry, j, r); },
+    async fireStallWatchdog(j) {
+      fired += 1;
+      j.settled = true;
+    },
+  };
+  const job = {
+    id: 'monotonic-clock',
+    settled: false,
+    _aborting: false,
+    stallTimeoutSec: 0.4,
+    stallTimer: null,
+    lastEventAt: null,
+    lastEventMs: Date.now(),
+  };
+
+  try {
+    watchdogs.armStallWatchdog(registry, job);
+    await sleep(200);
+    watchdogs.touchStallWatchdog(registry, job);
+    offsetMs = 5_000;
+    await sleep(240);
+    assert.equal(fired, 0, 'monotonic stall clock must ignore +5000ms wall-clock jump');
+    assert.equal(await until(() => fired === 1, 1000), true, 'watchdog must still fire once monotonic budget expires');
+  } finally {
+    watchdogs.clearStallWatchdog(job);
+    Date.now = realNow;
+  }
+});
+
+test('abandoned persistent handle zombie chunks do not keep the next turn alive', async () => {
+  const fake = makeCtx({
+    onFollowup: () => never(),
+    dispose: (index) => (index === 0 ? never() : undefined),
+  });
+  const registry = makeRegistry(fake, { disposeTimeoutMs: 50, offloadReports: false });
+
+  try {
+    const t1 = await registry.spawnPersistentSession({
+      task: 'turn 1 stalls with hung dispose',
+      cwd: WORKSPACE,
+      stall_timeout_sec: 1,
+    });
+    assert.equal(await until(() => t1.settled, 4000), true, 'turn 1 must stall');
+    assert.equal(t1.stopReason, 'stalled');
+
+    const abandoned = fake.agents.get(t1.sessionId);
+    const t2 = await registry.spawnPersistentTurn({
+      sessionId: t1.sessionId,
+      task: 'turn 2 silent on fresh handle',
+      stall_timeout_sec: 1,
+    });
+    for (let i = 0; i < 8; i += 1) {
+      if (t2.settled) break;
+      await sleep(200);
+      abandoned.emitStream({ type: 'chunk', chunk: { type: 'text-delta', text: `zombie-${i}` } });
+    }
+    assert.equal(await until(() => t2.settled, 2000), true, 'zombie chunks from abandoned handle must not keep turn 2 alive');
+    assert.equal(t2.stopReason, 'stalled');
+    assert.equal(t2.streamState, 'idle');
+    assert.doesNotMatch(t2.error, /phase=llm_streaming/);
+  } finally {
+    await registry.dispose();
+  }
+});
+
+test('prior-turn draining chunks after fireTurnWatchdog do not feed a reused-handle next turn', async () => {
+  let releasePriorTurn = () => {};
+  const priorTurnPending = new Promise((resolve) => { releasePriorTurn = resolve; });
+  const fake = makeCtx({
+    onFollowup: () => priorTurnPending,
+    whenIdle: ({ record }) => (record.followups > 0 ? priorTurnPending : undefined),
+  });
+  const registry = makeRegistry(fake, { disposeTimeoutMs: 50, offloadReports: false });
+
+  try {
+    const t1 = await registry.spawnPersistentSession({
+      task: 'turn 1 hits wall-clock watchdog',
+      cwd: WORKSPACE,
+      stall_timeout_sec: 10,
+      turnTimeoutMs: 80,
+    });
+    assert.equal(await until(() => t1.settled, 2000), true, 'turn 1 must settle via turn watchdog');
+    assert.equal(t1.stopReason, 'timeout');
+
+    const built = fake.agents.get(t1.sessionId);
+    const t2 = await registry.spawnPersistentTurn({
+      sessionId: t1.sessionId,
+      task: 'turn 2 blocked waiting for turn 1 drain',
+      stall_timeout_sec: 1,
+    });
+    for (let i = 0; i < 8; i += 1) {
+      if (t2.settled) break;
+      await sleep(200);
+      built.emitStream({ type: 'chunk', chunk: { type: 'text-delta', text: `drain-${i}` } });
+      built.emit('tool/call', { callId: `drain-${i}`, name: 'bash' });
+    }
+    assert.equal(await until(() => t2.settled, 2000), true, 'draining prior-turn chunks must not keep turn 2 alive');
+    assert.equal(t2.stopReason, 'stalled');
+    assert.equal(t2.streamState, 'idle');
+    assert.equal(t2.toolCalls, 0);
+    assert.equal(t2.lastEventAt, null);
+  } finally {
+    releasePriorTurn();
+    await registry.dispose();
+  }
+});
+
+test('hardened active-tool tracking, stream-frame validation, post-turn/end gating, and watchdog boundary guards', () => {
+  const makeUnitJob = (overrides = {}) => ({
+    id: 'unit-job',
+    status: 'running',
+    settled: false,
+    _aborting: false,
+    _aclDegrading: false,
+    turn: 1,
+    step: 1,
+    currentTool: null,
+    lastTool: null,
+    toolCalls: 0,
+    stopReason: null,
+    streamState: 'idle',
+    stallTimeoutSec: 5,
+    stallTimer: null,
+    tokens: { input: 0, output: 0, reasoning: 0 },
+    texts: [],
+    ...overrides,
+  });
+
+  const job = makeUnitJob();
+
+  watchdogs.applyJobEvent(job, { type: 'tool/call', data: { callId: 'c1', name: 'bash' } }, () => {});
+  assert.equal(job.currentTool, 'bash');
+  assert.equal(job.lastTool, 'bash');
+
+  watchdogs.applyJobEvent(job, { type: 'tool/call', data: { callId: 'c2', name: '' } }, () => {});
+  assert.equal(job.toolCalls, 2);
+  assert.equal(job.currentTool, 'bash', 'empty tool name must not clobber active tool');
+  assert.equal(job.lastTool, 'bash', 'empty tool name must not clobber lastTool');
+
+  watchdogs.applyJobEvent(job, { type: 'tool/result', data: { callId: 'c_unmatched' } }, () => {});
+  assert.equal(job.currentTool, 'bash', 'unmatched explicit callId must not clear unrelated active tool');
+
+  watchdogs.applyJobEvent(job, { type: 'step/start', data: { turn: 1, step: 2 } }, () => {});
+  assert.equal(job.currentTool, null, 'step/start must clear orphaned active tools');
+  assert.equal(job._activeTools.size, 0);
+
+  watchdogs.applyJobEvent(job, { type: 'tool/call', data: { name: 'read' } }, () => {});
+  watchdogs.applyJobEvent(job, { type: 'tool/call', data: { name: 'bash' } }, () => {});
+  assert.equal(job._activeTools.size, 2, 'parallel callId-less calls must not collide');
+  watchdogs.applyJobEvent(job, { type: 'tool/result', data: {} }, () => {});
+  assert.equal(job.currentTool, 'bash', 'callId-less result must retire oldest callId-less entry FIFO');
+  watchdogs.applyJobEvent(job, { type: 'tool/result', data: {} }, () => {});
+  assert.equal(job.currentTool, null);
+
+  watchdogs.applyJobEvent(job, { type: 'tool/call', data: { name: 'grep' } }, () => {});
+  watchdogs.applyJobEvent(job, { type: 'tool/result', data: { callId: 'late-id' } }, () => {});
+  assert.equal(job.currentTool, null, 'keyed result may retire sole callId-less synthetic entry');
+
+  watchdogs.applyJobEvent(job, { type: 'tool/call', data: { callId: 'k1', name: 'edit' } }, () => {});
+  watchdogs.applyJobEvent(job, { type: 'tool/result', data: {} }, () => {});
+  assert.equal(job.currentTool, null, 'callId-less result may retire sole keyed entry');
+
+  assert.equal(watchdogs.applyStreamFrame(job, { type: 'start' }), 'start');
+  assert.equal(job.streamState, 'waiting');
+  assert.equal(watchdogs.applyStreamFrame(job, { type: 'chunk', chunk: null }), null);
+  assert.equal(watchdogs.applyStreamFrame(job, { type: 'chunk', chunk: { type: '' } }), null);
+  assert.equal(job.streamState, 'waiting', 'malformed chunk must not enter streaming');
+  assert.equal(watchdogs.applyStreamFrame(job, { type: 'chunk', chunk: { type: 'text-delta', text: 'ok' } }), 'chunk');
+  assert.equal(job.streamState, 'streaming');
+  assert.equal(watchdogs.applyStreamFrame(job, { type: 'end' }), 'end');
+  assert.equal(job.streamState, 'idle');
+  assert.equal(watchdogs.applyStreamFrame(job, null), null);
+
+  const listeners = {};
+  let touches = 0;
+  const liveJob = makeUnitJob({
+    id: 'post-turn-end',
+    stallTimeoutSec: 10,
+    _pendingWriteCalls: new Map(),
+    _modifiedFilesSet: new Set(),
+  });
+  watchdogs.installAgentEventListeners(
+    { touchStallWatchdog() { touches += 1; }, publish() {} },
+    { on(name, fn) { (listeners[name] ??= []).push(fn); } },
+    { getJob: () => liveJob },
+  );
+  listeners['session/event'][0]({}, { type: 'turn/end', data: { reason: { kind: 'completed' } } });
+  const touchesAfterTurnEnd = touches;
+  listeners['agent/assistant-stream'][0]({ frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'late' } } });
+  assert.equal(liveJob.stopReason, 'completed');
+  assert.equal(liveJob.streamState, 'idle', 'late chunk after turn/end must not re-enter streaming');
+  assert.equal(touches, touchesAfterTurnEnd, 'late chunk after turn/end must not touch stall watchdog');
+
+  for (const flags of [{ settled: true }, { _aborting: true }, { _aclDegrading: true }]) {
+    const guarded = makeUnitJob({
+      id: 'touch-guard',
+      ...flags,
+      lastEventAt: '2020-01-01T00:00:00.000Z',
+      lastEventMs: 1000,
+      _stallActivityMs: 1000,
+    });
+    let armed = 0;
+    watchdogs.touchStallWatchdog({ armStallWatchdog() { armed += 1; } }, guarded);
+    assert.equal(guarded.lastEventAt, '2020-01-01T00:00:00.000Z');
+    assert.equal(guarded.lastEventMs, 1000);
+    assert.equal(guarded._stallActivityMs, 1000);
+    assert.equal(armed, 0);
+  }
+
+  const abortingJob = makeUnitJob({ id: 'abort-arm', _aborting: true });
+  watchdogs.armStallWatchdog({ fireStallWatchdog: async () => {} }, abortingJob);
+  assert.equal(abortingJob.stallTimer, null, 'armStallWatchdog must not arm an aborting job');
+
+  const disableJob = makeUnitJob({ id: 'disable-arm' });
+  watchdogs.armStallWatchdog({ fireStallWatchdog: async () => {} }, disableJob);
+  assert.notEqual(disableJob.stallTimer, null);
+  disableJob.stallTimeoutSec = 0;
+  watchdogs.armStallWatchdog({ fireStallWatchdog: async () => {} }, disableJob);
+  assert.equal(disableJob.stallTimer, null, 'armStallWatchdog with disabled budget must clear stale timer');
+});
+
+test('R7-7: one-shot createWorktree rejecting after cancel preserves cancelled status and stopReason', async () => {
+  let rejectWorktree;
+  let worktreeStarted = false;
+  const fake = makeCtx({
+    onFollowup: async ({ emit }) => {
+      emit('turn/end', { reason: { kind: 'error', message: 'SetNamedSecurityInfoW failed: Win32 5' } });
+    },
+  });
+  const registry = makeRegistry(fake);
+
+  const job = await registry.spawn({
+    task: 'oneshot wt reject after cancel',
+    cwd: WORKSPACE,
+    permission: 'auto',
+    createWorktree: () => {
+      worktreeStarted = true;
+      return new Promise((_, reject) => { rejectWorktree = reject; });
+    },
+  });
+
+  assert.equal(await until(() => worktreeStarted, 4000), true);
+  await registry.cancel(job.id);
+  rejectWorktree(new Error('git worktree add failed late'));
+  await job.promise;
+
+  assert.equal(job.settled, true);
+  assert.equal(job.status, 'cancelled');
+  assert.equal(job.stopReason, 'cancelled');
+  assert.equal(job.error, 'cancelled by request');
+  assert.equal(job.worktree_path, null);
+});
+
+test('R10-1: turn/start clears prior stopReason so a second turn within the same job feeds stream liveness', () => {
+  const listeners = {};
+  let touches = 0;
+  const job = {
+    id: 'multi-turn-stream',
+    status: 'running',
+    settled: false,
+    _aborting: false,
+    _aclDegrading: false,
+    turn: 1,
+    step: 0,
+    tokens: { input: 0, output: 0, reasoning: 0 },
+    texts: [],
+    stopReason: null,
+    reasonDetail: undefined,
+    streamState: 'idle',
+    currentTool: null,
+    lastTool: null,
+    _activeTools: new Map(),
+    _pendingWriteCalls: new Map(),
+    _modifiedFilesSet: new Set(),
+  };
+  watchdogs.installAgentEventListeners(
+    { touchStallWatchdog() { touches += 1; }, publish() {} },
+    { on(name, fn) { (listeners[name] ??= []).push(fn); } },
+    { getJob: () => job },
+  );
+
+  // Turn 1 ends -> late chunk with no turn/start must NOT feed watchdog
+  listeners['session/event'][0]({}, { type: 'turn/end', data: { reason: { kind: 'completed' } } });
+  const touchesAfterTurn1End = touches;
+  listeners['agent/assistant-stream'][0]({ frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'late-1' } } });
+  assert.equal(touches, touchesAfterTurn1End);
+  assert.equal(job.streamState, 'idle');
+
+  // Turn 2 starts -> clears stopReason/streamState/currentTool/_activeTools, allows streaming liveness
+  job.currentTool = 'stale_tool';
+  job._activeTools.set('stale-id', 'stale_tool');
+  job.reasonDetail = { kind: 'completed' };
+  listeners['session/event'][0]({}, { type: 'turn/start', data: { turn: 2 } });
+  assert.equal(job.turn, 2);
+  assert.equal(job.stopReason, null);
+  assert.equal(job.reasonDetail, undefined);
+  assert.equal(job.currentTool, null);
+  assert.equal(job._activeTools.size, 0);
+  assert.equal(job.streamState, 'idle');
+
+  const touchesAfterTurn2Start = touches;
+  listeners['agent/assistant-stream'][0]({ frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'turn2-live' } } });
+  assert.equal(job.streamState, 'streaming');
+  assert.equal(touches, touchesAfterTurn2Start + 1);
+});
+
+test('R10-2: applyStreamFrame rejects empty deltas and error finish chunks without touching streamState or watchdog', () => {
+  const rejectedChunks = [
+    { type: 'text-delta', text: '' },
+    { type: 'text-delta' },
+    { type: 'reasoning-delta', text: '' },
+    { type: 'reasoning-delta', text: null },
+    { type: 'tool-call-delta', argumentsDelta: '' },
+    { type: 'tool-call-delta', name: '', argumentsDelta: '' },
+    { type: 'finish', reason: { kind: 'error', message: 'boom' } },
+  ];
+
+  const listeners = {};
+  let touches = 0;
+  const job = {
+    id: 'strict-stream-chunks',
+    status: 'running',
+    settled: false,
+    _aborting: false,
+    _aclDegrading: false,
+    turn: 1,
+    step: 1,
+    tokens: { input: 0, output: 0, reasoning: 0 },
+    texts: [],
+    stopReason: null,
+    streamState: 'waiting',
+    _activeTools: new Map(),
+    _pendingWriteCalls: new Map(),
+    _modifiedFilesSet: new Set(),
+  };
+  watchdogs.installAgentEventListeners(
+    { touchStallWatchdog() { touches += 1; }, publish() {} },
+    { on(name, fn) { (listeners[name] ??= []).push(fn); } },
+    { getJob: () => job },
+  );
+
+  for (const chunk of rejectedChunks) {
+    assert.equal(watchdogs.applyStreamFrame(job, { type: 'chunk', chunk }), 'ignored', JSON.stringify(chunk));
+    assert.equal(job.streamState, 'waiting', `rejected chunk must not enter streaming: ${JSON.stringify(chunk)}`);
+    listeners['agent/assistant-stream'][0]({ frame: { type: 'chunk', chunk } });
+  }
+  assert.equal(touches, 0, 'rejected chunks must never touch the stall watchdog');
+
+  // Meaningful chunks still pass and feed liveness
+  for (const chunk of [
+    { type: 'text-delta', text: 'a' },
+    { type: 'reasoning-delta', text: 'think' },
+    { type: 'tool-call-delta', name: 'read_file', argumentsDelta: '' },
+    { type: 'tool-call-delta', argumentsDelta: '{"path":' },
+    { type: 'finish', reason: { kind: 'stop' } },
+    { type: 'block-start' },
+    { type: 'block-end' },
+    { type: 'usage' },
+  ]) {
+    job.streamState = 'waiting';
+    assert.equal(watchdogs.applyStreamFrame(job, { type: 'chunk', chunk }), 'chunk', JSON.stringify(chunk));
+    assert.equal(job.streamState, 'streaming');
+  }
 });

@@ -257,12 +257,13 @@ test('split src/client/** modules expose and save all five hub_* keys, merged Ru
   for (const marker of [
     'cardDispatch:', 'cardRuntimeHub:', 'hubTargetDesc:',
     'hubAutoStartHint:', 'hubIdleShutdownHint:', 'hubIdleInvalid:', 'hubProfileHint:',
-    'hubProfileEmpty:', 'hubBootTimeoutHint:', 'hubBootInvalid:', 'hubPinningHint:',
+    'hubProfileEmpty:', 'hubProfileInvalid:', 'hubBootTimeoutHint:', 'hubBootInvalid:', 'hubPinningHint:',
     'hubAdvancedTitle:', 'hubAdvancedCustomReminder:',
   ]) {
     const occurrences = copySrc.split(marker).length - 1;
     assert.equal(occurrences, 2, `${marker} must exist in both COPY.zh and COPY.en (found ${occurrences})`);
   }
+  assert.ok(hookSrc.includes('copy.hubProfileInvalid'), 'useCrewConfig.ts must validate hub_profile against the whitelist');
   // modeDesc carries only the two surviving execution modes, in both languages.
   assert.equal(copySrc.includes('standalone:'), false, 'copy.ts modeDesc must not carry the retired standalone mode');
   assert.equal(copySrc.split('modeDesc:').length - 1, 2, 'modeDesc must exist in both COPY.zh and COPY.en');
@@ -274,6 +275,43 @@ test('split src/client/** modules expose and save all five hub_* keys, merged Ru
   const runtimeCardAt = indexSrc.indexOf('<RuntimeHubCard');
   assert.ok(runtimeGroupAt >= 0, 'the runtime group header must exist in index.tsx');
   assert.ok(runtimeCardAt > runtimeGroupAt, 'RuntimeHubCard must be mounted under the runtime group header');
+});
+
+test('DispatchCard trims preset_readonly, preserves unknown saved values, and wires on_approval with bilingual copy', () => {
+  const dispatchSrc = read('src', 'client', 'components', 'DispatchCard.tsx');
+  const copySrc = read('src', 'client', 'copy.ts');
+
+  assert.match(
+    dispatchSrc,
+    /const savedReadonlyPreset\s*=\s*typeof config\.preset_readonly === 'string' \? config\.preset_readonly\.trim\(\) : ''/,
+    'DispatchCard.tsx must trim saved preset_readonly before matching options',
+  );
+  assert.match(
+    dispatchSrc,
+    /savedReadonlyPreset !== '' && !presetOptions\.some\(\(o\) => o\.value === savedReadonlyPreset\)/,
+    'DispatchCard.tsx must preserve unknown saved preset_readonly values in readonlyPresetOptions',
+  );
+  assert.match(
+    dispatchSrc,
+    /<CustomSelect value=\{savedReadonlyPreset\} onChange=\{\(v\) => field\('preset_readonly', v\)\} options=\{readonlyPresetOptions\} \/>/,
+    'DispatchCard.tsx must pass trimmed savedReadonlyPreset and save preset_readonly via field()',
+  );
+  assert.match(
+    dispatchSrc,
+    /field\('on_approval',\s*v\)/,
+    'DispatchCard.tsx must save on_approval via field()',
+  );
+
+  for (const marker of [
+    'presetReadonly:',
+    'presetReadonlyFollowTier:',
+    'onApproval:',
+    'onApprovalDesc:',
+    'onApprovalHint:',
+  ]) {
+    const occurrences = copySrc.split(marker).length - 1;
+    assert.equal(occurrences, 2, `${marker} must exist in both COPY.zh and COPY.en (found ${occurrences})`);
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -300,6 +338,11 @@ test('all four host config docs document every hub_* key and the routing guards'
     assert.match(text, /allowAutoStart:\s*false/, `${label} must state that read-only tools never auto-start a hub`);
     // The model-facing tool must still be named (grok uses a namespaced dialect).
     assert.ok(text.includes('dsh_worker_config'), `${label} must name the dsh_worker_config tool`);
+    // R7-5 & R8-2: on_approval deny, preset_readonly, and hub_profile whitelist rule.
+    assert.ok(text.includes('on_approval=abort|deny|wait'), `${label} must document on_approval=abort|deny|wait`);
+    assert.ok(text.includes('preset_readonly'), `${label} must document preset_readonly`);
+    assert.ok(text.includes('[A-Za-z0-9_][A-Za-z0-9._-]*'), `${label} must document the hub_profile character whitelist`);
+    assert.ok(text.includes('..'), `${label} must state hub_profile forbids ".."`);
   }
 
   // grok's namespaced dialect: the tool keeps its dsh-crew__ prefix.

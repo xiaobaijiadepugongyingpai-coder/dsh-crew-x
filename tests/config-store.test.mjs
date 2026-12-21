@@ -455,7 +455,7 @@ test('writeGlobalConfig strictly validates enums, scalar types and numeric bound
     { hub_auto_start: null },
     // strings without control characters
     ...['vision_provider', 'vision_model', 'imagegen_provider', 'flash_provider', 'flash_model',
-      'pro_provider', 'pro_model', 'preset_flash', 'preset_pro', 'report_dir'].flatMap((key) => [
+      'pro_provider', 'pro_model', 'preset_flash', 'preset_pro', 'preset_readonly', 'report_dir'].flatMap((key) => [
       { [key]: 42 },
       { [key]: null },
       { [key]: ['x'] },
@@ -604,6 +604,20 @@ test('writeGlobalConfig enforces the strict hub_profile whitelist', () => {
   }
 });
 
+test('config-store exports HUB_PROFILE_RE, HUB_PROFILE_ERROR, and isValidHubProfile as a single source of truth', () => {
+  assert.equal(store.HUB_PROFILE_RE instanceof RegExp, true);
+  assert.equal(typeof store.HUB_PROFILE_ERROR, 'string');
+  assert.ok(store.HUB_PROFILE_ERROR.length > 0);
+  assert.equal(typeof store.isValidHubProfile, 'function');
+
+  for (const valid of ['web', 'alpha_1.b-c', 'A0', 'a'.repeat(64)]) {
+    assert.equal(store.isValidHubProfile(valid), true, `expected valid: ${valid}`);
+  }
+  for (const bad of ['../../outside-flag', '-flag', 'a/b', 'a..b', '', ' ', 'x'.repeat(65), null, undefined, 42]) {
+    assert.equal(store.isValidHubProfile(bad), false, `expected invalid: ${JSON.stringify(bad)}`);
+  }
+});
+
 test('writeGlobalConfig writes atomically and a failed replace preserves the previous config file', () => {
   const home = mkdtempSync(join(tmpRoot, 'atomic-write-'));
   setHome(home);
@@ -677,4 +691,31 @@ test('writeGlobalConfig covers every GLOBAL_CONFIG_DEFAULTS key and drops Object
   assert.equal(rawText.includes('"constructor"'), false);
   assert.equal(rawText.includes('"toString"'), false);
   assert.equal(rawText.includes('"__proto__"'), false);
+});
+
+test("writeGlobalConfig accepts on_approval 'deny' and preset_readonly while rejecting 'ask'", () => {
+  const home = mkdtempSync(join(tmpRoot, 'deny-readonly-'));
+  setHome(home);
+
+  assert.equal(store.GLOBAL_CONFIG_DEFAULTS.on_approval, 'abort');
+  assert.equal(store.GLOBAL_CONFIG_DEFAULTS.preset_readonly, '');
+
+  const saved = store.writeGlobalConfig({
+    on_approval: 'deny',
+    preset_readonly: 'readonly-auditor',
+  });
+  assert.equal(saved.on_approval, 'deny');
+  assert.equal(saved.preset_readonly, 'readonly-auditor');
+  assert.equal(store.readGlobalConfig().on_approval, 'deny');
+  assert.equal(store.readGlobalConfig().preset_readonly, 'readonly-auditor');
+
+  const cleared = store.writeGlobalConfig({ preset_readonly: '' });
+  assert.equal(cleared.preset_readonly, '');
+  assert.equal(store.readGlobalConfig().preset_readonly, '');
+
+  assert.throws(
+    () => store.writeGlobalConfig({ on_approval: 'ask' }),
+    (err) => err instanceof store.ConfigValidationError && err.code === 'INVALID_CONFIG',
+  );
+  assert.equal(store.readGlobalConfig().on_approval, 'deny');
 });

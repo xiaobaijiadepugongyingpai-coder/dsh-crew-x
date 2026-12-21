@@ -91,7 +91,7 @@ dsh web
 **Compatibility & Upgrade Notes:**
 - **Supported DSH Host Versions:** Tested and verified against **DSH `0.3.0-rc.3` ~ `0.3.x`** (`engines.dsh`: `>=0.3.0-rc.3 <0.4.0-0`), **React 19.3** (`^19.3.1`), and **Node.js `^24.22.3 || >=26.13.1`**. The DSH `0.1.x`–`0.2.x` line is no longer supported by this release.
 - **Breaking (v0.6.0):** Standalone execution was retired — `mode: "standalone"` is no longer accepted (`auto | hub` only) and `config.json` entries still carrying it are normalized to `auto`.
-- **v0.2.2 defaults (updated in v0.3.1+):** `stall_timeout_sec` defaults to `180` and `on_approval` defaults to `'abort'` (pass `'wait'` to hold for approvals).
+- **v0.2.2 defaults (updated in v0.3.1+):** `stall_timeout_sec` defaults to `180` and `on_approval` defaults to `'abort'` (pass `'deny'` for unattended `read-only` tasks to auto-reject escalations in-band, or `'wait'` to hold for approvals).
 - **Upgrading from v0.5.x / DSH 0.2.x:** Upgrade DSH to `0.3.0-rc.3+`, update `dsh-crew-x`, and **re-run the installer** (Settings panel's **Update** button, or `node src/install/cli.mjs all` from a checkout) so legacy `ds-flash` / `ds-pro` agent files are backed up and removed and all 4 host playbooks are synced to direct MCP dispatch. Users staying on DSH `0.2.x` should pin `dsh-crew-x@0.5.0`.
 - **Upgrading from pre-v0.3.0:** `dsh_run_worker` and `dsh_spawn_worker` were unified into `dsh_swarm_worker` (`task` vs `tasks[]`, `wait: false|true`), and `dsh_worker_result` no longer takes a wait argument. Re-run the installer so host allowlists pick up `dsh_swarm_worker`.
 
@@ -229,7 +229,7 @@ dsh web
   <tr>
     <td width="50%" valign="top">
       <strong>5 Orthogonal Resilience Guards</strong><br />
-      Combine <code>stall_timeout_sec</code> (<code>180s</code>), <code>on_approval</code> (<code>abort</code>), <code>max_steps</code>, <code>max_output_tokens</code>, and <code>inline_max_chars</code> per dispatch. Stalls and approvals fast-abort with partial state preserved instead of hanging indefinitely.
+      Combine <code>stall_timeout_sec</code> (<code>180s</code>), <code>on_approval</code> (<code>abort</code> / <code>deny</code> / <code>wait</code>), <code>max_steps</code>, <code>max_output_tokens</code>, and <code>inline_max_chars</code> per dispatch. Stalls and approvals fast-abort (or auto-reject in-band under <code>deny</code> via DSH <code>approval/policy: "never"</code>) with partial state kept instead of hanging indefinitely.
     </td>
     <td width="50%" valign="top">
       <strong>Flexible Report Return (Summary vs Full)</strong><br />
@@ -408,7 +408,7 @@ Available in **DSH Hub + Antigravity** (opt-in via DSH Settings or `dsh_worker_c
 | `dsh_worker_status` | Live Hub / CLI jobs & self-healing CWD locks | *(none)* |
 | `dsh_worker_result` | Instantaneous read of a settled job with `report_index` — never waits or polls | `job_id`, `inline_limit`, `inline_max_chars`, `full_reply` |
 | `dsh_worker_cancel` | Soft-cancel + bounded 5s dispose + release CWD lock | `job_id` |
-| `dsh_worker_config` | Inspect defaults & read-only `custom_tiers`, or override session settings | `persistent_sessions`, `default_tier`, `default_effort`, `stall_timeout_sec`, `on_approval`, `max_steps`, `max_output_tokens`, `inline_max_chars`, `hub_target`, `hub_auto_start`, `hub_idle_shutdown_sec`, `hub_profile`, `hub_boot_timeout_sec`, `reset` |
+| `dsh_worker_config` | Inspect defaults & read-only `custom_tiers`, or override session settings | `persistent_sessions`, `default_tier`, `default_effort`, `preset_flash`, `preset_pro`, `preset_readonly`, `stall_timeout_sec`, `on_approval`, `max_steps`, `max_output_tokens`, `inline_max_chars`, `hub_target`, `hub_auto_start`, `hub_idle_shutdown_sec`, `hub_profile`, `hub_boot_timeout_sec`, `reset` |
 | `dsh_worker_probe` | Zero-side-effect tool-call connectivity probe | `tier`, `provider`, `model` |
 | `dsh_session_close` | Explicitly destroy a persistent session (tombstone) | `session_id` |
 
@@ -450,10 +450,11 @@ Exit codes: `0` settled · `1` bad arguments or unreachable Hub · `2` deadline 
   "persistent_session_idle_timeout_minutes": 30,     // Idle TTL (1–1440 min)
   "preset_flash": "default",                         // DSH agent preset for flash
   "preset_pro": "default",                           // DSH agent preset for pro
+  "preset_readonly": "",                             // Optional preset override for permission="read-only" ("" = inherit tier preset)
   "custom_tiers": [],                                // Custom named tiers [{ id, provider, model, preset }] (explicit opt-in)
   "report_dir": "",                                  // Empty = <cwd>/.dsh-reports/
-  "stall_timeout_sec": 180,                          // Silence watchdog in seconds (0 disables)
-  "on_approval": "abort",                            // abort | wait on approval/asked
+  "stall_timeout_sec": 180,                          // Silence watchdog in seconds on session/event + meaningful assistant-stream chunks (0 disables; MCP/config max 7200, internal hub clamp 86400)
+  "on_approval": "abort",                            // abort | deny | wait (deny is for unattended read-only + max_steps/max_output_tokens; avoid as global default for Windows auto writes)
   "max_steps": null,                                 // Hard step cap (null = unlimited)
   "max_output_tokens": null,                         // Hard output token cap (null = unlimited)
   "inline_max_chars": 50000,                         // >0 threshold | 0 force offload | -1 never offload
@@ -472,7 +473,7 @@ Exit codes: `0` settled · `1` bad arguments or unreachable Hub · `2` deadline 
 | `hub_target` | `auto` | `auto` follows the DSH Desktop discovery record (`hub.json` / `hub_url`) first, then a managed web hub; `desktop` pins the Desktop / manual record and never auto-starts; `web` uses the managed headless Web Hub (`managed-hub.json` / on-demand cold start) or `DSHPLUGIN_CREW_HUB` only — never routes to a Desktop hub (`hub.json`) or `hub_url`. |
 | `hub_auto_start` | `true` | Permission bit: may a dispatch cold-start a managed `dsh --profile <profile> --no-open --port 0`? While `false`, only an already-running hub is used, and dispatches fail closed with `HUB_UNAVAILABLE` when no hub is reachable. |
 | `hub_idle_shutdown_sec` | `300` | Idle seconds before an auto-started managed hub exits, counted only while it has no active waiters, no running jobs and no active persistent sessions. `0` disables idle shutdown. |
-| `hub_profile` | `web` | DSH profile passed to `dsh --profile <name> --no-open --port 0`. Non-empty. |
+| `hub_profile` | `web` | DSH profile passed to `dsh --profile <name> --no-open --port 0`. 1..64 chars matching `[A-Za-z0-9_][A-Za-z0-9._-]*` and must not contain `..`. |
 | `hub_boot_timeout_sec` | `60` | Seconds to wait for a managed hub to become ready before reporting it unreachable (`retryable`). |
 
 - **At most one managed hub per machine**: `hub-boot.lock` serialises concurrent cold-starts and `managed-hub.json` records the live `{ pid, url, profile, started_at }`.

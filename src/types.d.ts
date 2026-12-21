@@ -2,10 +2,12 @@ export type TierName = 'flash' | 'pro';
 export type EffortLevel = 'off' | 'high' | 'max';
 export type CrewMode = 'auto' | 'hub';
 export type HubTarget = 'auto' | 'desktop' | 'web';
-export type OnApprovalPolicy = 'abort' | 'wait';
+export type OnApprovalPolicy = 'abort' | 'wait' | 'deny';
+export type DshApprovalPolicy = 'ask' | 'never';
 export type WorkerPermission = 'read-only' | 'workspace-write' | 'auto' | 'full-access';
 export type SandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access';
 export type JobStatus = 'running' | 'done' | 'failed' | 'cancelled' | 'needs_input';
+export type StreamState = 'idle' | 'waiting' | 'streaming';
 
 export interface CustomProviderConfig {
   id: string;
@@ -47,6 +49,7 @@ export interface GlobalConfig {
   pro_model: string;
   preset_flash: string;
   preset_pro: string;
+  preset_readonly: string;
   report_dir: string;
   persistent_sessions: boolean;
   persistent_session_idle_timeout_enabled: boolean;
@@ -144,6 +147,7 @@ export interface DispatchSpec {
   sessionId?: string;
   session_id?: string;
   createWorktree?: (opts: { cwd: string; jobId: string }) => Promise<any>;
+  removeWorktree?: (wt: any) => Promise<any>;
   worktreeBaseDir?: string;
   report_dir?: string;
   inline_max_chars?: number;
@@ -181,6 +185,13 @@ export interface ReportIndex {
   headings: ReportHeading[];
   headings_truncated?: boolean;
   tail_summary: string;
+}
+
+export interface BlockedAction {
+  id: string | null;
+  toolName: string | null;
+  callId: string | null;
+  reason: string | null;
 }
 
 export interface JobRecord {
@@ -231,13 +242,19 @@ export interface JobRecord {
   lastEventAt?: string | null;
   lastEventMs?: number;
   lastTool?: string | null;
-  blockedAction?: unknown;
+  streamState?: StreamState;
+  blockedAction?: BlockedAction | null;
+  approvalDenials?: number;
+  deniedApprovals?: BlockedAction[];
   aclDetected?: boolean;
   _allowAutoDegrade?: boolean;
   _aclDegrading?: boolean;
   modifiedFiles?: string[];
   _modifiedFilesSet?: Set<string>;
   _pendingWriteCalls?: Map<string | null, string>;
+  _activeTools?: Map<string | symbol, string>;
+  _drainingPriorTurn?: boolean;
+  _stallActivityMs?: number;
   stallTimer?: any;
   stallTimeoutSec?: number;
   onApproval?: OnApprovalPolicy;
@@ -331,7 +348,9 @@ export interface JobView {
   durationMs?: number;
   modifiedFiles?: string[];
   reasoning_tokens?: number;
-  blockedAction?: unknown;
+  blockedAction?: BlockedAction | null;
+  approvalDenials?: number;
+  deniedApprovals?: BlockedAction[];
   questions?: unknown;
   activity?: {
     events: number;
@@ -420,6 +439,7 @@ export const execSync: any;
 export const existsSync: any;
 export const extname: any;
 export const fileURLToPath: any;
+export const fstatSync: any;
 export const homedir: any;
 export const isAbsolute: any;
 export const join: any;

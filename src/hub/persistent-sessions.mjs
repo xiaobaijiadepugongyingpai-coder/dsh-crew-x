@@ -11,6 +11,7 @@
 // runtime). Access to the host goes through the injected ctx services only.
 
 import { posix, win32 } from 'node:path';
+import { dshApprovalPolicyFor } from './job-guards.mjs';
 
 /** @typedef {import('../types.d.ts').PersistentSessionRecord} PersistentSessionRecord */
 /** @typedef {import('../types.d.ts').TierBinding} TierBinding */
@@ -92,6 +93,43 @@ export function resolvePersistedSessionPreset(session) {
     return presetIdOfSelection(event.data);
   }
   return nonBlankString(session?.header?.agentPreset);
+}
+
+/**
+ * Latest persisted DSH `approval/policy` event value (`'never' | 'ask'`), or `null`.
+ *
+ * @param {any} session
+ * @returns {import('../types.d.ts').DshApprovalPolicy | null}
+ */
+export function resolvePersistedApprovalPolicy(session) {
+  const events = snapshotEvents(session);
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (event?.type !== 'approval/policy') continue;
+    const policy = typeof event.data?.policy === 'string' ? event.data.policy.trim().toLowerCase() : null;
+    return policy === 'never' || policy === 'ask' ? policy : null;
+  }
+  return null;
+}
+
+/**
+ * Synchronize DSH's durable `approval/policy` with `onApproval` idempotently.
+ *
+ * Always writes explicitly when the persisted override differs from the
+ * desired policy (including `null -> 'ask'`), so crew semantics never inherit
+ * a host-wide `approval.policy = "never"` default.
+ *
+ * @param {any} session
+ * @param {unknown} onApproval
+ * @returns {Promise<import('../types.d.ts').DshApprovalPolicy>}
+ */
+export async function syncApprovalPolicy(session, onApproval) {
+  const current = resolvePersistedApprovalPolicy(session);
+  const desired = dshApprovalPolicyFor(onApproval);
+  if (current !== desired) {
+    await session.append('approval/policy', { policy: desired });
+  }
+  return desired;
 }
 
 /**

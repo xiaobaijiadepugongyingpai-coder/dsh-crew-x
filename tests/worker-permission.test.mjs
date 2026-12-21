@@ -32,6 +32,8 @@ const {
   detectWindowsAclFailure,
   buildWorktreePath,
   createTempWorktree,
+  removeTempWorktree,
+  worktreeMarkerPath,
 } = await import('../src/permission-policy.mjs');
 const { WorkerRegistry } = await import('../src/hub/index.mjs');
 const { createHubClient } = await import('../src/hub-client.mjs');
@@ -256,8 +258,8 @@ test('hub spawn appends sandbox/mode after whenIdle and before followup, passes 
         const agent = {
           session: {
             async append(type, data) {
-              timeline.push(`append:${type}:${data.mode}`);
-              appendedModes.push({ type, data, sessionId: options.sessionId });
+              timeline.push(`append:${type}:${data.mode ?? data.policy}`);
+              if (type === 'sandbox/mode') appendedModes.push({ type, data, sessionId: options.sessionId });
             },
           },
           async whenIdle() {
@@ -295,7 +297,7 @@ test('hub spawn appends sandbox/mode after whenIdle and before followup, passes 
   await roJob.promise;
 
   assert.equal(roJob.status, 'done');
-  assert.deepEqual(timeline.slice(0, 4), ['whenIdle', 'append:sandbox/mode:read-only', 'followup', 'whenIdle']);
+  assert.deepEqual(timeline.slice(0, 5), ['whenIdle', 'append:sandbox/mode:read-only', 'append:approval/policy:ask', 'followup', 'whenIdle']);
   assert.deepEqual(resolvedPresets, ['audit-preset']);
   const roView = registry.view(roJob, true);
   assert.equal(roView.permission, 'read-only');
@@ -783,5 +785,266 @@ test('server dispatches always cap child maxPermission to perm.childMaxPermissio
     child.kill();
     await new Promise((resolve) => child.once('exit', resolve));
     await new Promise((resolve) => hubServer.close(resolve));
+  }
+});
+
+test('resolveEffectivePreset enforces explicit > preset_readonly (read-only only) > tier > custom tier > default', () => {
+  const cfg = {
+    preset_flash: 'fast-coder',
+    preset_pro: 'deep-reviewer',
+    preset_readonly: '  readonly-auditor  ',
+    custom_tiers: [
+      { id: 'qwen3', provider: 'ollama', model: 'qwen3:8b', preset: 'local-auditor' },
+    ],
+  };
+
+  assert.equal(resolveEffectivePreset({ preset: 'explicit-one', tier: 'flash', permission: 'read-only', config: cfg }), 'explicit-one');
+  assert.equal(resolveEffectivePreset({ tier: 'flash', permission: 'read-only', config: cfg }), 'readonly-auditor');
+  assert.equal(resolveEffectivePreset({ tier: 'pro', permission: 'read-only', config: cfg }), 'readonly-auditor');
+  assert.equal(resolveEffectivePreset({ tier: 'qwen3', permission: 'read-only', config: cfg }), 'readonly-auditor');
+
+  assert.equal(resolveEffectivePreset({ tier: 'flash', permission: 'workspace-write', config: cfg }), 'fast-coder');
+  assert.equal(resolveEffectivePreset({ tier: 'pro', permission: 'auto', config: cfg }), 'deep-reviewer');
+  assert.equal(resolveEffectivePreset({ tier: 'qwen3', permission: 'full-access', config: cfg }), 'local-auditor');
+  assert.equal(resolveEffectivePreset({ tier: 'flash', config: cfg }), 'fast-coder');
+
+  const blankCfg = { ...cfg, preset_readonly: '   ' };
+  assert.equal(resolveEffectivePreset({ tier: 'flash', permission: 'read-only', config: blankCfg }), 'fast-coder');
+  assert.equal(resolveEffectivePreset({ tier: 'qwen3', permission: 'read-only', config: blankCfg }), 'local-auditor');
+  assert.equal(resolveEffectivePreset({ tier: 'unknown', permission: 'read-only', config: blankCfg }), 'default');
+});
+
+test('hub spawnOneShot and spawnBatch apply preset_readonly for read-only tasks only', async () => {
+  const resolvedIds = [];
+  const ctx = {
+    get(name) {
+      if (name === 'agentPresets') {
+        return {
+          async resolve(id) {
+            resolvedIds.push(id);
+            return { id: id ?? 'builtin-default' };
+          },
+          async mount() {},
+        };
+      }
+      return undefined;
+    },
+    sessions: { async flush() {} },
+    agents: {
+      async create(options) {
+        let onEvent;
+        const agent = {
+          session: { async append() {} },
+          async whenIdle() {},
+          followup() {
+            onEvent(agent.session, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'ok' }] } } });
+            onEvent(agent.session, { type: 'turn/end', data: { reason: { kind: 'completed' } } });
+          },
+        };
+        await options.setup({
+          on(name, fn) { if (name === 'session/event') onEvent = fn; },
+        });
+        return { agent, async dispose() {} };
+      },
+    },
+  };
+
+  const registry = new WorkerRegistry(ctx, { publish() {} }, { reaperIntervalMs: 0 });
+  registry.getConfig = () => ({
+    preset_flash: 'flash-preset',
+    preset_pro: 'pro-preset',
+    preset_readonly: 'readonly-preset',
+  });
+
+  const roOneShot = await registry.spawn({ task: 'audit', cwd: ISOLATED_HOME, tier: 'pro', allow_concurrent_cwd: true });
+  await roOneShot.promise;
+  assert.equal(roOneShot.preset, 'readonly-preset');
+
+  const batchJobs = await registry.spawnBatch([
+    { task: 'b1 ro', cwd: ISOLATED_HOME, tier: 'flash', permission: 'read-only', allow_concurrent_cwd: true },
+    { task: 'b2 rw', cwd: ISOLATED_HOME, tier: 'flash', permission: 'workspace-write' },
+    { task: 'b3 explicit', cwd: ISOLATED_HOME, tier: 'flash', permission: 'read-only', allow_concurrent_cwd: true, preset: 'override-preset' },
+  ]);
+  await Promise.all(batchJobs.map((j) => j.promise));
+
+  assert.equal(batchJobs[0].preset, 'readonly-preset');
+  assert.equal(batchJobs[1].preset, 'flash-preset');
+  assert.equal(batchJobs[2].preset, 'override-preset');
+  assert.ok(resolvedIds.includes('readonly-preset'));
+});
+
+test('MCP swarm-dispatch forwards preset_readonly for read-only tasks and compiled lib/server.mjs exposes deny and preset_readonly', async () => {
+  const receivedPayloads = [];
+  const hubServer = http.createServer(async (req, res) => {
+    if (req.url === '/_dsh/dsh-crew/ping') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, service: 'dsh-crew-hub' }));
+      return;
+    }
+    if (req.url === '/_dsh/dsh-crew/providers') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, providers: [] }));
+      return;
+    }
+    if (req.url === '/_dsh/dsh-crew/jobs' && req.method === 'POST') {
+      let raw = '';
+      for await (const chunk of req) raw += chunk;
+      const body = JSON.parse(raw);
+      receivedPayloads.push(body);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: true,
+        job: {
+          id: `hub-ro-${receivedPayloads.length}`,
+          status: 'running',
+          permission: body.permission,
+          preset: body.preset,
+        },
+      }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolveListen) => hubServer.listen(0, '127.0.0.1', resolveListen));
+  const { port } = hubServer.address();
+  const cleanEnv = { ...process.env, HOME: ISOLATED_HOME, USERPROFILE: ISOLATED_HOME, DSHPLUGIN_CREW_HUB: `http://127.0.0.1:${port}` };
+  delete cleanEnv[MAX_PERMISSION_ENV];
+
+  const withMcpServer = async (entryPath, fn) => {
+    const child = spawn(process.execPath, [entryPath], {
+      cwd: ROOT,
+      env: cleanEnv,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const pending = new Map();
+    let buf = '';
+    let nextId = 1;
+    child.stdout.on('data', (chunk) => {
+      buf += chunk.toString();
+      let idx;
+      while ((idx = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        if (msg.id !== undefined && pending.has(msg.id)) {
+          const p = pending.get(msg.id);
+          pending.delete(msg.id);
+          clearTimeout(p.timer);
+          p.resolve(msg);
+        }
+      }
+    });
+    const request = (method, params) => new Promise((resolveReq, rejectReq) => {
+      const id = nextId++;
+      const timer = setTimeout(() => rejectReq(new Error(`timeout waiting for ${method}`)), 10_000);
+      pending.set(id, { resolve: resolveReq, reject: rejectReq, timer });
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    });
+    try {
+      await request('initialize', {
+        protocolVersion: '2024-11-05',
+        capabilities: {},
+        clientInfo: { name: 'issue6-test', version: '0.0.0' },
+      });
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+      return await fn(request);
+    } finally {
+      child.kill();
+      await new Promise((r) => child.once('exit', r));
+    }
+  };
+
+  try {
+    await withMcpServer(join(ROOT, 'lib', 'server.mjs'), async (request) => {
+      const listed = await request('tools/list', {});
+      const tools = new Map((listed.result?.tools ?? []).map((t) => [t.name, t]));
+      const swarmProps = tools.get('dsh_swarm_worker')?.inputSchema?.properties ?? {};
+      const cfgProps = tools.get('dsh_worker_config')?.inputSchema?.properties ?? {};
+      assert.ok(JSON.stringify(swarmProps.on_approval ?? {}).includes('deny'), 'lib/server.mjs dsh_swarm_worker on_approval must include deny');
+      assert.ok(JSON.stringify(cfgProps.on_approval ?? {}).includes('deny'), 'lib/server.mjs dsh_worker_config on_approval must include deny');
+      assert.equal(cfgProps.preset_readonly?.type, 'string', 'lib/server.mjs dsh_worker_config must expose preset_readonly string');
+    });
+
+    await withMcpServer(join(ROOT, 'src', 'server.mjs'), async (request) => {
+      const cfgRes = await request('tools/call', {
+        name: 'dsh_worker_config',
+        arguments: { mode: 'hub', preset_flash: 'flash-p', preset_readonly: 'ro-p', on_approval: 'deny' },
+      });
+      const cfg = JSON.parse(cfgRes.result.content[0].text);
+      assert.equal(cfg.preset_readonly, 'ro-p');
+      assert.equal(cfg.on_approval, 'deny');
+
+      await request('tools/call', {
+        name: 'dsh_swarm_worker',
+        arguments: { task: 'audit ro', cwd: ISOLATED_HOME, allow_concurrent_cwd: true, permission: 'read-only' },
+      });
+      assert.equal(receivedPayloads.at(-1).preset, 'ro-p');
+      assert.equal(receivedPayloads.at(-1).on_approval, 'deny');
+
+      await request('tools/call', {
+        name: 'dsh_swarm_worker',
+        arguments: { task: 'audit explicit', cwd: ISOLATED_HOME, allow_concurrent_cwd: true, permission: 'read-only', preset: 'explicit-p' },
+      });
+      assert.equal(receivedPayloads.at(-1).preset, 'explicit-p');
+
+      await request('tools/call', {
+        name: 'dsh_swarm_worker',
+        arguments: { task: 'write task', cwd: ISOLATED_HOME, permission: 'workspace-write' },
+      });
+      assert.equal(receivedPayloads.at(-1).preset, 'flash-p');
+    });
+  } finally {
+    await new Promise((resolveClose) => hubServer.close(resolveClose));
+  }
+});
+
+test('R7-6: removeTempWorktree cleans up real git worktree and prunes metadata on fallback rmSync', async () => {
+  const repoDir = mkdtempSync(join(tmpdir(), 'dsh-crew-wt-real-'));
+  const baseDir = mkdtempSync(join(tmpdir(), 'dsh-crew-wt-base-'));
+  try {
+    await execFileAsync('git', ['init'], { cwd: repoDir, windowsHide: true });
+    await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir, windowsHide: true });
+    await execFileAsync('git', ['config', 'user.name', 'Test'], { cwd: repoDir, windowsHide: true });
+    writeFileSync(join(repoDir, 'README.md'), 'init\n');
+    await execFileAsync('git', ['add', 'README.md'], { cwd: repoDir, windowsHide: true });
+    await execFileAsync('git', ['commit', '-m', 'init'], { cwd: repoDir, windowsHide: true });
+
+    // 1. Normal removal path via real git worktree remove --force
+    const wt1 = await createTempWorktree({ cwd: repoDir, jobId: 'wt-normal-1', baseDir });
+    writeFileSync(worktreeMarkerPath(wt1.worktreePath), '{}\n');
+    assert.equal(existsSync(wt1.worktreePath), true);
+    const removed1 = await removeTempWorktree(wt1);
+    assert.equal(removed1, true);
+    assert.equal(existsSync(wt1.worktreePath), false);
+    assert.equal(existsSync(worktreeMarkerPath(wt1.worktreePath)), false);
+    const { stdout: list1 } = await execFileAsync('git', ['-C', repoDir, 'worktree', 'list'], { windowsHide: true });
+    assert.equal(list1.includes('wt-normal-1'), false);
+
+    // 2. Fallback path: worktree remove fails, rmSync deletes directory, git worktree prune clears metadata
+    const wt2 = await createTempWorktree({ cwd: repoDir, jobId: 'wt-fallback-2', baseDir });
+    writeFileSync(worktreeMarkerPath(wt2.worktreePath), '{}\n');
+    const calls = [];
+    const removed2 = await removeTempWorktree({
+      ...wt2,
+      runGit: async (args) => {
+        calls.push(args);
+        if (args.includes('remove')) throw new Error('simulated remove lock');
+        const { stdout } = await execFileAsync('git', args, { windowsHide: true, timeout: 15_000 });
+        return stdout;
+      },
+    });
+    assert.equal(removed2, true);
+    assert.equal(existsSync(wt2.worktreePath), false);
+    assert.equal(existsSync(worktreeMarkerPath(wt2.worktreePath)), false);
+    assert.ok(calls.some((a) => a.includes('prune')), 'fallback must invoke git worktree prune');
+    const { stdout: list2 } = await execFileAsync('git', ['-C', repoDir, 'worktree', 'list'], { windowsHide: true });
+    assert.equal(list2.includes('wt-fallback-2'), false);
+    assert.equal(list2.includes('prunable'), false);
+  } finally {
+    rmSync(baseDir, { recursive: true, force: true });
+    rmSync(repoDir, { recursive: true, force: true });
   }
 });

@@ -31,9 +31,15 @@ import {
   DEFAULT_DISPOSE_TIMEOUT_MS,
   DEFAULT_STALL_TIMEOUT_SEC,
   DISPOSE_TIMEOUT_WARNING,
+  MAX_DENIED_APPROVALS,
+  MAX_STALL_TIMEOUT_SEC,
   WRITE_TOOLS,
   disposeHandleBounded,
+  dshApprovalPolicyFor,
+  isJobLive,
+  isTurnLive,
   pendingWritePath,
+  resetJobForAclDegrade,
   resolveOnApproval,
   resolveOptionalCount,
   resolveStallTimeoutSec,
@@ -93,9 +99,15 @@ export {
   DEFAULT_DISPOSE_TIMEOUT_MS,
   DEFAULT_STALL_TIMEOUT_SEC,
   DISPOSE_TIMEOUT_WARNING,
+  MAX_DENIED_APPROVALS,
+  MAX_STALL_TIMEOUT_SEC,
   WRITE_TOOLS,
   disposeHandleBounded,
+  dshApprovalPolicyFor,
+  isJobLive,
+  isTurnLive,
   pendingWritePath,
+  resetJobForAclDegrade,
   resolveOnApproval,
   resolveOptionalCount,
   resolveStallTimeoutSec,
@@ -200,6 +212,10 @@ export class WorkerRegistry {
       modifiedFiles: Array.isArray(job.modifiedFiles) ? [...job.modifiedFiles] : [],
       reasoning_tokens: job.tokens?.reasoning ?? 0,
       ...(job.blockedAction ? { blockedAction: job.blockedAction } : {}),
+      ...((job.approvalDenials ?? 0) > 0 ? {
+        approvalDenials: job.approvalDenials,
+        deniedApprovals: Array.isArray(job.deniedApprovals) ? [...job.deniedApprovals] : [],
+      } : {}),
       ...(job.dispose_warning ? { dispose_warning: job.dispose_warning } : {}),
       ...(job.settleSeq === undefined ? {} : { settleSeq: job.settleSeq }),
       ...(job.report_path === undefined ? {} : { report_path: job.report_path }),
@@ -483,8 +499,8 @@ export class WorkerRegistry {
     return agentOptionsForImpl(rec);
   }
 
-  installRecordEventListeners(rec, agentCtx) {
-    return installRecordEventListenersImpl(this, rec, agentCtx);
+  installRecordEventListeners(rec, agentCtx, isOwner) {
+    return installRecordEventListenersImpl(this, rec, agentCtx, isOwner);
   }
 
   openAgentHandle(rec, opts) {

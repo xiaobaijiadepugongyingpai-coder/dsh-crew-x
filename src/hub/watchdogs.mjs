@@ -10,6 +10,7 @@
 import { detectWindowsAclFailure } from '../permission-policy.mjs';
 import {
   DISPOSE_TIMEOUT_WARNING,
+  MAX_DENIED_APPROVALS,
   WRITE_TOOLS,
   disposeHandleBounded,
   extractToolResultInfo,
@@ -77,6 +78,75 @@ export function resolveTurnTimeoutMs(candidates) {
   return { ms: DEFAULT_PERSISTENT_TURN_TIMEOUT_MS, source: 'default' };
 }
 
+/** @type {ReadonlyMap<string, import('../types.d.ts').StreamState>} */
+const STREAM_STATE_BY_FRAME = new Map([
+  ['start', 'waiting'],
+  ['chunk', 'streaming'],
+  ['end', 'idle'],
+]);
+
+/**
+ * Return true only for stream chunks that represent meaningful model progress.
+ * Excludes empty text/reasoning deltas, empty tool-call deltas (neither a
+ * non-empty name nor a non-empty argumentsDelta), and `finish` chunks whose
+ * reason is `'error'`.
+ *
+ * @param {any} chunk
+ * @returns {boolean}
+ */
+function isMeaningfulStreamChunk(chunk) {
+  if (chunk === null || typeof chunk !== 'object') return false;
+  if (typeof chunk.type !== 'string' || chunk.type === '') return false;
+  switch (chunk.type) {
+    case 'text-delta':
+    case 'reasoning-delta':
+      return typeof chunk.text === 'string' && chunk.text.length > 0;
+    case 'tool-call-delta': {
+      const hasName = typeof chunk.name === 'string' && chunk.name.length > 0;
+      const hasArgs = typeof chunk.argumentsDelta === 'string' && chunk.argumentsDelta.length > 0;
+      return hasName || hasArgs;
+    }
+    case 'finish':
+      return chunk.reason?.kind !== 'error';
+    default:
+      return true;
+  }
+}
+
+/**
+ * Apply one `agent/assistant-stream` frame to `job.streamState`.
+ *
+ * Non-progress and error chunks return `'ignored'` without setting
+ * `streamState = 'streaming'` or feeding the stall watchdog.
+ *
+ * @param {import('../types.d.ts').JobRecord | null | undefined} job
+ * @param {any} frame
+ * @returns {'start' | 'chunk' | 'end' | 'ignored' | null}
+ */
+export function applyStreamFrame(job, frame) {
+  if (!job || frame === null || typeof frame !== 'object') return null;
+  const nextState = STREAM_STATE_BY_FRAME.get(frame.type);
+  if (nextState === undefined) return null;
+  if (frame.type === 'chunk') {
+    if (typeof frame.chunk?.type !== 'string' || frame.chunk.type === '') return null;
+    if (!isMeaningfulStreamChunk(frame.chunk)) return 'ignored';
+  }
+  job.streamState = nextState;
+  return frame.type;
+}
+
+function retireActiveTool(activeTools, callId) {
+  if (!(activeTools instanceof Map)) return null;
+  if (callId !== null && activeTools.has(callId)) {
+    activeTools.delete(callId);
+  } else {
+    const anonKey = [...activeTools.keys()].find((k) => typeof k === 'symbol');
+    if (callId === null && anonKey !== undefined) activeTools.delete(anonKey);
+    else if (activeTools.size === 1 && (callId === null || anonKey !== undefined)) activeTools.clear();
+  }
+  return [...activeTools.values()].at(-1) ?? null;
+}
+
 /**
  * Fold one session event into a turn job's counters.
  *
@@ -96,15 +166,37 @@ export function resolveTurnTimeoutMs(candidates) {
  */
 export function applyJobEvent(job, event, markAcl) {
   switch (event?.type) {
+    case 'turn/start':
+      job.turn = event.data?.turn ?? job.turn;
+      job.stopReason = null;
+      job.reasonDetail = undefined;
+      job.streamState = 'idle';
+      job.currentTool = null;
+      job._activeTools?.clear?.();
+      break;
     case 'step/start':
       job.turn = event.data?.turn ?? job.turn;
       job.step = event.data?.step ?? job.step;
+      job.streamState = 'idle';
+      job.currentTool = null;
+      job._activeTools?.clear?.();
+      break;
+    case 'step/end':
+      job.currentTool = null;
+      job._activeTools?.clear?.();
+      job.streamState = 'idle';
       break;
     case 'tool/call': {
-      const name = event.data?.name ?? null;
-      job.currentTool = name;
-      job.lastTool = name;
+      const name = typeof event.data?.name === 'string' && event.data.name !== '' ? event.data.name : null;
+      const callId = typeof event.data?.callId === 'string' && event.data.callId !== '' ? event.data.callId : null;
+      job.streamState = 'idle';
       job.toolCalls += 1;
+      if (name !== null) {
+        if (!(job._activeTools instanceof Map)) job._activeTools = new Map();
+        job._activeTools.set(callId ?? Symbol('tool-call'), name);
+        job.currentTool = name;
+        job.lastTool = name;
+      }
       // Remember WHICH path a write tool is touching, keyed by the call so the
       // matching result can accept or discard it. A call whose arguments do not
       // parse is simply not tracked.
@@ -130,10 +222,11 @@ export function applyJobEvent(job, event, markAcl) {
         recordModifiedPaths(job._modifiedFilesSet, { pendingPath, metaPaths, cwd: job.cwd ?? null });
         job.modifiedFiles = [...job._modifiedFilesSet];
       }
-      job.currentTool = null;
+      job.currentTool = retireActiveTool(job._activeTools, callId);
       break;
     }
     case 'assistant/message': {
+      job.streamState = 'idle';
       const u = event.data?.usage;
       if (u) {
         job.tokens.input += u.inputTokens ?? 0;
@@ -145,7 +238,23 @@ export function applyJobEvent(job, event, markAcl) {
       if (text) job.texts.push(text);
       break;
     }
+    case 'approval/decided': {
+      if (job.blockedAction != null) {
+        const decidedId = event.data?.id;
+        const blockedId = job.blockedAction.id;
+        if (blockedId == null || (decidedId != null && decidedId === blockedId)) {
+          job.blockedAction = null;
+        }
+      }
+      break;
+    }
+    case 'assistant/attempt':
+      job.streamState = 'idle';
+      break;
     case 'turn/end':
+      job.streamState = 'idle';
+      job.currentTool = null;
+      job._activeTools?.clear?.();
       if (detectWindowsAclFailure(event.data?.reason)) markAcl();
       job.stopReason = event.data?.reason?.kind ?? null;
       job.reasonDetail = event.data?.reason;
@@ -192,43 +301,82 @@ export async function disposeJobHandle(registry, job, handle, { publish = true }
   return timedOut;
 }
 
+const PHASE_BY_STREAM_STATE = new Map([
+  ['waiting', 'llm_waiting'],
+  ['streaming', 'llm_streaming'],
+]);
+
 /**
- * (Re)arm the no-event watchdog. A disabled budget, or a job that is already
+ * @param {import('../types.d.ts').JobRecord | null | undefined} job
+ * @returns {string}
+ */
+export function formatStallError(job) {
+  const sec = job?.stallTimeoutSec;
+  const activeTool = typeof job?.currentTool === 'string' && job.currentTool !== '' ? job.currentTool : null;
+  if (activeTool !== null) {
+    return `worker stalled: no activity for ${sec}s (phase=tool, currentTool=${activeTool})`;
+  }
+  const phase = PHASE_BY_STREAM_STATE.get(job?.streamState)
+    ?? ((job?.step ?? 0) > 0 ? 'llm_or_step_gap' : 'idle');
+  const lastTool = typeof job?.lastTool === 'string' && job.lastTool !== '' ? job.lastTool : null;
+  return `worker stalled: no activity for ${sec}s (phase=${phase}, currentTool=none, lastTool=${lastTool ?? 'none'})`;
+}
+
+const MAX_SET_TIMEOUT_MS = 2_147_483_647;
+
+function monotonicNowMs() {
+  return Number(process.hrtime.bigint() / 1_000_000n);
+}
+
+function scheduleStallTimer(registry, job, rec, delayMs) {
+  clearStallWatchdog(job);
+  const clampedDelayMs = Math.min(Math.max(0, delayMs), MAX_SET_TIMEOUT_MS);
+  job.stallTimer = setTimeout(() => {
+    job.stallTimer = null;
+    if (job.settled || job._aborting || !Number.isFinite(job.stallTimeoutSec) || job.stallTimeoutSec <= 0) return;
+    const budgetMs = job.stallTimeoutSec * 1000;
+    const elapsedMs = Number.isFinite(job._stallActivityMs) ? monotonicNowMs() - job._stallActivityMs : budgetMs;
+    const remainingMs = budgetMs - elapsedMs;
+    if (remainingMs > 0) {
+      scheduleStallTimer(registry, job, rec, remainingMs);
+      return;
+    }
+    registry.fireStallWatchdog(job, rec).catch((err) => {
+      registry.ctx?.logger?.warn?.(`dsh-crew: stall watchdog failed for ${job.id}: ${err?.message ?? err}`);
+    });
+  }, clampedDelayMs);
+  job.stallTimer.unref?.();
+}
+
+/**
+ * (Re)arm the no-activity watchdog. A disabled budget, or a job that is already
  * settled, arms nothing — an armed timer on a dead job would fire a second
  * terminal transition.
  */
 export function armStallWatchdog(registry, job, rec = null) {
   if (!job) return;
-  if (!Number.isFinite(job.stallTimeoutSec) || job.stallTimeoutSec <= 0 || job.settled) return;
-  if (job.stallTimer != null) {
-    try { clearTimeout(job.stallTimer); } catch {}
-    job.stallTimer = null;
+  if (!Number.isFinite(job.stallTimeoutSec) || job.stallTimeoutSec <= 0 || job.settled || job._aborting) {
+    clearStallWatchdog(job);
+    return;
   }
-  job.stallTimer = setTimeout(() => {
-    // A rejected `fireStallWatchdog` must never surface as an unhandled
-    // rejection from a timer callback.
-    registry.fireStallWatchdog(job, rec).catch((err) => {
-      registry.ctx?.logger?.warn?.(`dsh-crew: stall watchdog failed for ${job.id}: ${err?.message ?? err}`);
-    });
-  }, job.stallTimeoutSec * 1000);
-  // Never hold the process (or `node --test`) open for a watchdog.
-  job.stallTimer.unref?.();
+  job._stallActivityMs = monotonicNowMs();
+  scheduleStallTimer(registry, job, rec, job.stallTimeoutSec * 1000);
 }
 
-/** Record session activity and restart the no-event budget from now. */
 export function touchStallWatchdog(registry, job, rec = null) {
-  if (!job) return;
+  // Skip during ACL degradation so relocation time does not extend the old attempt's silence budget.
+  if (!job || job.settled || job._aborting || job._aclDegrading === true) return;
   const now = Date.now();
+  if (job.lastEventAt == null || now !== job.lastEventMs) {
+    job.lastEventAt = new Date(now).toISOString();
+  }
   job.lastEventMs = now;
-  job.lastEventAt = new Date(now).toISOString();
-  // A job whose ACL degradation is in flight must not get a FRESH silence
-  // budget: the runtime is being cancelled and the next attempt re-arms its
-  // own. Re-arming here would count the relocation time against the worker.
-  if (job._aclDegrading === true) return;
-  if (!job.settled && !job._aborting && job.stallTimeoutSec > 0) registry.armStallWatchdog(job, rec);
+  if (!Number.isFinite(job.stallTimeoutSec) || job.stallTimeoutSec <= 0) return;
+  job._stallActivityMs = monotonicNowMs();
+  if (job.stallTimer == null) registry.armStallWatchdog(job, rec);
 }
 
-/** Cancel the no-event watchdog. Idempotent and safe on an already-fired timer. */
+/** Cancel the no-activity watchdog. Idempotent and safe on an already-fired timer. */
 export function clearStallWatchdog(job) {
   if (job?.stallTimer != null) {
     try { clearTimeout(job.stallTimer); } catch {}
@@ -249,6 +397,7 @@ export function clearStallWatchdog(job) {
 export async function fireStallWatchdog(registry, job, rec = null) {
   if (!job || job.settled || job._aborting) return;
   job._aborting = true;
+  const stallError = formatStallError(job);
   registry.clearStallWatchdog(job);
   try { job.handle?.agent?.cancel?.({ kind: 'hook', reason: 'stalled' }); } catch {}
   const handle = job.handle;
@@ -268,7 +417,7 @@ export async function fireStallWatchdog(registry, job, rec = null) {
     settleJob(registry, job, {
       status: 'failed',
       stopReason: 'stalled',
-      error: `worker stalled: no session events for ${job.stallTimeoutSec}s (lastTool=${job.lastTool ?? 'none'})`,
+      error: stallError,
       result: job.texts.at(-1) ?? '',
       rec,
     });
@@ -276,6 +425,65 @@ export async function fireStallWatchdog(registry, job, rec = null) {
     // once more so the shard carries `dispose_timed_out` WITH the settled job.
     if (timedOut) registry.publish();
   }
+}
+
+/**
+ * @param {any} registry
+ * @param {any} agentCtx
+ * @param {{
+ *   getJob: () => import('../types.d.ts').JobRecord | null | undefined,
+ *   rec?: import('../types.d.ts').PersistentSessionRecord | null,
+ *   onAclDetected?: (() => void) | null,
+ * }} options
+ */
+export function installAgentEventListeners(registry, agentCtx, { getJob, rec = null, onAclDetected = null }) {
+  const activeJob = () => {
+    const job = getJob();
+    if (job === null || job === undefined || job.status !== 'running') return null;
+    if (job.settled || job._aborting || job._aclDegrading || job._drainingPriorTurn === true) return null;
+    return job;
+  };
+  const markAcl = (job) => {
+    job.aclDetected = true;
+    onAclDetected?.();
+  };
+
+  agentCtx.on('session/event', (_session, event) => {
+    const job = activeJob();
+    if (job === null) return;
+    applyJobEvent(job, event, () => markAcl(job));
+    registry.touchStallWatchdog(job, rec);
+    const warn = (label) => (err) => {
+      registry.ctx?.logger?.warn?.(`dsh-crew: ${label} failed for ${job.id}: ${err?.message ?? err}`);
+    };
+    const budgetReason = job.maxSteps != null && job.step > job.maxSteps
+      ? `max_steps exceeded (${job.step} > ${job.maxSteps})`
+      : job.maxOutputTokens != null && job.tokens.output >= job.maxOutputTokens
+        ? `max_output_tokens exceeded (${job.tokens.output} >= ${job.maxOutputTokens})`
+        : null;
+    if (budgetReason !== null) {
+      registry.abortForBudget(job, rec, budgetReason).catch(warn('budget abort'));
+    } else if (event?.type === 'approval/asked') {
+      registry.handleApprovalAsked(job, event, rec).catch(warn('approval abort'));
+    }
+    registry.publish();
+  });
+
+  agentCtx.on('agent/assistant-stream', (payload) => {
+    const job = activeJob();
+    if (job === null || job.stopReason != null) return;
+    if (applyStreamFrame(job, payload?.frame) === 'chunk') {
+      registry.touchStallWatchdog(job, rec);
+    }
+  });
+
+  agentCtx.on('agent/error', (payload) => {
+    const job = activeJob();
+    if (job === null) return;
+    const err = payload?.error;
+    if (detectWindowsAclFailure(err)) markAcl(job);
+    job.error = err?.message ?? String(err);
+  });
 }
 
 /**
@@ -326,40 +534,29 @@ export async function abortForBudget(registry, job, rec = null, reason = 'budget
 }
 
 /**
- * Decide what an `approval/asked` SESSION event means for the turn.
+ * React to an `approval/asked` session event according to `job.onApproval`:
+ * - `'wait'`: record `blockedAction` and keep waiting for an external decision.
+ * - `'deny'`: DSH's `approval/policy: 'never'` auto-rejects in-band; record
+ *   the bounded denial audit (`approvalDenials`, `deniedApprovals`) and let
+ *   the worker continue with allowed tools.
+ * - `'abort'` (default, fail-closed): cancel and dispose the runtime and settle
+ *   with `stopReason: 'approval_required'`, preserving `modifiedFiles` and
+ *   partial `texts`.
  *
- * Nobody attends a worker session, so an escalation that waits for a human
- * waits forever — and the wall-clock watchdog would only rescue it much
- * later. Under the default `onApproval: 'abort'` the turn is taken down as
- * soon as the escalation is SEEN; `onApproval: 'wait'` records it and keeps
- * waiting for a caller/human that may still answer.
- *
- * `job.modifiedFiles` and `job.texts` are deliberately preserved: the work
- * done before the escalation is the most useful thing the caller can get back,
- * and it is the whole reason `result` falls back to the last transcript entry.
- *
- * ONE EXCEPTION, and it is narrow on purpose: `permission: 'auto'` exists to
- * keep a task alive when the Windows sandbox cannot grant ACLs. The worker
- * model reacts to that failure by asking for `danger-full-access`, which is
- * exactly the escalation this fail-closed path would otherwise turn into a
- * dead job — killing the temporary-worktree fallback `auto` was created for.
- * So when BOTH the auto-degrade budget is still available AND an ACL failure is
- * on record, the escalation becomes a cancellation of THIS attempt instead of a
- * terminal `approval_required`. `_aclDegrading` tells the runner to relocate the
- * attempt; the job is deliberately NOT settled and `_aborting` stays false, so
- * the runner (not this takeover) owns the transition. Everything else — a
- * non-`auto` permission, an ordinary escalation with no ACL failure, or the
- * retry on the worktree itself (`_allowAutoDegrade === false`) — keeps the
- * fail-closed behaviour unchanged.
+ * Exception: when `permission: 'auto'` still has its worktree fallback budget
+ * (`_allowAutoDegrade`) and a Windows ACL failure is on record, cancel ONLY
+ * this attempt with `_aclDegrading = true` (unsettled, `_aborting` false) so
+ * the runner relocates to a temporary git worktree instead of failing or
+ * merely denying the escalation.
  */
 export async function handleApprovalAsked(registry, job, event, rec = null) {
-  if (!job) return;
-  job.blockedAction = describeBlockedAction(job, event);
+  if (!job || job.settled || job._aborting || job._aclDegrading) return;
+  const action = describeBlockedAction(job, event);
+  job.blockedAction = action;
   if (job.onApproval === 'wait') {
     registry.publish();
     return;
   }
-  if (job.settled || job._aborting || job._aclDegrading) return;
   // The ACL-triggered case: evidence from THIS attempt (`aclDetected`, set by
   // applyJobEvent / agent/error) or from the escalation's own payload.
   const aclTriggered = job.aclDetected === true
@@ -376,6 +573,16 @@ export async function handleApprovalAsked(registry, job, event, rec = null) {
     // reclaims the turn as `stalled`, which is the honest outcome.
     job._aclDegrading = true;
     try { job.handle?.agent?.cancel?.({ kind: 'hook', reason: 'windows_acl_degrade' }); } catch {}
+    return;
+  }
+  if (job.onApproval === 'deny') {
+    job.approvalDenials = (job.approvalDenials ?? 0) + 1;
+    if (!Array.isArray(job.deniedApprovals)) job.deniedApprovals = [];
+    job.deniedApprovals.push(action);
+    if (job.deniedApprovals.length > MAX_DENIED_APPROVALS) {
+      job.deniedApprovals.splice(0, job.deniedApprovals.length - MAX_DENIED_APPROVALS);
+    }
+    registry.publish();
     return;
   }
   job._aborting = true;

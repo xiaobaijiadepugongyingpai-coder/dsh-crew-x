@@ -13,8 +13,9 @@ import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileS
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { ConfigValidationError, normalizeCustomTiers, validateCustomTiers } from './tier-binding.mjs';
+import { HUB_PROFILE_ERROR, HUB_PROFILE_RE, isValidHubProfile } from './hub-profile.mjs';
 
-export { ConfigValidationError };
+export { ConfigValidationError, HUB_PROFILE_ERROR, HUB_PROFILE_RE, isValidHubProfile };
 
 /** @typedef {import('./types.d.ts').GlobalConfig} GlobalConfig */
 
@@ -107,6 +108,7 @@ export const GLOBAL_CONFIG_DEFAULTS = {
   // Hub-mode agent preset per tier: 'default' follows the DSH roster default.
   preset_flash: 'default',
   preset_pro: 'default',
+  preset_readonly: '',
   // Directory for offloaded large/failed worker reports ('' = <cwd>/.dsh-reports).
   report_dir: '',
   // Opt-in persistent DSH sessions (hub mode + Antigravity only). Off by
@@ -119,9 +121,7 @@ export const GLOBAL_CONFIG_DEFAULTS = {
   // Seconds without a session/event before a stalled worker is aborted
   // (0 disables the stall watchdog).
   stall_timeout_sec: 180,
-  // What to do when DSH emits approval/asked: 'abort' fails fast with
-  // stopReason="approval_required", 'wait' keeps waiting.
-  on_approval: 'abort',        // 'abort' | 'wait'
+  on_approval: 'abort',
   // Hard execution budgets: null = unlimited.
   max_steps: null,             // positive int | null (unlimited)
   max_output_tokens: null,     // positive int | null (unlimited)
@@ -159,8 +159,6 @@ export function readGlobalConfig() {
 // ---------- writeGlobalConfig validation (#9) ----------
 
 const CONTROL_CHARS_RE = /[\u0000-\u001F\u007F-\u009F]/u;
-/** `dsh --profile <name>` argument whitelist: 1..64 chars, no leading dot/dash. */
-const HUB_PROFILE_RE = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$/;
 
 /** True for a JSON object: non-null, not an array, not a primitive. */
 function isPlainObject(value) {
@@ -214,7 +212,7 @@ function validateConfigValue(key, value) {
       assertEnum(key, value, ['auto', 'flash-only', 'pro-only']);
       return value;
     case 'on_approval':
-      assertEnum(key, value, ['abort', 'wait']);
+      assertEnum(key, value, ['abort', 'wait', 'deny']);
       return value;
     case 'hub_target':
       assertEnum(key, value, ['auto', 'desktop', 'web']);
@@ -260,6 +258,7 @@ function validateConfigValue(key, value) {
     case 'pro_model':
     case 'preset_flash':
     case 'preset_pro':
+    case 'preset_readonly':
     case 'report_dir':
       assertStringNoControl(key, value);
       return value;
@@ -297,9 +296,7 @@ function validateConfigValue(key, value) {
     case 'custom_tiers':
       return validateCustomTiers(value);
     case 'hub_profile':
-      if (typeof value !== 'string' || !HUB_PROFILE_RE.test(value) || value.includes('..')) {
-        throw invalid('hub_profile must be 1..64 characters matching [A-Za-z0-9_][A-Za-z0-9._-]* and must not contain ".."');
-      }
+      if (!isValidHubProfile(value)) throw invalid(HUB_PROFILE_ERROR);
       return value;
     default:
       return value;

@@ -227,7 +227,7 @@ dsh web
   <tr>
     <td width="50%" valign="top">
       <strong>5 组正交弹性守卫</strong><br />
-      按需组合 <code>stall_timeout_sec</code>（<code>180s</code>）、<code>on_approval</code>（<code>abort</code>）、<code>max_steps</code>、<code>max_output_tokens</code> 与 <code>inline_max_chars</code>。停滞或触发审批时快速中止并保留现场，告别无限期挂起。
+      按需组合 <code>stall_timeout_sec</code>（<code>180s</code>）、<code>on_approval</code>（<code>abort</code> / <code>deny</code> / <code>wait</code>）、<code>max_steps</code>、<code>max_output_tokens</code> 与 <code>inline_max_chars</code>。停滞或触发审批时快速中止（或通过 <code>deny</code> 下发 DSH <code>approval/policy: "never"</code> 原地自动拒绝并续跑），告别无限期挂起。
     </td>
     <td width="50%" valign="top">
       <strong>双模式结果回传（摘要落档 / 全量回传）</strong><br />
@@ -406,7 +406,7 @@ node scripts/dsh-watch.mjs --job <id1[,id2...]> --mode any|all --coalesce <sec> 
 | `dsh_worker_status` | 查看实时 Hub / CLI 任务与自愈目录锁 | *（无参数）* |
 | `dsh_worker_result` | 纯瞬时读取已结算任务（含 `report_index`），永不等待或轮询 | `job_id`, `inline_limit`, `inline_max_chars`, `full_reply` |
 | `dsh_worker_cancel` | 软取消 + 有界 5s 清理 + 释放目录锁 | `job_id` |
-| `dsh_worker_config` | 读取配置与只读 `custom_tiers`，或动态覆盖会话默认配置 | `persistent_sessions`, `default_tier`, `default_effort`, `stall_timeout_sec`, `on_approval`, `max_steps`, `max_output_tokens`, `inline_max_chars`, `hub_target`, `hub_auto_start`, `hub_idle_shutdown_sec`, `hub_profile`, `hub_boot_timeout_sec`, `reset` |
+| `dsh_worker_config` | 读取配置与只读 `custom_tiers`，或动态覆盖会话默认配置 | `persistent_sessions`, `default_tier`, `default_effort`, `preset_flash`, `preset_pro`, `preset_readonly`, `stall_timeout_sec`, `on_approval`, `max_steps`, `max_output_tokens`, `inline_max_chars`, `hub_target`, `hub_auto_start`, `hub_idle_shutdown_sec`, `hub_profile`, `hub_boot_timeout_sec`, `reset` |
 | `dsh_worker_probe` | 无副作用测试模型路由 tool-call 连通性 | `tier`, `provider`, `model` |
 | `dsh_session_close` | 显式销毁持久会话并记录墓碑 | `session_id` |
 
@@ -448,10 +448,11 @@ node scripts/dsh-watch.mjs --job <id1[,id2...]> [--mode all|any] [--coalesce <se
   "persistent_session_idle_timeout_minutes": 30,     // 空闲回收阈值（1–1440 分钟）
   "preset_flash": "default",                         // Flash 绑定的 Agent 预设
   "preset_pro": "default",                           // Pro 绑定的 Agent 预设
+  "preset_readonly": "",                             // permission="read-only" 时的可选预设覆盖（"" = 跟随档位预设）
   "custom_tiers": [],                                // 自定义命名档位 [{ id, provider, model, preset }]（仅显式按需启用）
   "report_dir": "",                                  // 留空则写入 <cwd>/.dsh-reports/
-  "stall_timeout_sec": 180,                          // 无事件停滞看门狗秒数（0 关闭）
-  "on_approval": "abort",                            // abort | wait（触发审批时的策略）
+  "stall_timeout_sec": 180,                          // 无 session/event 或有效 assistant-stream 分片进度时的停滞看门狗秒数（0 关闭；MCP/配置上限 7200，Hub 内部上限 86400）
+  "on_approval": "abort",                            // abort | deny | wait（deny 主推无人值守 read-only 并建议搭配 max_steps/max_output_tokens；勿作 Windows auto 写任务全局默认）
   "max_steps": null,                                 // 单次任务步数上限（null 不限）
   "max_output_tokens": null,                         // 单次任务输出 Token 上限（null 不限）
   "inline_max_chars": 50000,                         // >0 阈值 | 0 强制落档 | -1 禁止落档
@@ -470,7 +471,7 @@ node scripts/dsh-watch.mjs --job <id1[,id2...]> [--mode all|any] [--coalesce <se
 | `hub_target` | `auto` | `auto` 先看 DSH Desktop 的发现记录（`hub.json` / `hub_url`），找不到再按需拉起托管的 Web Hub；`desktop` 只钉 Desktop / 手动起的 Hub，永不自动启动；`web` 仅使用托管无头 Web Hub（`managed-hub.json` / 按需冷启）或显式 `DSHPLUGIN_CREW_HUB` 覆盖，绝不路由到 Desktop（`hub.json`）或 `hub_url`。 |
 | `hub_auto_start` | `true` | 权限位：派发是否允许冷启一个托管的 `dsh --profile <profile> --no-open --port 0`。关闭后只用已运行的 Hub，且没有任何可达 Hub 时报以 `HUB_UNAVAILABLE` 失败关闭。 |
 | `hub_idle_shutdown_sec` | `300` | 自动拉起的托管 Hub 空闲多少秒后自行退出；仅在无活跃等待者、无运行中任务且无活跃持久会话时计时。填 `0` 永不自动关停。 |
-| `hub_profile` | `web` | 冷启托管 Hub 时传给 `dsh --profile <name> --no-open --port 0` 的 profile 名，必填。 |
+| `hub_profile` | `web` | 冷启托管 Hub 时传给 `dsh --profile <name> --no-open --port 0` 的 profile 名；须为 1..64 位、匹配 `[A-Za-z0-9_][A-Za-z0-9._-]*` 且不得包含 `..`。 |
 | `hub_boot_timeout_sec` | `60` | 等待托管 Hub 就绪的最长秒数，超时按「Hub 不可达」（`retryable`）上报。 |
 
 #### 关键环境变量
