@@ -214,7 +214,7 @@ function handleGrokLine(job, line, msg) {
   if (msg.type === 'assistant' && msg.message) {
     const m = msg.message;
     const text = (m.content ?? [])
-      .filter((c) => c?.type === 'text').map((c) => c.text).join('');
+      .filter((c) => c?.type === 'text' && typeof c.text === 'string').map((c) => c.text).join('');
     if (text) job._msgText = text; // last whole message = the final answer
     if (m.usage) job._msgUsage = m.usage;
     if (m.stop_reason) job._stopReason = m.stop_reason;
@@ -270,6 +270,8 @@ function settle(job, { status, error, stopReason }) {
   job._releaseCwdLock = null;
   clearTimeout(job._timer);
   clearTimeout(job._stallTimer);
+  clearTimeout(job._exitDrainTimer);
+  job._exitDrainTimer = null;
   if (job.status === 'cancelled') {
     job.stopReason ??= 'cancelled';
   } else {
@@ -332,7 +334,7 @@ export async function startCliJob({ worker, task, cwd, timeoutMs = DEFAULT_TIMEO
     _text: '', _msgText: '', _msgUsage: null, _stopReason: null,
     _agyStatus: null, _grokIsError: false,
     _rawLines: [], _stderrTail: '',
-    _timer: null, _stallTimer: null, _lastPublishAt: 0, _settled: false,
+    _timer: null, _stallTimer: null, _exitDrainTimer: null, _lastPublishAt: 0, _settled: false,
     _releaseCwdLock: releaseLock,
   };
   try {
@@ -509,22 +511,22 @@ export async function startCliJob({ worker, task, cwd, timeoutMs = DEFAULT_TIMEO
     }
   };
 
-  let exitDrainTimer = null;
   child.on('exit', (code, signal) => {
-    if (job._settled || exitDrainTimer) return;
-    exitDrainTimer = setTimeout(() => {
-      exitDrainTimer = null;
+    if (job._settled || job._exitDrainTimer) return;
+    const drainTimer = setTimeout(() => {
+      job._exitDrainTimer = null;
       child.stdout?.destroy();
       child.stderr?.destroy();
       finalizeProcess(code, signal);
     }, EXIT_DRAIN_GRACE_MS);
-    exitDrainTimer.unref?.();
+    drainTimer.unref?.();
+    job._exitDrainTimer = drainTimer;
   });
 
   child.on('close', (code, signal) => {
-    if (exitDrainTimer) {
-      clearTimeout(exitDrainTimer);
-      exitDrainTimer = null;
+    if (job._exitDrainTimer) {
+      clearTimeout(job._exitDrainTimer);
+      job._exitDrainTimer = null;
     }
     finalizeProcess(code, signal);
   });

@@ -38,7 +38,7 @@
 // Refusals follow the origin-guard style: a code, a reason and a readable
 // multi-line message (zh/en via i18n.mjs, adopted per request by the hub).
 
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { tr } from './i18n.mjs';
 import { readProcessCommand } from './process-info.mjs';
 
@@ -153,9 +153,15 @@ function classifyNodeWorkerScript(scriptPath) {
   return null;
 }
 
-function hasCliMarker(kind, rest) {
-  if (kind === 'agy') return /--output-format(?:=|\s+)stream-json\b/.test(rest);
-  if (kind === 'grok') return /streaming-messages-json\b|--include-partial-messages\b/.test(rest);
+function hasCliMarker(kind, rest, cmdWrapped = false) {
+  const normalized = cmdWrapped
+    ? rest.replace(/\^+"/g, '"').replace(/\^([()%!^<>&|])/g, '$1')
+    : rest;
+  if (kind === 'agy') {
+    return /--output-format(?:=|\s+)(?:"stream-json"|stream-json\b)/.test(normalized)
+      || /"--output-format"\s+"?stream-json"?/.test(normalized);
+  }
+  if (kind === 'grok') return /streaming-messages-json\b|--include-partial-messages\b/.test(normalized);
   return false;
 }
 
@@ -223,11 +229,11 @@ export function isWorkerCommand(command, depth = 0) {
   }
   if (base === 'agy' || base === 'agy.exe' || (depth > 0 && (base === 'agy.cmd' || base === 'agy.bat'))) {
     // agy --print <task> --output-format stream-json --dangerously-skip-permissions ...
-    return hasCliMarker('agy', restAfterFirst);
+    return hasCliMarker('agy', restAfterFirst, depth > 0);
   }
   if (base === 'grok' || base === 'grok.exe' || (depth > 0 && (base === 'grok.cmd' || base === 'grok.bat'))) {
     // grok -p <task> --output-format streaming-messages-json --include-partial-messages ...
-    return hasCliMarker('grok', restAfterFirst);
+    return hasCliMarker('grok', restAfterFirst, depth > 0);
   }
   if (base === 'powershell' || base === 'powershell.exe' || base === 'pwsh' || base === 'pwsh.exe') {
     // Windows pnpm/npm .ps1 shim launching an external CLI:
@@ -320,23 +326,23 @@ const NOT_A_WORKER_EN = (pid, command) =>
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /**
- * Windows process-tree termination via taskkill (best effort).
+ * Windows process-tree termination via taskkill (best effort, async so it
+ * never blocks the event loop).
  * When force=false sends a graceful tree close (`taskkill /T /PID <pid>`).
  * When force=true forcefully kills the tree (`taskkill /T /F /PID <pid>`).
  * Returns true when taskkill exited 0, false on any failure. Never throws.
  */
 function runTaskkill(pid, force = false) {
-  try {
-    const args = ['/T', ...(force ? ['/F'] : []), '/PID', String(pid)];
-    execFileSync('taskkill', args, {
-      stdio: 'ignore',
-      windowsHide: true,
-      timeout: 5_000,
-    });
-    return true;
-  } catch {
-    return false;
-  }
+  const args = ['/T', ...(force ? ['/F'] : []), '/PID', String(pid)];
+  return new Promise((resolve) => {
+    try {
+      execFile('taskkill', args, { windowsHide: true, timeout: 5_000 }, (err) => {
+        resolve(!err);
+      });
+    } catch {
+      resolve(false);
+    }
+  });
 }
 
 /**
@@ -421,7 +427,13 @@ export async function killWorkerProcess({
 
   const useTaskkill = platform === 'win32' &&
     (typeof taskkill === 'function' || (typeof kill !== 'function' && typeof alive !== 'function'));
-  const callTaskkill = (force) => (typeof taskkill === 'function' ? !!taskkill(pid, { force }) : runTaskkill(pid, force));
+  const callTaskkill = async (force) => {
+    try {
+      return typeof taskkill === 'function' ? Boolean(await taskkill(pid, { force })) : await runTaskkill(pid, force);
+    } catch {
+      return false;
+    }
+  };
 
   let signal = 'SIGTERM';
   const stillAlive = typeof alive === 'function'
@@ -434,7 +446,7 @@ export async function killWorkerProcess({
     // Windows: NEVER call process.kill(pid, 'SIGTERM') first — Node maps it to
     // TerminateProcess which kills only the root and leaks the child tree.
     // Send graceful `taskkill /T /PID <pid>` first instead.
-    const gracefulOk = callTaskkill(false);
+    const gracefulOk = await callTaskkill(false);
     if (!gracefulOk && !stillAlive()) {
       return result({ killed: false, alreadyGone: true, signal: 'none', command: info.command });
     }
@@ -483,7 +495,7 @@ export async function killWorkerProcess({
       );
     }
     signal = 'SIGKILL';
-    const treeKilled = useTaskkill ? callTaskkill(true) : false;
+    const treeKilled = useTaskkill ? await callTaskkill(true) : false;
     if (!treeKilled) {
       try { killFn(target, 'SIGKILL'); } catch { /* raced with exit */ }
     }

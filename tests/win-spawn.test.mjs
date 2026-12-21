@@ -149,6 +149,13 @@ test('unwrapCmdShim preserves static extraArgs and falls back safely for NODE_PA
       '@SETLOCAL\r\n@SET "NODE_PATH=%~dp0\\..\\node_modules"\r\n"%~dp0\\..\\cli.mjs" %*\r\n# cmd-shim-target=../cli.mjs\r\n',
     );
     assert.equal(unwrapCmdShim(pnpmShim), null);
+
+    const pnpmIfShim = join(binDir, 'pnpm-if.cmd');
+    writeFileSync(
+      pnpmIfShim,
+      '@SETLOCAL\r\nIF NOT DEFINED NODE_PATH (SET "NODE_PATH=%dp0%\\node_modules")\r\n"%~dp0\\..\\cli.mjs" %*\r\n',
+    );
+    assert.equal(unwrapCmdShim(pnpmIfShim), null);
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
@@ -179,7 +186,9 @@ test('real cmd.exe execution of .cmd fallback prevents RCE and preserves metacha
       'a&b|c^d%USERNAME%!x!',
       'a<b',
       'trailing\\',
+      '',
       '""',
+      'a;b,c=d',
       'foo "bar" baz',
     ];
     for (const payload of payloads) {

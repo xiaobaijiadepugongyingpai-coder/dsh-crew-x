@@ -167,9 +167,10 @@ export function unwrapCmdShim(cmdPath) {
     return null;
   }
   if (text.includes('\u0000')) return null; // binary, not a shim
-  // pnpm-style shims mutate NODE_PATH for dependency resolution; unwrapping to
-  // bare node.exe would silently drop it, so fall back to cmd.exe instead.
-  if (/^\s*@?\s*set\s+"?NODE_PATH=/im.test(text)) return null;
+  // pnpm-style shims mutate NODE_PATH for dependency resolution (standalone or
+  // inside `IF ... (SET "NODE_PATH=...")`); unwrapping to bare node.exe would
+  // silently drop it, so fall back to cmd.exe instead.
+  if (/(?:^|[(&\s])@?\s*set\s+"?NODE_PATH=/im.test(text)) return null;
   const shimDir = dirname(resolve(file));
 
   /** Resolve one captured target; `%~dp0`/`%dp0%` means "next to the shim". */

@@ -96,12 +96,25 @@ test('M-31: downloadGeneratedImage enforces scheme, size cap, and timeout', asyn
   const { downloadGeneratedImage } = multimodal.__customCommandInternals;
   await assert.rejects(() => downloadGeneratedImage('file:///etc/passwd'), /http\/https/i);
   await assert.rejects(() => downloadGeneratedImage('data:image/png;base64,AA=='), /http\/https/i);
+  await assert.rejects(() => downloadGeneratedImage('http://169.254.169.254/latest/meta-data/'), /link-local|metadata/i);
   await assert.rejects(() => downloadGeneratedImage('not a url'), /Invalid/i);
 
   const server = http.createServer((req, res) => {
     if (req.url === '/ok') {
       res.writeHead(200, { 'content-type': 'image/png' });
       res.end(Buffer.from('PNG-DATA'));
+    } else if (req.url === '/redir-ok') {
+      res.writeHead(302, { location: '/ok' });
+      res.end();
+    } else if (req.url === '/redir-file') {
+      res.writeHead(302, { location: 'file:///etc/passwd' });
+      res.end();
+    } else if (req.url === '/redir-meta') {
+      res.writeHead(302, { location: 'http://169.254.169.254/latest/meta-data/' });
+      res.end();
+    } else if (req.url === '/redir-loop') {
+      res.writeHead(302, { location: '/redir-loop' });
+      res.end();
     } else if (req.url === '/big-header') {
       res.writeHead(200, { 'content-length': '1024' });
       res.end(Buffer.alloc(1024));
@@ -122,6 +135,11 @@ test('M-31: downloadGeneratedImage enforces scheme, size cap, and timeout', asyn
     const base = `http://127.0.0.1:${port}`;
     const okBuf = await downloadGeneratedImage(`${base}/ok`, { maxBytes: 100, timeoutMs: 2_000 });
     assert.equal(okBuf.toString(), 'PNG-DATA');
+    const redirBuf = await downloadGeneratedImage(`${base}/redir-ok`, { maxBytes: 100, timeoutMs: 2_000 });
+    assert.equal(redirBuf.toString(), 'PNG-DATA');
+    await assert.rejects(() => downloadGeneratedImage(`${base}/redir-file`, { maxBytes: 100, timeoutMs: 2_000 }), /http\/https/i);
+    await assert.rejects(() => downloadGeneratedImage(`${base}/redir-meta`, { maxBytes: 100, timeoutMs: 2_000 }), /link-local|metadata/i);
+    await assert.rejects(() => downloadGeneratedImage(`${base}/redir-loop`, { maxBytes: 100, timeoutMs: 2_000 }), /redirects/i);
     await assert.rejects(() => downloadGeneratedImage(`${base}/big-header`, { maxBytes: 100, timeoutMs: 2_000 }), /large|cap/i);
     await assert.rejects(() => downloadGeneratedImage(`${base}/big-stream`, { maxBytes: 100, timeoutMs: 2_000 }), /cap/i);
     await assert.rejects(() => downloadGeneratedImage(`${base}/slow`, { maxBytes: 100, timeoutMs: 80 }), /timed out/i);

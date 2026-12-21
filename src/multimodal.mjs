@@ -46,18 +46,18 @@ const NATIVE_VISION_PROVIDER_IDS = new Set(['native', 'deepseek-native']);
  * the bridge keeps its import-clean, standalone discipline). Plain KEY=VALUE
  * lines only; a missing file yields {}.
  */
-/** @type {{ path: string, mtimeMs: number, values: Record<string, string> } | null} */
+/** @type {{ path: string, mtimeMs: number, size: number, values: Record<string, string> } | null} */
 let dotEnvCache = null;
 function loadDotEnv() {
   const envPath = join(configDir(), '.env');
-  let mtimeMs;
+  let st;
   try {
-    mtimeMs = statSync(envPath).mtimeMs;
+    st = statSync(envPath);
   } catch {
     dotEnvCache = null;
     return {};
   }
-  if (dotEnvCache && dotEnvCache.path === envPath && dotEnvCache.mtimeMs === mtimeMs) {
+  if (dotEnvCache && dotEnvCache.path === envPath && dotEnvCache.mtimeMs === st.mtimeMs && dotEnvCache.size === st.size) {
     return dotEnvCache.values;
   }
   /** @type {Record<string, string>} */
@@ -68,7 +68,7 @@ function loadDotEnv() {
       if (m && m[2]) values[m[1]] = m[2];
     }
   } catch {}
-  dotEnvCache = { path: envPath, mtimeMs, values };
+  dotEnvCache = { path: envPath, mtimeMs: st.mtimeMs, size: st.size, values };
   return values;
 }
 
@@ -396,20 +396,53 @@ async function describeViaNative(imagePath, question) {
   return text.trim();
 }
 
-async function downloadGeneratedImage(rawUrl, { timeoutMs = IMAGE_DOWNLOAD_TIMEOUT_MS, maxBytes = MAX_IMAGE_DOWNLOAD_BYTES } = {}) {
+const MAX_IMAGE_DOWNLOAD_REDIRECTS = 5;
+
+function validateImageDownloadUrl(rawUrl, baseHref) {
   let parsed;
   try {
-    parsed = new URL(String(rawUrl));
+    parsed = baseHref ? new URL(String(rawUrl), baseHref) : new URL(String(rawUrl));
   } catch {
     throw new Error(tr(`生成图 URL 无效: ${rawUrl}`, `Invalid generated image URL: ${rawUrl}`));
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error(tr(`拒绝非 http/https 生成图 URL: ${parsed.protocol}`, `Refusing non-http/https generated image URL: ${parsed.protocol}`));
   }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    host === '0.0.0.0' || host === '::'
+    || host === 'metadata.google.internal' || host === 'metadata.goog'
+    || host === 'fd00:ec2::254'
+    || /^169\.254\./.test(host)
+    || /^fe[89ab][0-9a-f]:/i.test(host)
+  ) {
+    throw new Error(tr(`拒绝访问元数据/链路本地地址: ${host}`, `Refusing link-local/metadata image URL host: ${host}`));
+  }
+  return parsed;
+}
+
+async function downloadGeneratedImage(rawUrl, { timeoutMs = IMAGE_DOWNLOAD_TIMEOUT_MS, maxBytes = MAX_IMAGE_DOWNLOAD_BYTES } = {}) {
+  let current = validateImageDownloadUrl(rawUrl);
   const ctl = new AbortController();
   const t = setTimeout(() => ctl.abort(), timeoutMs);
   try {
-    const r = await fetch(parsed.href, { signal: ctl.signal });
+    let r;
+    for (let redirects = 0; ; redirects += 1) {
+      r = await fetch(current.href, { signal: ctl.signal, redirect: 'manual' });
+      if (r.status >= 300 && r.status < 400) {
+        const loc = r.headers.get('location');
+        try { await r.body?.cancel?.(); } catch {}
+        if (!loc) {
+          throw new Error(tr(`下载生成图重定向缺少 Location: HTTP ${r.status}`, `Generated image redirect missing Location: HTTP ${r.status}`));
+        }
+        if (redirects >= MAX_IMAGE_DOWNLOAD_REDIRECTS) {
+          throw new Error(tr(`下载生成图重定向次数过多 (>${MAX_IMAGE_DOWNLOAD_REDIRECTS})`, `Too many redirects downloading generated image (>${MAX_IMAGE_DOWNLOAD_REDIRECTS})`));
+        }
+        current = validateImageDownloadUrl(loc, current.href);
+        continue;
+      }
+      break;
+    }
     if (!r.ok) throw new Error(tr(`下载生成图失败: HTTP ${r.status}`, `Failed to download the generated image: HTTP ${r.status}`));
     const declared = Number(r.headers.get('content-length'));
     if (Number.isFinite(declared) && declared > maxBytes) {

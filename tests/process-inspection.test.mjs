@@ -199,7 +199,9 @@ test('isWorkerCommand rejects workspace-path false positives, PowerShell abbrevi
   assert.equal(isWorkerCommand('powershell.exe "user-task -File agy.ps1 --output-format stream-json"'), false);
   // 5. Genuine win-spawn cmd.exe /d /s /c fallback workers are accepted; non-workers rejected.
   assert.equal(isWorkerCommand('cmd.exe /d /s /c ""C:\\bin\\agy.cmd" --print hi --output-format stream-json"'), true);
+  assert.equal(isWorkerCommand('cmd.exe /d /s /c ""C:\\bin\\agy.cmd" ^^^"--print^^^" ^^^"hi^^^" ^^^"--output-format^^^" ^^^"stream-json^^^""'), true);
   assert.equal(isWorkerCommand('cmd.exe /d /s /c ""C:\\bin\\grok.cmd" -p hi --output-format streaming-messages-json"'), true);
+  assert.equal(isWorkerCommand('cmd.exe /d /s /c ""C:\\bin\\grok.cmd" ^^^"-p^^^" ^^^"hi^^^" ^^^"--output-format^^^" ^^^"streaming-messages-json^^^""'), true);
   assert.equal(isWorkerCommand('cmd.exe /d /s /c "echo agy.cmd --output-format stream-json"'), false);
   assert.equal(isWorkerCommand('cmd.exe /k ""C:\\bin\\agy.cmd" --print hi --output-format stream-json"'), false);
 });
@@ -244,7 +246,7 @@ test('parsePid accepts only positive safe integers or digit-only base-10 strings
   assert.equal(parsePid(1), 1);
   assert.equal(parsePid(4242), 4242);
   assert.equal(parsePid('4242'), 4242);
-  for (const bad of [true, false, [42], '1e2', '0x10', '+42', ' 42 ', 1.5, 0, -1, 0x80000000, '', null, undefined, {}, Number.MAX_SAFE_INTEGER]) {
+  for (const bad of [true, false, [42], '1e2', '0x10', '+42', ' 42 ', '42\n', 1.5, 0, -1, 0x80000000, '', null, undefined, {}, Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER + 1]) {
     assert.equal(parsePid(bad), null, `expected parsePid(${JSON.stringify(bad)}) to be null`);
   }
 });
