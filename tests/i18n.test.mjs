@@ -6,8 +6,16 @@ beforeEach(() => {
   i18n.setLang('en');
 });
 
-test('dead getLang export is removed (L-25)', () => {
-  assert.equal('getLang' in i18n, false);
+test('getLang returns active validated locale and tracks setLang/withLang', () => {
+  assert.equal(typeof i18n.getLang, 'function');
+  assert.equal(i18n.getLang(), 'en');
+  i18n.setLang('zh');
+  assert.equal(i18n.getLang(), 'zh');
+  i18n.setLang('invalid');
+  assert.equal(i18n.getLang(), 'zh');
+  const seenInside = i18n.withLang('en', () => i18n.getLang());
+  assert.equal(seenInside, 'en');
+  assert.equal(i18n.getLang(), 'zh');
 });
 
 test('setLang validates supported locales and ignores invalid input', () => {

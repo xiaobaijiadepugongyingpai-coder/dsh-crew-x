@@ -11,6 +11,15 @@ const SUPPORTED_LANGS = new Set(['en', 'zh']);
 let LANG = 'en';
 
 /**
+ * Return the active server-side locale ('en' | 'zh').
+ * Used by cache keys (e.g. multimodal model-list cache) to stay locale-aware.
+ * @returns {'en' | 'zh'}
+ */
+export function getLang() {
+  return /** @type {'en' | 'zh'} */ (LANG);
+}
+
+/**
  * Validate and set the default server-side locale ('en' | 'zh').
  * Unsupported values leave the active locale unchanged.
  * @param {unknown} lang
