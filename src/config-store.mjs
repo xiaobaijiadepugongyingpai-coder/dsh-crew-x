@@ -37,11 +37,6 @@ export function readJson(file, fallback) {
   }
 }
 
-export function writeJson(file, data) {
-  mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(file, JSON.stringify(data, null, 2) + '\n');
-}
-
 export function readText(file) {
   try {
     return readFileSync(file, 'utf8');
@@ -147,12 +142,30 @@ export const GLOBAL_CONFIG_DEFAULTS = {
 /** @returns {GlobalConfig} */
 export function readGlobalConfig() {
   const raw = readJson(getGlobalConfigFile(), {});
-  const parsed = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
-  const merged = { ...GLOBAL_CONFIG_DEFAULTS, ...parsed };
-  // v0.6.0 retired standalone execution: a legacy config.json still on disk
-  // with mode: 'standalone' is normalized to 'auto' so old installs keep working.
-  if (String(merged.mode) === 'standalone') merged.mode = 'auto';
-  merged.custom_tiers = normalizeCustomTiers(merged.custom_tiers);
+  const parsed = isPlainObject(raw) ? raw : {};
+  /** @type {GlobalConfig} */
+  const merged = { ...GLOBAL_CONFIG_DEFAULTS };
+  for (const key of Object.keys(GLOBAL_CONFIG_DEFAULTS)) {
+    if (!Object.hasOwn(parsed, key)) continue;
+    const rawValue = parsed[key];
+    if (key === 'mode') {
+      // v0.6.0 retired standalone execution: a legacy config.json still on disk
+      // with mode: 'standalone' is normalized to 'auto' so old installs keep working.
+      if (String(rawValue) === 'standalone') {
+        merged.mode = 'auto';
+        continue;
+      }
+    }
+    if (key === 'custom_tiers') {
+      merged.custom_tiers = normalizeCustomTiers(rawValue);
+      continue;
+    }
+    try {
+      merged[key] = validateConfigValue(key, rawValue);
+    } catch {
+      merged[key] = GLOBAL_CONFIG_DEFAULTS[key];
+    }
+  }
   return merged;
 }
 
@@ -188,6 +201,130 @@ function assertBoolean(key, value) {
 function assertStringNoControl(key, value) {
   if (typeof value !== 'string' || CONTROL_CHARS_RE.test(value)) {
     throw invalid(`${key} must be a string without control characters`);
+  }
+}
+
+function isStrictLoopbackIpv4(host) {
+  const m = /^127\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})$/.exec(host);
+  if (!m) return false;
+  return Number(m[1]) <= 255 && Number(m[2]) <= 255 && Number(m[3]) <= 255;
+}
+
+/**
+ * Validate that a non-empty `hub_url` is a credential-free loopback http(s) URL.
+ * Allows `localhost`, strict `127.x.x.x`, and `[::1]`; rejects credentials
+ * (including empty `@`), wildcard bind hosts (`0.0.0.0`, `[::]`), numeric/hex
+ * host encodings, and any non-loopback hostname.
+ * @param {string} value
+ * @returns {boolean}
+ */
+function isValidLoopbackHubUrl(value) {
+  if (value !== value.trim()) return false;
+  const protoMatch = /^https?:\/\//i.exec(value);
+  if (!protoMatch) return false;
+  const rest = value.slice(protoMatch[0].length);
+  const authority = rest.split(/[/\\?#]/, 1)[0];
+  if (!authority || /[\s@\\]/.test(authority)) return false;
+
+  // Reject encoded/non-canonical IP hosts by checking the raw authority host.
+  let rawHost;
+  if (authority.startsWith('[')) {
+    const closeIdx = authority.indexOf(']');
+    if (closeIdx === -1) return false;
+    rawHost = authority.slice(0, closeIdx + 1).toLowerCase();
+    const afterBracket = authority.slice(closeIdx + 1);
+    if (afterBracket !== '' && !/^:\d+$/.test(afterBracket)) return false;
+  } else {
+    const hostPortMatch = /^([^:]+)(?::(\d+))?$/.exec(authority);
+    if (!hostPortMatch) return false;
+    rawHost = hostPortMatch[1].toLowerCase();
+  }
+  if (rawHost !== 'localhost' && rawHost !== '[::1]' && !isStrictLoopbackIpv4(rawHost)) {
+    return false;
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  if (parsed.username !== '' || parsed.password !== '') return false;
+  const host = parsed.hostname.toLowerCase();
+  return host === 'localhost' || host === '[::1]' || isStrictLoopbackIpv4(host);
+}
+
+/**
+ * Validate a single `custom_providers` entry deeply enough that bad field types
+ * (e.g. non-array `models`) can never crash multimodal or panel callers.
+ * Empty optional fields remain allowed for partial entries.
+ * @param {unknown} entry
+ * @param {number} index
+ */
+function validateCustomProvider(entry, index) {
+  if (!isPlainObject(entry)) throw invalid(`custom_providers[${index}] must be an object`);
+  const obj = /** @type {Record<string, unknown>} */ (entry);
+  for (const key of ['id', 'name', 'base_url', 'api_key', 'imagegen_model']) {
+    if (obj[key] !== undefined) {
+      assertStringNoControl(`custom_providers[${index}].${key}`, obj[key]);
+    }
+  }
+  if (obj.type !== undefined) {
+    assertEnum(`custom_providers[${index}].type`, obj.type, ['api', 'cli']);
+  }
+  if (obj.models !== undefined) {
+    if (!Array.isArray(obj.models)) {
+      throw invalid(`custom_providers[${index}].models must be an array`);
+    }
+    for (let j = 0; j < obj.models.length; j += 1) {
+      const m = obj.models[j];
+      if (typeof m === 'string') {
+        if (CONTROL_CHARS_RE.test(m)) {
+          throw invalid(`custom_providers[${index}].models[${j}] must not contain control characters`);
+        }
+      } else if (isPlainObject(m)) {
+        const mo = /** @type {Record<string, unknown>} */ (m);
+        const hasId = typeof mo.id === 'string' && mo.id.trim() !== '';
+        const hasModel = typeof mo.model === 'string' && mo.model.trim() !== '';
+        if (!hasId && !hasModel) {
+          throw invalid(`custom_providers[${index}].models[${j}] must have a non-empty string id or model`);
+        }
+        if (mo.id !== undefined) assertStringNoControl(`custom_providers[${index}].models[${j}].id`, mo.id);
+        if (mo.model !== undefined) assertStringNoControl(`custom_providers[${index}].models[${j}].model`, mo.model);
+        if (mo.name !== undefined) assertStringNoControl(`custom_providers[${index}].models[${j}].name`, mo.name);
+      } else {
+        throw invalid(`custom_providers[${index}].models[${j}] must be a string or object`);
+      }
+    }
+  }
+  for (const cmdKey of ['vision_command', 'imagegen_command']) {
+    const cmd = obj[cmdKey];
+    if (cmd === undefined) continue;
+    if (typeof cmd === 'string') {
+      if (CONTROL_CHARS_RE.test(cmd)) {
+        throw invalid(`custom_providers[${index}].${cmdKey} must not contain control characters`);
+      }
+    } else if (Array.isArray(cmd) && cmd.length > 0 && cmd.every((part) => typeof part === 'string' && !CONTROL_CHARS_RE.test(part))) {
+      // Valid argv[] form
+    } else {
+      throw invalid(`custom_providers[${index}].${cmdKey} must be a string or non-empty string array without control characters`);
+    }
+  }
+  if (obj.capabilities !== undefined) {
+    if (Array.isArray(obj.capabilities)) {
+      if (obj.capabilities.some((c) => typeof c !== 'string' || CONTROL_CHARS_RE.test(c))) {
+        throw invalid(`custom_providers[${index}].capabilities must be an array of strings without control characters`);
+      }
+    } else if (isPlainObject(obj.capabilities)) {
+      for (const [ck, cv] of Object.entries(obj.capabilities)) {
+        if (CONTROL_CHARS_RE.test(ck) || typeof cv !== 'boolean') {
+          throw invalid(`custom_providers[${index}].capabilities[${JSON.stringify(ck)}] must be a boolean`);
+        }
+      }
+    } else {
+      throw invalid(`custom_providers[${index}].capabilities must be an array of strings or a boolean map`);
+    }
   }
 }
 
@@ -264,23 +401,15 @@ function validateConfigValue(key, value) {
       return value;
     case 'hub_url': {
       assertStringNoControl(key, value);
-      if (value !== '') {
-        let parsed;
-        try {
-          parsed = new URL(value);
-        } catch {
-          throw invalid('hub_url must be empty or a valid http(s) URL');
-        }
-        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-          throw invalid('hub_url must be empty or a valid http(s) URL');
-        }
+      if (value !== '' && !isValidLoopbackHubUrl(/** @type {string} */ (value))) {
+        throw invalid('hub_url must be empty or a credential-free loopback http(s) URL (127.x.x.x, localhost, or [::1])');
       }
       return value;
     }
     case 'custom_providers': {
       if (!Array.isArray(value)) throw invalid('custom_providers must be an array');
       for (let i = 0; i < value.length; i += 1) {
-        if (!isPlainObject(value[i])) throw invalid(`custom_providers[${i}] must be an object`);
+        validateCustomProvider(value[i], i);
       }
       return value;
     }
@@ -324,7 +453,7 @@ let tempFileCounter = 0;
  * @param {string} target
  * @param {string} data
  */
-function writeFileAtomicSync(target, data) {
+export function writeFileAtomicSync(target, data) {
   const dir = dirname(target);
   mkdirSync(dir, { recursive: true });
   tempFileCounter += 1;
@@ -332,15 +461,14 @@ function writeFileAtomicSync(target, data) {
     dir,
     `.${basename(target)}.${process.pid}.${Date.now()}.${tempFileCounter}.tmp`,
   );
-  let created = false;
+  let renamed = false;
   try {
     writeFileSync(tempFile, data, { encoding: 'utf8', flag: 'wx' });
-    created = true;
     const retryDelaysMs = [10, 20, 40, 80, 160];
     for (let attempt = 0; ; attempt += 1) {
       try {
         renameSync(tempFile, target);
-        created = false;
+        renamed = true;
         return;
       } catch (err) {
         const code = err?.code;
@@ -350,7 +478,9 @@ function writeFileAtomicSync(target, data) {
       }
     }
   } finally {
-    if (created) {
+    // Always attempt cleanup if rename did not succeed — writeFileSync may have
+    // created a partial temp file before throwing (e.g. ENOSPC / disk full).
+    if (!renamed) {
       try { unlinkSync(tempFile); } catch { /* best-effort cleanup */ }
     }
   }

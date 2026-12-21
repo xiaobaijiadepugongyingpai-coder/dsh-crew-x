@@ -1,11 +1,24 @@
 // @ts-check
 // Antigravity (agy) installer and permission rules (Realm-isolated).
 
-import { existsSync, mkdirSync, readFileSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, rmdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { migrateLegacyConfigDir, readJson } from '../config-store.mjs';
-import { backup, cleanupLegacyAgents, LEGACY_MCP_TOOLS, ROOT } from './shared.mjs';
+import * as staticShared from './shared.mjs';
+
+const _q = new URL(import.meta.url).search;
+/** @type {typeof staticShared} */
+const _shared = _q ? await import(`./shared.mjs${_q}`) : staticShared;
+const {
+  backup,
+  cleanupLegacyAgents,
+  isPlainJsonObject,
+  LEGACY_MCP_TOOLS,
+  readJsonObjectStrict,
+  ROOT,
+  writeFileAtomicSync,
+} = _shared;
 
 // ---------- agy (Antigravity CLI) ----------
 export const AGY_MCP_TIMEOUT_SECONDS = 7200;
@@ -142,20 +155,28 @@ export function formatAgyDesktopPermissionsText(opts = {}) {
 }
 
 export function agyStatus({ home = homedir() } = {}) {
-  const agyMcp = readJson(join(home, '.gemini', 'config', 'mcp_config.json'), {});
-  const agyInstalled = !!(agyMcp.mcpServers && agyMcp.mcpServers['dsh-crew'])
+  const rawMcp = readJson(join(home, '.gemini', 'config', 'mcp_config.json'), {});
+  const agyMcp = isPlainJsonObject(rawMcp) ? rawMcp : {};
+  const agyInstalled = !!(isPlainJsonObject(agyMcp.mcpServers) && agyMcp.mcpServers['dsh-crew'])
     || existsSync(join(home, '.gemini', 'config', 'skills', 'dsh-playbook', 'SKILL.md'));
-  const agySettings = readJson(join(home, '.gemini', 'antigravity-cli', 'settings.json'), {});
-  const agyAllow = Array.isArray(agySettings.permissions?.allow) ? agySettings.permissions.allow : [];
+  const rawSettings = readJson(join(home, '.gemini', 'antigravity-cli', 'settings.json'), {});
+  const agySettings = isPlainJsonObject(rawSettings) ? rawSettings : {};
+  const agyAllow = isPlainJsonObject(agySettings.permissions) && Array.isArray(agySettings.permissions.allow)
+    ? agySettings.permissions.allow
+    : [];
   const agySafeAllowed = AGY_SAFE_PERMISSION_RULES.every((r) => agyAllow.includes(r));
   const agyDispatchAllowed = AGY_DISPATCH_PERMISSION_RULES.every((r) => agyAllow.includes(r));
   const agyDshRules = agyAllow.filter(isDshCrewAgyPermissionRule);
   // A pre-v0.3.0 install left rules for tools that no longer exist. Report them
   // so the panel can offer the migration instead of silently showing "custom".
   const agyLegacyRules = agyAllow.filter(isLegacyDshCrewAgyPermissionRule);
-  const agyPermMode = agySafeAllowed && agyDispatchAllowed ? 'all'
-    : agySafeAllowed ? 'safe'
-    : agyDispatchAllowed ? 'dispatch'
+  // Match exact rule sets so 4 safe + 1 dispatch (or extra/legacy rules) is
+  // accurately reported as 'custom' rather than 'safe' (M-33).
+  const ruleSet = new Set(agyDshRules.map((r) => r.trim()));
+  const matchesExact = (expected) => ruleSet.size === expected.length && expected.every((r) => ruleSet.has(r));
+  const agyPermMode = matchesExact(AGY_ALL_PERMISSION_RULES) ? 'all'
+    : matchesExact(AGY_SAFE_PERMISSION_RULES) ? 'safe'
+    : matchesExact(AGY_DISPATCH_PERMISSION_RULES) ? 'dispatch'
     : agyDshRules.length > 0 ? 'custom'
     : 'none';
   return {
@@ -174,8 +195,19 @@ export function agyStatus({ home = homedir() } = {}) {
 /** @param {Record<string, any>} [opts] */
 export function installAgy(opts = {}) {
   const { home = homedir() } = opts ?? {};
-  migrateLegacyConfigDir({ home });
   const permInfo = describeAgyPermissions(opts);
+
+  // Parse both JSON files strictly BEFORE making backups or modifying anything
+  // so malformed JSON or non-object roots are never silently overwritten (M-27).
+  const mcpFile = join(home, '.gemini', 'config', 'mcp_config.json');
+  const agySettingsFile = join(home, '.gemini', 'antigravity-cli', 'settings.json');
+  const cfg = /** @type {Record<string, any>} */ (readJsonObjectStrict(mcpFile, {}));
+  const agySettingsExisted = existsSync(agySettingsFile);
+  const rawAgySettings = agySettingsExisted
+    ? /** @type {Record<string, any>} */ (readJsonObjectStrict(agySettingsFile, {}))
+    : {};
+
+  migrateLegacyConfigDir({ home });
   const actions = [];
   const serverPath = join(ROOT, 'lib', 'server.mjs');
   if (!existsSync(serverPath)) {
@@ -183,14 +215,14 @@ export function installAgy(opts = {}) {
   }
 
   // 1. MCP server entry (idempotent; existing entry is replaced).
-  const mcpFile = join(home, '.gemini', 'config', 'mcp_config.json');
   mkdirSync(dirname(mcpFile), { recursive: true });
   const bak = backup(mcpFile);
   if (bak) actions.push(`backup: ${bak}`);
-  const cfg = readJson(mcpFile, {});
-  cfg.mcpServers = cfg.mcpServers ?? {};
+  cfg.mcpServers = isPlainJsonObject(cfg.mcpServers) ? cfg.mcpServers : {};
   const requestedTimeout = opts?.timeoutSeconds;
-  const existingTimeout = cfg.mcpServers['dsh-crew']?.timeoutSeconds;
+  const existingTimeout = isPlainJsonObject(cfg.mcpServers['dsh-crew'])
+    ? cfg.mcpServers['dsh-crew'].timeoutSeconds
+    : undefined;
   const validTimeout = (value) => Number.isInteger(value) && value !== 0;
   const timeoutSeconds = validTimeout(requestedTimeout)
     ? requestedTimeout
@@ -198,7 +230,7 @@ export function installAgy(opts = {}) {
       ? existingTimeout
       : AGY_MCP_TIMEOUT_SECONDS;
   cfg.mcpServers['dsh-crew'] = { command: 'node', args: [serverPath], disabled: false, timeoutSeconds };
-  writeFileSync(mcpFile, JSON.stringify(cfg, null, 2) + '\n');
+  writeFileAtomicSync(mcpFile, JSON.stringify(cfg, null, 2) + '\n');
   actions.push(`mcp: registered dsh-crew (node ${serverPath}) in ${mcpFile}`);
 
   // 2. Clean up legacy ds-flash / ds-pro agent definitions from older versions.
@@ -216,15 +248,14 @@ export function installAgy(opts = {}) {
       const renderedWatchPath = watchPath.includes(' ') ? `"${watchPath}"` : watchPath;
       skill = skill.replaceAll('<repo>/scripts/dsh-watch.mjs', () => renderedWatchPath);
     }
-    writeFileSync(dest, skill);
+    writeFileAtomicSync(dest, skill);
     actions.push(`skill: ${dest}`);
   }
 
   // 4. Antigravity CLI permissions allowlist (~/.gemini/antigravity-cli/settings.json).
-  const agySettingsFile = join(home, '.gemini', 'antigravity-cli', 'settings.json');
-  const agySettingsExisted = existsSync(agySettingsFile);
-  const rawAgySettings = agySettingsExisted ? readJson(agySettingsFile, null) : {};
-  const existingAllow = Array.isArray(rawAgySettings?.permissions?.allow) ? rawAgySettings.permissions.allow : [];
+  const existingAllow = isPlainJsonObject(rawAgySettings.permissions) && Array.isArray(rawAgySettings.permissions.allow)
+    ? rawAgySettings.permissions.allow
+    : [];
   const hadDshCrewRules = existingAllow.some(isDshCrewAgyPermissionRule);
   // v0.3.0 smooth upgrade: report how many dead pre-merge rules are being swept
   // so the user (and the panel's action log) can see the migration happened.
@@ -234,12 +265,12 @@ export function installAgy(opts = {}) {
     : '';
 
   if (permInfo.rules.length === 0) {
-    if (agySettingsExisted && rawAgySettings && hadDshCrewRules) {
+    if (agySettingsExisted && hadDshCrewRules) {
       const b = backup(agySettingsFile);
       if (b) actions.push(`backup: ${b}`);
       const kept = existingAllow.filter((r) => !isDshCrewAgyPermissionRule(r));
       rawAgySettings.permissions = { ...rawAgySettings.permissions, allow: kept };
-      writeFileSync(agySettingsFile, JSON.stringify(rawAgySettings, null, 2) + '\n');
+      writeFileAtomicSync(agySettingsFile, JSON.stringify(rawAgySettings, null, 2) + '\n');
       actions.push(`permissions: removed dsh-crew rules from ${agySettingsFile}${staleNote}`);
     } else {
       actions.push(`permissions: skipped (${permInfo.mode}; ${agySettingsFile} unchanged)`);
@@ -248,10 +279,8 @@ export function installAgy(opts = {}) {
     mkdirSync(dirname(agySettingsFile), { recursive: true });
     const b = backup(agySettingsFile);
     if (b) actions.push(`backup: ${b}`);
-    const nextSettings = (rawAgySettings && typeof rawAgySettings === 'object' && !Array.isArray(rawAgySettings))
-      ? rawAgySettings
-      : {};
-    const nextPerms = (nextSettings.permissions && typeof nextSettings.permissions === 'object' && !Array.isArray(nextSettings.permissions))
+    const nextSettings = rawAgySettings;
+    const nextPerms = isPlainJsonObject(nextSettings.permissions)
       ? { ...nextSettings.permissions }
       : {};
     const preserved = Array.isArray(nextPerms.allow)
@@ -259,7 +288,7 @@ export function installAgy(opts = {}) {
       : [];
     nextPerms.allow = [...preserved, ...permInfo.rules];
     nextSettings.permissions = nextPerms;
-    writeFileSync(agySettingsFile, JSON.stringify(nextSettings, null, 2) + '\n');
+    writeFileAtomicSync(agySettingsFile, JSON.stringify(nextSettings, null, 2) + '\n');
     actions.push(`permissions: ${permInfo.mode} (${permInfo.rules.length} dsh-crew rules) in ${agySettingsFile}${staleNote}`);
   }
 
@@ -273,25 +302,25 @@ export function installAgy(opts = {}) {
 
 /** @param {Record<string, any>} [options] */
 export function uninstallAgy({ home = homedir() } = {}) {
-  const actions = [];
-
   const mcpFile = join(home, '.gemini', 'config', 'mcp_config.json');
-  const cfg = readJson(mcpFile, null);
-  if (cfg && cfg.mcpServers && cfg.mcpServers['dsh-crew']) {
+  const agySettingsFile = join(home, '.gemini', 'antigravity-cli', 'settings.json');
+  const cfg = readJsonObjectStrict(mcpFile, null);
+  const agySettings = readJsonObjectStrict(agySettingsFile, null);
+
+  const actions = [];
+  if (cfg && isPlainJsonObject(cfg.mcpServers) && cfg.mcpServers['dsh-crew']) {
     backup(mcpFile);
     delete cfg.mcpServers['dsh-crew'];
-    writeFileSync(mcpFile, JSON.stringify(cfg, null, 2) + '\n');
+    writeFileAtomicSync(mcpFile, JSON.stringify(cfg, null, 2) + '\n');
     actions.push(`mcp: removed dsh-crew from ${mcpFile} (backup kept)`);
   }
 
-  const agySettingsFile = join(home, '.gemini', 'antigravity-cli', 'settings.json');
-  const agySettings = readJson(agySettingsFile, null);
-  if (agySettings && Array.isArray(agySettings.permissions?.allow)) {
+  if (agySettings && isPlainJsonObject(agySettings.permissions) && Array.isArray(agySettings.permissions.allow)) {
     const filtered = agySettings.permissions.allow.filter((r) => !isDshCrewAgyPermissionRule(r));
     if (filtered.length !== agySettings.permissions.allow.length) {
       backup(agySettingsFile);
       agySettings.permissions.allow = filtered;
-      writeFileSync(agySettingsFile, JSON.stringify(agySettings, null, 2) + '\n');
+      writeFileAtomicSync(agySettingsFile, JSON.stringify(agySettings, null, 2) + '\n');
       actions.push(`permissions: removed dsh-crew rules from ${agySettingsFile} (backup kept)`);
     }
   }

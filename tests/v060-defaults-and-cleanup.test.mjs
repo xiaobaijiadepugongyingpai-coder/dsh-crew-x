@@ -163,11 +163,13 @@ test('status detection uses MCP config / Playbook rather than legacy ds-flash ag
     assert.equal(installStatus({ home }).codex.installed, false);
     assert.equal(installStatus({ home }).grok.installed, false);
 
-    // Playbook / MCP presence reports installed = true.
+    // Playbook / MCP presence reports installed = true (Codex requires BOTH prompts and MCP).
     mkdirSync(join(home, '.gemini', 'config', 'skills', 'dsh-playbook'), { recursive: true });
     writeFileSync(join(home, '.gemini', 'config', 'skills', 'dsh-playbook', 'SKILL.md'), '# pb\n');
     mkdirSync(join(home, '.codex', 'prompts'), { recursive: true });
     writeFileSync(join(home, '.codex', 'prompts', 'dsh-playbook.md'), '# pb\n');
+    assert.equal(installStatus({ home }).codex.installed, false);
+    writeFileSync(join(home, '.codex', 'config.toml'), '[mcp_servers.dsh-crew]\ncommand = "node"\nargs = ["server.mjs"]\ntool_timeout_sec = 7200\n');
     mkdirSync(join(home, '.grok', 'commands'), { recursive: true });
     writeFileSync(join(home, '.grok', 'commands', 'dsh-playbook.md'), '# pb\n');
 

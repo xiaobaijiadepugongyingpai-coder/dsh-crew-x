@@ -106,12 +106,15 @@ test('installGrok writes a config.toml that parses', { skip: NO_TOML_PARSER }, (
   assert.match(server.args[0], /server\.mjs$/);
 });
 
-test('installCodex writes prompts only and cleans up legacy ds-flash/ds-pro roles', () => {
+test('installCodex registers [mcp_servers.dsh-crew] with tool_timeout_sec = 7200, writes prompts, and cleans up legacy roles (H-12)', { skip: NO_TOML_PARSER }, () => {
   const legacyDir = join(home, '.codex', 'agents');
   mkdirSync(legacyDir, { recursive: true });
   writeFileSync(join(legacyDir, 'ds-flash.toml'), 'name = "ds-flash"\n');
   writeFileSync(join(legacyDir, 'ds-pro.toml'), 'name = "ds-pro"\n');
   writeFileSync(join(legacyDir, 'custom-user-agent.toml'), 'name = "custom"\n');
+
+  const cfgFile = join(home, '.codex', 'config.toml');
+  writeFileSync(cfgFile, 'model = "o3"\n');
 
   const result = install.installCodex({ home });
   assert.equal(result.ok, true);
@@ -119,10 +122,47 @@ test('installCodex writes prompts only and cleans up legacy ds-flash/ds-pro role
   assert.equal(existsSync(join(legacyDir, 'ds-flash.toml')), false);
   assert.equal(existsSync(join(legacyDir, 'ds-pro.toml')), false);
   assert.equal(existsSync(join(legacyDir, 'custom-user-agent.toml')), true);
-  assert.equal(install.installStatus({ home }).codex.installed, true);
+
+  const parsed = parseToml(readFileSync(cfgFile, 'utf8'));
+  assert.ok(parsed.ok, parsed.error);
+  assert.equal(parsed.value.model, 'o3');
+  const server = parsed.value.mcp_servers['dsh-crew'];
+  assert.equal(server.command, 'node');
+  assert.match(server.args[0], /server\.mjs$/);
+  assert.equal(server.tool_timeout_sec, 7200);
+
+  const status = install.installStatus({ home }).codex;
+  assert.equal(status.installed, true);
+  assert.equal(status.mcp, true);
+  assert.equal(status.prompts, true);
 
   const unres = install.uninstallCodex({ home });
   assert.equal(unres.ok, true);
   assert.equal(existsSync(join(home, '.codex', 'prompts', 'dsh-playbook.md')), false);
+  const parsedAfter = parseToml(readFileSync(cfgFile, 'utf8'));
+  assert.ok(parsedAfter.ok, parsedAfter.error);
+  assert.equal(parsedAfter.value.model, 'o3');
+  assert.equal(parsedAfter.value.mcp_servers?.['dsh-crew'], undefined);
   assert.equal(install.installStatus({ home }).codex.installed, false);
+});
+
+test('codexStatus requires BOTH prompts AND [mcp_servers.dsh-crew] registration (H-12)', () => {
+  const onlyPrompts = mkdtempSync(join(tmpdir(), 'dsh-crew-codex-p-'));
+  const onlyMcp = mkdtempSync(join(tmpdir(), 'dsh-crew-codex-m-'));
+  try {
+    mkdirSync(join(onlyPrompts, '.codex', 'prompts'), { recursive: true });
+    writeFileSync(join(onlyPrompts, '.codex', 'prompts', 'dsh-playbook.md'), '# pb\n');
+    assert.equal(install.installStatus({ home: onlyPrompts }).codex.installed, false);
+    assert.equal(install.installStatus({ home: onlyPrompts }).codex.prompts, true);
+    assert.equal(install.installStatus({ home: onlyPrompts }).codex.mcp, false);
+
+    mkdirSync(join(onlyMcp, '.codex'), { recursive: true });
+    writeFileSync(join(onlyMcp, '.codex', 'config.toml'), '[mcp_servers.dsh-crew]\ncommand = "node"\nargs = ["x"]\n');
+    assert.equal(install.installStatus({ home: onlyMcp }).codex.installed, false);
+    assert.equal(install.installStatus({ home: onlyMcp }).codex.prompts, false);
+    assert.equal(install.installStatus({ home: onlyMcp }).codex.mcp, true);
+  } finally {
+    rmSync(onlyPrompts, { recursive: true, force: true });
+    rmSync(onlyMcp, { recursive: true, force: true });
+  }
 });

@@ -7,14 +7,50 @@
 // the hub calls setLang(). The host's durable setting seeds the initial value
 // for paths with no request behind them, such as the pasted-image pre-step.
 
+const SUPPORTED_LANGS = new Set(['en', 'zh']);
 let LANG = 'en';
 
+/**
+ * Validate and set the default server-side locale ('en' | 'zh').
+ * Unsupported values leave the active locale unchanged.
+ * @param {unknown} lang
+ * @returns {'en' | 'zh'}
+ */
 export function setLang(lang) {
-  if (lang === 'zh' || lang === 'en') LANG = lang;
-  return LANG;
+  if (typeof lang === 'string' && SUPPORTED_LANGS.has(lang)) {
+    LANG = /** @type {'en' | 'zh'} */ (lang);
+  }
+  return /** @type {'en' | 'zh'} */ (LANG);
 }
 
-export function getLang() { return LANG; }
+/**
+ * Run `fn` with a temporary locale override, restoring the previous locale
+ * unconditionally so concurrent or failing calls cannot leak state.
+ * @template T
+ * @param {unknown} lang
+ * @param {() => T} fn
+ * @returns {T}
+ */
+export function withLang(lang, fn) {
+  const prev = LANG;
+  if (typeof lang === 'string' && SUPPORTED_LANGS.has(lang)) {
+    LANG = /** @type {'en' | 'zh'} */ (lang);
+  }
+  try {
+    return fn();
+  } finally {
+    LANG = prev;
+  }
+}
 
-/** Pick the string for the active locale. Both branches are cheap literals. */
-export function tr(zh, en) { return LANG === 'zh' ? zh : en; }
+/**
+ * Pick the string for the given (or active) locale. Both branches are cheap literals.
+ * @param {string} zh
+ * @param {string} en
+ * @param {unknown} [lang]
+ * @returns {string}
+ */
+export function tr(zh, en, lang) {
+  const effective = (typeof lang === 'string' && SUPPORTED_LANGS.has(lang)) ? lang : LANG;
+  return effective === 'zh' ? zh : en;
+}
