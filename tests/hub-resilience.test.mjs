@@ -132,6 +132,9 @@ function makeCtx({ onFollowup, dispose } = {}) {
     const emit = (type, data) => {
       for (const fn of listeners['session/event'] ?? []) fn(session, { type, data });
     };
+    const emitStream = (frame) => {
+      for (const fn of listeners['agent/assistant-stream'] ?? []) fn({ frame });
+    };
     const agent = {
       session,
       id: options.sessionId,
@@ -148,7 +151,7 @@ function makeCtx({ onFollowup, dispose } = {}) {
         log.followups.push({ sessionId: options.sessionId, text: message?.content?.[0]?.text ?? null });
         record.pending = Promise.resolve()
           .then(() => (onFollowup
-            ? onFollowup({ emit, record, agent, session, log })
+            ? onFollowup({ emit, emitStream, record, agent, session, log })
             : defaultTurn(emit)))
           .catch(() => {});
       },
@@ -157,7 +160,7 @@ function makeCtx({ onFollowup, dispose } = {}) {
         log.cancels.push(cause);
       },
     };
-    agents.set(options.sessionId, { emit, record, agent, session, listeners });
+    agents.set(options.sessionId, { emit, emitStream, record, agent, session, listeners });
     return { record, agent, listeners, session };
   };
 
@@ -1502,4 +1505,244 @@ test('one-shot cancel() signals agent.cancel({ kind: "user" }) before dispose wh
   assert.equal(view.status, 'cancelled');
   assert.equal(view.dispose_timed_out, true);
   registry.clearStallWatchdog(job);
+});
+
+// ---------- 9. assistant-stream liveness & stall phase attribution ----------
+
+test('one-shot streaming chunks keep the stall watchdog alive without shard publish spam', async () => {
+  let publishes = 0;
+  let publishesBeforeStream = 0;
+  let publishesAfterChunks = 0;
+  const fake = makeCtx({
+    onFollowup: async ({ emit, emitStream }) => {
+      emit('step/start', { turn: 1, step: 1 });
+      publishesBeforeStream = publishes;
+      emitStream({ type: 'start' });
+      for (let i = 0; i < 28; i += 1) {
+        await sleep(50);
+        emitStream({
+          type: 'chunk',
+          chunk: i < 14
+            ? { type: 'reasoning-delta', text: `think-${i}` }
+            : { type: 'text-delta', text: `answer-${i}` },
+        });
+      }
+      publishesAfterChunks = publishes;
+      emit('assistant/message', { message: { content: [{ type: 'text', text: 'streamed result' }] } });
+      emitStream({ type: 'end' });
+      emit('turn/end', { reason: { kind: 'completed' } });
+    },
+  });
+  const registry = new WorkerRegistry(fake.ctx, { publish() { publishes += 1; } }, { reaperIntervalMs: 0 });
+  registry.getConfig = () => ({
+    preset_flash: 'resilience-flash-preset',
+    preset_pro: 'resilience-pro-preset',
+    flash_model: 'flash-model',
+    pro_model: 'pro-model',
+  });
+
+  const job = await registry.spawn({ task: 'one-shot streaming liveness', cwd: WORKSPACE, stall_timeout_sec: 1 });
+  await job.promise;
+
+  assert.equal(job.status, 'done', `streaming chunks must keep a one-shot worker alive: ${job.error}`);
+  assert.equal(job.stopReason, 'completed');
+  assert.equal(job.error, null);
+  assert.notEqual(job.lastEventAt, null, 'stream liveness must populate lastEventAt');
+  assert.equal(publishesAfterChunks, publishesBeforeStream, 'stream chunks must not trigger shard publishes');
+  assert.equal(registry.view(job, true).result, 'streamed result');
+});
+
+test('persistent session streaming chunks keep both initial and reused-session follow-up turns alive', async () => {
+  const fake = makeCtx({
+    onFollowup: async ({ emit, emitStream, record }) => {
+      const turnNo = record.followups;
+      emit('step/start', { turn: turnNo, step: 1 });
+      emitStream({ type: 'start' });
+      for (let i = 0; i < 9; i += 1) {
+        await sleep(150);
+        emitStream({
+          type: 'chunk',
+          chunk: i < 5
+            ? { type: 'reasoning-delta', text: `t${turnNo}-r${i}` }
+            : { type: 'text-delta', text: `t${turnNo}-a${i}` },
+        });
+      }
+      emit('assistant/message', { message: { content: [{ type: 'text', text: `persistent turn ${turnNo}` }] } });
+      emitStream({ type: 'end' });
+      emit('turn/end', { reason: { kind: 'completed' } });
+    },
+  });
+  const registry = makeRegistry(fake);
+
+  const first = await registry.spawnPersistentSession({
+    task: 'persistent stream turn 1',
+    cwd: WORKSPACE,
+    stall_timeout_sec: 1,
+  });
+  await first.promise;
+
+  assert.equal(first.status, 'done', `initial persistent turn must stay alive while streaming: ${first.error}`);
+  assert.equal(first.stopReason, 'completed');
+  assert.equal(first.error, null);
+  assert.equal(first.result, 'persistent turn 1');
+
+  const createsAfterFirst = fake.log.creates.length;
+  const second = await registry.spawnPersistentTurn({
+    sessionId: first.sessionId,
+    task: 'persistent stream turn 2',
+    stall_timeout_sec: 1,
+  });
+  await second.promise;
+
+  assert.equal(second.status, 'done', `follow-up persistent turn must stay alive while streaming: ${second.error}`);
+  assert.equal(second.stopReason, 'completed');
+  assert.equal(second.error, null);
+  assert.equal(second.result, 'persistent turn 2');
+  assert.equal(fake.log.creates.length, createsAfterFirst, 'follow-up turn must reuse the live persistent runtime');
+});
+
+test('stream start without chunks still stalls and attributes phase=llm_waiting', async () => {
+  const fake = makeCtx({
+    onFollowup: async ({ emit, emitStream }) => {
+      emit('step/start', { turn: 1, step: 1 });
+      emitStream({ type: 'start' });
+      return never();
+    },
+  });
+  const registry = makeRegistry(fake);
+
+  const job = await registry.spawn({ task: 'ttft hang', cwd: WORKSPACE, stall_timeout_sec: 1 });
+  assert.equal(await until(() => job.settled, 4000), true, 'a TTFT hang after stream start must still stall');
+
+  assert.equal(job.status, 'failed');
+  assert.equal(job.stopReason, 'stalled');
+  assert.match(job.error, /phase=llm_waiting/);
+  assert.match(job.error, /currentTool=none/);
+});
+
+test('mid-stream silence after chunks stalls after a full budget from the last chunk with phase=llm_streaming', async () => {
+  let lastChunkAt = 0;
+  const fake = makeCtx({
+    onFollowup: async ({ emit, emitStream }) => {
+      emit('step/start', { turn: 1, step: 1 });
+      emitStream({ type: 'start' });
+      for (let i = 0; i < 3; i += 1) {
+        await sleep(150);
+        emitStream({ type: 'chunk', chunk: { type: 'text-delta', text: `chunk-${i}` } });
+        lastChunkAt = Date.now();
+      }
+      return never();
+    },
+  });
+  const registry = makeRegistry(fake);
+
+  const job = await registry.spawn({ task: 'mid-stream hang', cwd: WORKSPACE, stall_timeout_sec: 1 });
+  assert.equal(await until(() => job.settled, 4000), true, 'mid-stream silence after chunks must still stall');
+
+  assert.ok(lastChunkAt > 0, 'stream chunks must have been emitted before going silent');
+  const elapsedSinceLastChunk = Date.parse(job.endedAt) - lastChunkAt;
+  assert.equal(job.status, 'failed');
+  assert.equal(job.stopReason, 'stalled');
+  assert.ok(
+    elapsedSinceLastChunk >= 850,
+    `stall deadline must extend from the last chunk, elapsed=${elapsedSinceLastChunk}ms`,
+  );
+  assert.match(job.error, /phase=llm_streaming/);
+  assert.match(job.error, /currentTool=none/);
+});
+
+test('post-tool/result stall attributes LLM phase and currentTool=none while preserving lastTool', async () => {
+  const cases = [
+    { label: 'without stream start', emitStart: false, expectedPhase: /phase=llm_or_step_gap/ },
+    { label: 'with stream start', emitStart: true, expectedPhase: /phase=llm_waiting/ },
+  ];
+
+  for (const { label, emitStart, expectedPhase } of cases) {
+    const fake = makeCtx({
+      onFollowup: async ({ emit, emitStream }) => {
+        emit('step/start', { turn: 1, step: 16 });
+        emit('tool/call', { name: 'run_code', callId: 'call-16' });
+        emit('tool/result', {
+          callId: 'call-16',
+          message: {
+            toolCallId: 'call-16',
+            isError: false,
+            content: [{ type: 'tool-result', toolCallId: 'call-16', isError: false, content: [] }],
+          },
+        });
+        emit('step/end', { turn: 1, step: 16 });
+        emit('step/start', { turn: 1, step: 17 });
+        if (emitStart) emitStream({ type: 'start' });
+        return never();
+      },
+    });
+    const registry = makeRegistry(fake);
+
+    const job = await registry.spawn({ task: `post-tool stall (${label})`, cwd: WORKSPACE, stall_timeout_sec: 1 });
+    assert.equal(await until(() => job.settled, 4000), true, `${label}: stalled worker must settle`);
+
+    assert.equal(job.status, 'failed', label);
+    assert.equal(job.stopReason, 'stalled', label);
+    assert.match(job.error, expectedPhase, label);
+    assert.match(job.error, /currentTool=none/, label);
+    assert.match(job.error, /lastTool=run_code/, label);
+    assert.doesNotMatch(job.error, /currentTool=run_code/, label);
+
+    const view = registry.view(job, true);
+    assert.equal(view.lastTool, 'run_code', label);
+    assert.equal(view.currentTool, null, label);
+  }
+});
+
+test('parallel tool calls keep the still-running tool as currentTool on stall', async () => {
+  let activeToolAfterFirstResult = null;
+  const fake = makeCtx({
+    onFollowup: async ({ emit }) => {
+      emit('step/start', { turn: 1, step: 1 });
+      emit('tool/call', { callId: 'c1', name: 'read' });
+      emit('tool/call', { callId: 'c2', name: 'bash' });
+      emit('tool/result', { callId: 'c1', output: 'ok' });
+      activeToolAfterFirstResult = registry.view(soleJob(registry)).currentTool;
+      return never();
+    },
+  });
+  const registry = makeRegistry(fake);
+
+  const job = await registry.spawn({ task: 'parallel tool stall', cwd: WORKSPACE, stall_timeout_sec: 1 });
+  assert.equal(await until(() => job.settled, 4000), true, 'a stalled parallel tool call must settle');
+
+  assert.equal(activeToolAfterFirstResult, 'bash', 'completing c1 must leave c2 active on the job view');
+  assert.equal(job.status, 'failed');
+  assert.equal(job.stopReason, 'stalled');
+  assert.match(job.error, /phase=tool/);
+  assert.match(job.error, /currentTool=bash/);
+});
+
+test('unrecognized and non-chunk stream frames neither throw nor keep a silent worker alive', async () => {
+  const frames = [null, { type: 'end' }, { type: 'ping' }];
+  const streamErrors = [];
+  let beats = 0;
+  const fake = makeCtx({
+    onFollowup: async ({ emit, emitStream }) => {
+      emit('step/start', { turn: 1, step: 1 });
+      for (let i = 0; i < 12; i += 1) {
+        if (soleJob(registry).settled) break;
+        for (const frame of frames) {
+          try { emitStream(frame); } catch (err) { streamErrors.push(err); }
+        }
+        beats += 1;
+        await sleep(200);
+      }
+      return never();
+    },
+  });
+  const registry = makeRegistry(fake);
+
+  const job = await registry.spawn({ task: 'non-chunk stream frames', cwd: WORKSPACE, stall_timeout_sec: 1 });
+  assert.equal(await until(() => job.settled, 4000), true, 'non-chunk stream frames must not prevent stall reclamation');
+
+  assert.deepEqual(streamErrors, [], 'unrecognized or non-chunk stream frames must not throw');
+  assert.equal(job.status, 'failed');
+  assert.equal(job.stopReason, 'stalled');
+  assert.ok(beats >= 1 && beats < 12, `expected stall before non-chunk frame loop finished, got beats=${beats}`);
 });
