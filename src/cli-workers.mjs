@@ -30,8 +30,8 @@
 // run with a quiet CLI may false-positive, but the process is still alive and
 // job.status stays "running"). dsh_worker_status surfaces liveness + activity.
 
-import { spawn, spawnSync } from 'node:child_process';
-import { resolve } from 'node:path';
+import { spawn } from 'node:child_process';
+import { resolveWorkerCwd } from './paths.mjs';
 import { prepareSpawnSpec } from './win-spawn.mjs';
 import { resolveProfile } from './worker-profiles.mjs';
 import { registerJob, publishStatus } from './jobs.mjs';
@@ -44,6 +44,8 @@ import { ORIGIN_CHAIN_ENV, ORIGIN_DEPTH_ENV } from './origin-guard.mjs';
 export const STALL_SECONDS = 120;
 export const DEFAULT_TIMEOUT_MS = 1_800_000; // matches DSH dispatch default
 const SIGKILL_GRACE_MS = 2_000;
+const EXIT_DRAIN_GRACE_MS = 500;
+const CANCEL_SETTLE_GRACE_MS = 2_500;
 const PUBLISH_MIN_INTERVAL_MS = 2_000;
 const RAW_LINE_CAP = 300; // bounded memory: keep the last N stream lines for debugging
 const STDERR_TAIL_BYTES = 4_096;
@@ -66,18 +68,23 @@ export function killGroup(child) {
   const pid = child?.pid;
   if (!Number.isInteger(pid) || pid <= 0) return;
   if (process.platform === 'win32') {
-    let treeKilled = false;
     try {
-      const r = spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
+      const tk = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], {
         stdio: 'ignore',
         windowsHide: true,
-        timeout: 5_000,
       });
-      treeKilled = r?.status === 0;
+      let fellBack = false;
+      const fallbackKill = () => {
+        if (fellBack) return;
+        fellBack = true;
+        try { child.kill(); } catch {}
+      };
+      tk.on('error', fallbackKill);
+      tk.on('exit', (code) => {
+        if (code !== 0) fallbackKill();
+      });
+      tk.unref?.();
     } catch {
-      treeKilled = false;
-    }
-    if (!treeKilled) {
       try { child.kill(); } catch {}
     }
     return;
@@ -87,6 +94,9 @@ export function killGroup(child) {
     try { process.kill(-pid, 'SIGKILL'); } catch {}
   }, SIGKILL_GRACE_MS);
   t.unref?.();
+  const clearKillTimer = () => clearTimeout(t);
+  child.once?.('exit', clearKillTimer);
+  child.once?.('close', clearKillTimer);
 }
 
 function usageToTokens(u) {
@@ -190,7 +200,7 @@ function handleGrokLine(job, line, msg) {
       case 'message_start': job._msgText = ''; break;
       case 'content_block_delta': {
         const d = e.delta ?? {};
-        if (d.type === 'text_delta') job._msgText = (job._msgText ?? '') + d.text;
+        if (d.type === 'text_delta' && typeof d.text === 'string') job._msgText = (job._msgText ?? '') + d.text;
         break;
       }
       case 'message_delta': {
@@ -204,7 +214,7 @@ function handleGrokLine(job, line, msg) {
   if (msg.type === 'assistant' && msg.message) {
     const m = msg.message;
     const text = (m.content ?? [])
-      .filter((c) => c?.type === 'text').map((c) => c.text).join('');
+      .filter((c) => c?.type === 'text' && typeof c.text === 'string').map((c) => c.text).join('');
     if (text) job._msgText = text; // last whole message = the final answer
     if (m.usage) job._msgUsage = m.usage;
     if (m.stop_reason) job._stopReason = m.stop_reason;
@@ -225,11 +235,7 @@ function handleGrokLine(job, line, msg) {
   }
 }
 
-function touchActivity(job) {
-  const now = Date.now();
-  job.activity.events += 1;
-  job.activity.lastEventAt = new Date(now).toISOString();
-  job.liveness = 'active';
+function armStallTimer(job) {
   clearTimeout(job._stallTimer);
   job._stallTimer = setTimeout(() => {
     if (job.status !== 'running') return;
@@ -237,6 +243,14 @@ function touchActivity(job) {
     publishStatus();
   }, STALL_SECONDS * 1000);
   job._stallTimer.unref?.();
+}
+
+function touchActivity(job) {
+  const now = Date.now();
+  job.activity.events += 1;
+  job.activity.lastEventAt = new Date(now).toISOString();
+  job.liveness = 'active';
+  armStallTimer(job);
   if (now - (job._lastPublishAt ?? 0) >= PUBLISH_MIN_INTERVAL_MS) {
     job._lastPublishAt = now;
     publishStatus();
@@ -256,6 +270,8 @@ function settle(job, { status, error, stopReason }) {
   job._releaseCwdLock = null;
   clearTimeout(job._timer);
   clearTimeout(job._stallTimer);
+  clearTimeout(job._exitDrainTimer);
+  job._exitDrainTimer = null;
   if (job.status === 'cancelled') {
     job.stopReason ??= 'cancelled';
   } else {
@@ -283,7 +299,7 @@ function settle(job, { status, error, stopReason }) {
  */
 export async function startCliJob({ worker, task, cwd, timeoutMs = DEFAULT_TIMEOUT_MS, source = 'api', effort, origin = null, allowConcurrentCwd = false }) {
   const profile = typeof worker === 'string' ? resolveProfile(worker) : worker;
-  const workspace = resolve(cwd ?? process.cwd());
+  const workspace = resolveWorkerCwd(cwd);
   const args = buildArgs(profile, task, timeoutMs, effort);
   const id = `cli-${nextCliId++}-${Date.now().toString(36)}`;
   const startedAt = new Date().toISOString();
@@ -318,7 +334,7 @@ export async function startCliJob({ worker, task, cwd, timeoutMs = DEFAULT_TIMEO
     _text: '', _msgText: '', _msgUsage: null, _stopReason: null,
     _agyStatus: null, _grokIsError: false,
     _rawLines: [], _stderrTail: '',
-    _timer: null, _stallTimer: null, _lastPublishAt: 0, _settled: false,
+    _timer: null, _stallTimer: null, _exitDrainTimer: null, _lastPublishAt: 0, _settled: false,
     _releaseCwdLock: releaseLock,
   };
   try {
@@ -364,7 +380,30 @@ export async function startCliJob({ worker, task, cwd, timeoutMs = DEFAULT_TIMEO
   // from job views and shard mirrors to offer killing an orphaned worker.
   job.pgid = child.pid;
   // cancelJob() in jobs.mjs calls job.harness.close() — uniform close handle.
-  job.harness = { child, close: async () => killGroup(child) };
+  // Never hang forever if a grandchild inherited stdout/stderr pipes: settle
+  // after a bounded grace window so cwd-lock cannot deadlock.
+  job.harness = {
+    child,
+    close: async () => {
+      killGroup(child);
+      if (!job._settled) {
+        await new Promise((res) => {
+          const t = setTimeout(() => {
+            child.stdout?.destroy();
+            child.stderr?.destroy();
+            settle(job, { status: 'cancelled', stopReason: 'cancelled' });
+            res();
+          }, CANCEL_SETTLE_GRACE_MS);
+          t.unref?.();
+          const done = () => { clearTimeout(t); res(); };
+          job.waiters.push(done);
+        });
+      }
+    },
+  };
+
+  // Arm stall detection immediately at spawn so startup hangs flip to 'stalled'.
+  armStallTimer(job);
 
   job._timer = setTimeout(() => {
     if (job.status !== 'running') return;
@@ -429,17 +468,16 @@ export async function startCliJob({ worker, task, cwd, timeoutMs = DEFAULT_TIMEO
   // 'close' (not 'exit') fires only after both stdio streams have ended, so
   // every stdout chunk has been delivered before we settle. Flush a trailing
   // line that never got its '\n' first: a last NDJSON event without a newline
-  // must still reach handleLine.
-  child.on('close', (code, signal) => {
+  // must still reach handleLine. If a grandchild inherited stdio and keeps the
+  // pipes open after the worker exits, settle after EXIT_DRAIN_GRACE_MS so
+  // waiters and cwd-lock never deadlock.
+  const finalizeProcess = (code, signal) => {
     if (buf.trim()) {
       processLine(buf);
       buf = '';
     }
-    const timedOut = job._timedOut === true;
     if (job.status === 'running') {
-      if (timedOut) {
-        settle(job, { status: 'failed', stopReason: 'timeout' });
-      } else if (job._agyStatus && job._agyStatus !== 'SUCCESS') {
+      if (job._agyStatus && job._agyStatus !== 'SUCCESS') {
         settle(job, { status: 'failed', stopReason: job._agyStatus });
       } else if (job._grokIsError) {
         settle(job, { status: 'failed', stopReason: 'error' });
@@ -469,8 +507,28 @@ export async function startCliJob({ worker, task, cwd, timeoutMs = DEFAULT_TIMEO
         });
       }
     } else {
-      settle(job, { status: job.status }); // cancelled path: keep the cancellation
+      settle(job, { status: job.status }); // cancelled / timed-out path
     }
+  };
+
+  child.on('exit', (code, signal) => {
+    if (job._settled || job._exitDrainTimer) return;
+    const drainTimer = setTimeout(() => {
+      job._exitDrainTimer = null;
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      finalizeProcess(code, signal);
+    }, EXIT_DRAIN_GRACE_MS);
+    drainTimer.unref?.();
+    job._exitDrainTimer = drainTimer;
+  });
+
+  child.on('close', (code, signal) => {
+    if (job._exitDrainTimer) {
+      clearTimeout(job._exitDrainTimer);
+      job._exitDrainTimer = null;
+    }
+    finalizeProcess(code, signal);
   });
 
   return job;

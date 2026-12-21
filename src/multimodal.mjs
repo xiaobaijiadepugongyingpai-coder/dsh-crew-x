@@ -15,16 +15,21 @@
 // discipline.
 
 import { spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { readFileSync, writeFileSync, mkdirSync, existsSync, statSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { readFileSync, writeFileSync, mkdirSync, existsSync, statSync, unlinkSync } from 'node:fs';
 import { join, isAbsolute, dirname } from 'node:path';
 import { homedir } from 'node:os';
-import { tr, setLang } from './i18n.mjs';
+import { tr, setLang, getLang } from './i18n.mjs';
 import { prepareSpawnSpec, resolveExecutable, findUsableBash } from './win-spawn.mjs';
 
-const CONFIG_DIR = join(homedir(), '.config', 'dsh-crew');
-const CACHE_FILE = join(CONFIG_DIR, 'vision-cache.json');
 const CACHE_CAP = 200;
+const MAX_IMAGE_DOWNLOAD_BYTES = 50 * 1024 * 1024;
+const IMAGE_DOWNLOAD_TIMEOUT_MS = 60_000;
+
+// Resolve dynamically so runtime HOME/USERPROFILE changes (e.g. isolated tests)
+// are respected instead of freezing paths at module load.
+function configDir() { return join(homedir(), '.config', 'dsh-crew'); }
+function cacheFile() { return join(configDir(), 'vision-cache.json'); }
 
 // --- native DeepSeek vision backend ---------------------------------------
 // Wire shape mirrors the DSH llm-deepseek adapter (dsh-v0.1.0-rc.8,
@@ -41,17 +46,30 @@ const NATIVE_VISION_PROVIDER_IDS = new Set(['native', 'deepseek-native']);
  * the bridge keeps its import-clean, standalone discipline). Plain KEY=VALUE
  * lines only; a missing file yields {}.
  */
-let dotEnv = null;
+/** @type {{ path: string, mtimeMs: number, size: number, values: Record<string, string> } | null} */
+let dotEnvCache = null;
 function loadDotEnv() {
-  if (dotEnv) return dotEnv;
-  dotEnv = {};
+  const envPath = join(configDir(), '.env');
+  let st;
   try {
-    for (const line of readFileSync(join(CONFIG_DIR, '.env'), 'utf8').split('\n')) {
+    st = statSync(envPath);
+  } catch {
+    dotEnvCache = null;
+    return {};
+  }
+  if (dotEnvCache && dotEnvCache.path === envPath && dotEnvCache.mtimeMs === st.mtimeMs && dotEnvCache.size === st.size) {
+    return dotEnvCache.values;
+  }
+  /** @type {Record<string, string>} */
+  const values = {};
+  try {
+    for (const line of readFileSync(envPath, 'utf8').split('\n')) {
       const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/);
-      if (m && m[2]) dotEnv[m[1]] = m[2];
+      if (m && m[2]) values[m[1]] = m[2];
     }
   } catch {}
-  return dotEnv;
+  dotEnvCache = { path: envPath, mtimeMs: st.mtimeMs, size: st.size, values };
+  return values;
 }
 
 /** Key for the native call: env wins, then ~/.config/dsh-crew/.env (same
@@ -83,7 +101,11 @@ function run(cmd, args, { timeoutMs, cwd } = {}) {
     let spec;
     try {
       spec = prepareSpawnSpec(cmd, args, {
-        cwd, env: process.env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
+        cwd,
+        env: process.env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+        ...(process.platform !== 'win32' ? { detached: true } : {}),
       });
     } catch (e) {
       reject(new Error(`${cmd} spawn failed: ${e?.message ?? e}`));
@@ -91,13 +113,35 @@ function run(cmd, args, { timeoutMs, cwd } = {}) {
     }
     const child = spawn(spec.command, spec.args, spec.options);
     let out = '', err = '';
-    const timer = setTimeout(() => { child.kill('SIGKILL'); }, timeoutMs ?? 180_000);
+    let timedOut = false;
+    const effectiveTimeout = timeoutMs ?? 180_000;
+    const killTree = () => {
+      if (process.platform === 'win32' && Number.isInteger(child.pid) && child.pid > 0) {
+        try {
+          const tk = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+            stdio: 'ignore',
+            windowsHide: true,
+          });
+          tk.on('error', () => { try { child.kill('SIGKILL'); } catch {} });
+          tk.on('exit', (c) => { if (c !== 0) try { child.kill('SIGKILL'); } catch {} });
+          tk.unref?.();
+          return;
+        } catch {}
+      } else if (Number.isInteger(child.pid) && child.pid > 0) {
+        try { process.kill(-child.pid, 'SIGKILL'); return; } catch {}
+      }
+      try { child.kill('SIGKILL'); } catch {}
+    };
+    const timer = setTimeout(() => { timedOut = true; killTree(); }, effectiveTimeout);
+    timer.unref?.();
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
     child.stdout.on('data', (c) => { out += c; });
     child.stderr.on('data', (c) => { err += c; });
     child.on('error', (e) => { clearTimeout(timer); reject(new Error(`${cmd} spawn failed: ${e.message}`)); });
     child.on('close', (code, signal) => {
       clearTimeout(timer);
-      if (signal) reject(new Error(`${cmd} killed by ${signal} (timeout ${timeoutMs ?? 180_000}ms)\n${err.slice(-400)}`));
+      if (timedOut || signal) reject(new Error(`${cmd} killed by ${signal ?? 'timeout'} (timeout ${effectiveTimeout}ms)\n${err.slice(-400)}`));
       else if (code !== 0) reject(new Error(`${cmd} exited ${code}\n${(err || out).slice(-400)}`));
       else resolve(out + (out === '' ? err : ''));
     });
@@ -105,13 +149,13 @@ function run(cmd, args, { timeoutMs, cwd } = {}) {
 }
 
 function cacheKey(parts) { return createHash('sha256').update(parts.join('\u0000')).digest('hex'); }
-function readCache() { try { return JSON.parse(readFileSync(CACHE_FILE, 'utf8')); } catch { return {}; } }
+function readCache() { try { return JSON.parse(readFileSync(cacheFile(), 'utf8')); } catch { return {}; } }
 function writeCache(cache) {
   try {
     const keys = Object.keys(cache);
     if (keys.length > CACHE_CAP) for (const k of keys.slice(0, keys.length - CACHE_CAP)) delete cache[k];
-    mkdirSync(CONFIG_DIR, { recursive: true });
-    writeFileSync(CACHE_FILE, JSON.stringify(cache));
+    mkdirSync(configDir(), { recursive: true });
+    writeFileSync(cacheFile(), JSON.stringify(cache));
   } catch {}
 }
 
@@ -129,19 +173,34 @@ const RESULT_SCHEMA = {
   additionalProperties: false,
 };
 
+function tomlBasicString(value) {
+  return '"' + String(value).replace(/[\u0000-\u001f\u007f"\\]/g, (ch) => {
+    if (ch === '\\') return '\\\\';
+    if (ch === '"') return '\\"';
+    if (ch === '\b') return '\\b';
+    if (ch === '\t') return '\\t';
+    if (ch === '\n') return '\\n';
+    if (ch === '\f') return '\\f';
+    if (ch === '\r') return '\\r';
+    return '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0');
+  }) + '"';
+}
+
 async function describeViaClaude(model, imagePath, question) {
   const prompt = `Use your Read tool to view the image file at ${imagePath}, then answer concisely: ${question}. Reply with the answer only — no preamble.`;
   const { dirname } = await import('node:path');
   // NOTE: --allowedTools is variadic and would swallow a trailing prompt, so
-  // the prompt rides directly on -p.
-  return (await run('claude', ['-p', prompt, '--model', model, '--allowedTools', 'Read'], {
+  // the prompt rides directly on -p. Omit --model when unset/'default' so
+  // v0.6.0's default vision_model: "" works out of the box.
+  const modelArgs = model && model !== 'default' ? ['--model', model] : [];
+  return (await run('claude', ['-p', prompt, ...modelArgs, '--allowedTools', 'Read'], {
     timeoutMs: 180_000, cwd: dirname(imagePath),
   })).trim();
 }
 
 async function describeViaCodex(imagePath, question, model) {
   const prompt = `Look at the attached image and answer concisely: ${question}. Reply with the answer only.`;
-  const modelArgs = model && model !== 'default' ? ['-c', `model="${model}"`] : [];
+  const modelArgs = model && model !== 'default' ? ['-c', `model=${tomlBasicString(model)}`] : [];
   const out = await run('codex', ['exec', '--skip-git-repo-check', ...modelArgs, '-i', imagePath, prompt], { timeoutMs: 180_000 });
   const lines = out.trim().split('\n').filter((l) => l.trim() !== '' && !l.startsWith('[20') && !/^(tokens used|codex$|user$|mcp:)/.test(l.trim()));
   return lines.slice(-12).join('\n').trim();
@@ -176,11 +235,13 @@ async function describeViaAgy(imagePath, question, model) {
 function shq(s) { return "'" + String(s).replace(/'/g, "'\\''") + "'"; }
 
 /**
- * PowerShell single-quoted literal: the only escape inside '…' is doubling a
- * quote. Used when no POSIX bash exists on Windows and the custom command
- * template has to run through `powershell.exe -Command`.
+ * PowerShell single-quoted literal: PowerShell treats ASCII `'` and the four
+ * Unicode curly quotes (U+2018, U+2019, U+201A, U+201B) as interchangeable
+ * single-quote delimiters, so every one of them must be doubled.
  */
-function psq(s) { return "'" + String(s).replace(/'/g, "''") + "'"; }
+function psq(s) {
+  return "'" + String(s).replace(/['\u2018\u2019\u201A\u201B]/g, (ch) => ch + ch) + "'";
+}
 
 /**
  * How a custom CLI command template is executed.
@@ -215,10 +276,13 @@ function shellRunner({ platform = process.platform, env = process.env } = {}) {
  * @param {(v: string) => string} wrap  quoting to apply (identity for argv mode)
  */
 function fillTemplate(template, subs, wrap) {
-  const fill = (piece) => Object.entries(subs).reduce(
-    (acc, [name, value]) => acc.replaceAll(`{${name}}`, wrap(String(value))),
-    String(piece),
-  );
+  const keys = Object.keys(subs);
+  if (keys.length === 0) return Array.isArray(template) ? template.map(String) : String(template);
+  // Single-pass substitution with a replacer function prevents cross-placeholder
+  // double substitution (e.g. a filename containing "{question}") and disables
+  // JS replacement patterns ($&, $$, $1) in user-supplied values.
+  const pattern = new RegExp(`\\{(${keys.map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})\\}`, 'g');
+  const fill = (piece) => String(piece).replace(pattern, (_, name) => wrap(String(subs[name])));
   return Array.isArray(template) ? template.map(fill) : fill(template);
 }
 
@@ -239,7 +303,7 @@ function hasPlaceholder(template, placeholder) {
 }
 
 /** Pure pieces of the custom-provider path, exposed for unit tests. */
-export const __customCommandInternals = { commandBin, hasPlaceholder, fillTemplate, psq, shq, shellRunner };
+export const __customCommandInternals = { commandBin, hasPlaceholder, fillTemplate, psq, shq, shellRunner, tomlBasicString, downloadGeneratedImage };
 
 const BUILTIN_VISION = ['claude-code', 'codex', 'grok', 'agy'];
 const BUILTIN_IMAGEGEN = ['codex', 'agy', 'grok'];
@@ -332,6 +396,90 @@ async function describeViaNative(imagePath, question) {
   return text.trim();
 }
 
+const MAX_IMAGE_DOWNLOAD_REDIRECTS = 5;
+
+function validateImageDownloadUrl(rawUrl, baseHref) {
+  let parsed;
+  try {
+    parsed = baseHref ? new URL(String(rawUrl), baseHref) : new URL(String(rawUrl));
+  } catch {
+    throw new Error(tr(`生成图 URL 无效: ${rawUrl}`, `Invalid generated image URL: ${rawUrl}`));
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(tr(`拒绝非 http/https 生成图 URL: ${parsed.protocol}`, `Refusing non-http/https generated image URL: ${parsed.protocol}`));
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    host === '0.0.0.0' || host === '::'
+    || host === 'metadata.google.internal' || host === 'metadata.goog'
+    || host === 'fd00:ec2::254'
+    || /^169\.254\./.test(host)
+    || /^fe[89ab][0-9a-f]:/i.test(host)
+  ) {
+    throw new Error(tr(`拒绝访问元数据/链路本地地址: ${host}`, `Refusing link-local/metadata image URL host: ${host}`));
+  }
+  return parsed;
+}
+
+async function downloadGeneratedImage(rawUrl, { timeoutMs = IMAGE_DOWNLOAD_TIMEOUT_MS, maxBytes = MAX_IMAGE_DOWNLOAD_BYTES } = {}) {
+  let current = validateImageDownloadUrl(rawUrl);
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    let r;
+    for (let redirects = 0; ; redirects += 1) {
+      r = await fetch(current.href, { signal: ctl.signal, redirect: 'manual' });
+      if (r.status >= 300 && r.status < 400) {
+        const loc = r.headers.get('location');
+        try { await r.body?.cancel?.(); } catch {}
+        if (!loc) {
+          throw new Error(tr(`下载生成图重定向缺少 Location: HTTP ${r.status}`, `Generated image redirect missing Location: HTTP ${r.status}`));
+        }
+        if (redirects >= MAX_IMAGE_DOWNLOAD_REDIRECTS) {
+          throw new Error(tr(`下载生成图重定向次数过多 (>${MAX_IMAGE_DOWNLOAD_REDIRECTS})`, `Too many redirects downloading generated image (>${MAX_IMAGE_DOWNLOAD_REDIRECTS})`));
+        }
+        current = validateImageDownloadUrl(loc, current.href);
+        continue;
+      }
+      break;
+    }
+    if (!r.ok) throw new Error(tr(`下载生成图失败: HTTP ${r.status}`, `Failed to download the generated image: HTTP ${r.status}`));
+    const declared = Number(r.headers.get('content-length'));
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      throw new Error(tr(`生成图响应过大 (${declared} B > ${maxBytes} B)`, `Generated image response too large (${declared} B > ${maxBytes} B)`));
+    }
+    if (r.body?.getReader) {
+      const reader = r.body.getReader();
+      /** @type {Uint8Array[]} */
+      const chunks = [];
+      let total = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          try { await reader.cancel(); } catch {}
+          throw new Error(tr(`生成图响应超过大小上限 (${maxBytes} B)`, `Generated image response exceeded size cap (${maxBytes} B)`));
+        }
+        chunks.push(value);
+      }
+      return Buffer.concat(chunks, total);
+    }
+    const buf = Buffer.from(await r.arrayBuffer());
+    if (buf.byteLength > maxBytes) {
+      throw new Error(tr(`生成图响应超过大小上限 (${maxBytes} B)`, `Generated image response exceeded size cap (${maxBytes} B)`));
+    }
+    return buf;
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      throw new Error(tr(`下载生成图超时 (${timeoutMs}ms)`, `Downloading generated image timed out (${timeoutMs}ms)`));
+    }
+    throw err;
+  } finally {
+    clearTimeout(t);
+  }
+}
+
 async function generateViaApi(entry, prompt, outputPath, size) {
   const base = apiBase(entry);
   // No fallback to the vision model list: a VL model would accept the call and
@@ -347,14 +495,13 @@ async function generateViaApi(entry, prompt, outputPath, size) {
   let buf;
   if (item?.b64_json) buf = Buffer.from(item.b64_json, 'base64');
   else if (item?.url) {
-    const r = await fetch(item.url);
-    if (!r.ok) throw new Error(tr(`下载生成图失败: HTTP ${r.status}`, `Failed to download the generated image: HTTP ${r.status}`));
-    buf = Buffer.from(await r.arrayBuffer());
+    buf = await downloadGeneratedImage(item.url);
   } else {
     throw new Error(tr(
       `${entry.name ?? entry.id} API 未返回图像数据: ${JSON.stringify(data).slice(0, 200)}`,
       `${entry.name ?? entry.id} API returned no image data: ${JSON.stringify(data).slice(0, 200)}`));
   }
+  mkdirSync(dirname(outputPath), { recursive: true });
   writeFileSync(outputPath, buf);
   return outputPath;
 }
@@ -458,6 +605,7 @@ async function generateViaAgy(prompt, outputPath) {
       `agy finished but no saved image carries the nonce (${nonce}) under ~/.gemini/antigravity-cli` +
       (fresh > 0 ? ` — ${fresh} fresh image(s) were found but none verifiably answers this prompt; inspect them manually before trusting any` : ''));
   }
+  mkdirSync(dirname(outputPath), { recursive: true });
   copyFileSync(found, outputPath);
   return outputPath;
 }
@@ -517,7 +665,9 @@ export async function testProvider(entry, lang) {
   const steps = [];
   const push = (name, ok, detail) => { steps.push({ name, ok, detail: String(detail).slice(0, 400) }); return ok; };
   const type = entryType(entry ?? {});
-  const tmp = join(CONFIG_DIR, 'test-image.png');
+  const cfgDir = configDir();
+  const tmp = join(cfgDir, `test-image-${process.pid}-${randomUUID()}.png`);
+  const cleanupTmp = () => { try { unlinkSync(tmp); } catch {} };
 
   if (type === 'api') {
     let base;
@@ -525,13 +675,13 @@ export async function testProvider(entry, lang) {
     push(tr('配置', 'Configuration'), true, `${base}${entry.api_key ? tr(' · 带 API Key', ' · with API key') : tr(' · 无 Key（不发送 Authorization）', ' · no key (no Authorization header)')}`);
 
     // 1. Reachability + auth, via the optional /models endpoint.
+    const ctl = new AbortController();
+    const t = setTimeout(() => ctl.abort(), 20_000);
     try {
-      const ctl = new AbortController();
-      const t = setTimeout(() => ctl.abort(), 20_000);
       const res = await fetch(`${base}/models`, {
         headers: entry.api_key ? { authorization: `Bearer ${entry.api_key}` } : {},
         signal: ctl.signal,
-      }).finally(() => clearTimeout(t));
+      });
       const text = await res.text();
       if (res.ok) {
         let ids = [];
@@ -550,19 +700,23 @@ export async function testProvider(entry, lang) {
     } catch (err) {
       push(tr('连接 /models', 'Reach /models'), false, err?.name === 'AbortError' ? tr('请求超时 (20s)', 'request timed out (20s)') : String(err.message ?? err));
       return { ok: false, steps };
+    } finally {
+      clearTimeout(t);
     }
 
     // 2. Real vision round-trip on a tiny generated image.
     const model = entry.models?.[0];
     if (!model) { push(tr('视觉调用', 'Vision call'), false, tr('未配置模型列表', 'no models configured')); return { ok: false, steps }; }
     try {
-      mkdirSync(CONFIG_DIR, { recursive: true });
+      mkdirSync(cfgDir, { recursive: true });
       writeFileSync(tmp, await testPng());
       const answer = await describeViaApi(entry, tmp, TEST_QUESTION, model);
       push(tr('视觉调用', 'Vision call'), true, `${model} → “${answer.slice(0, 60)}”`);
     } catch (err) {
       push(tr('视觉调用', 'Vision call'), false, String(err.message ?? err));
       return { ok: false, steps };
+    } finally {
+      cleanupTmp();
     }
 
     if (String(entry.imagegen_model ?? '').trim()) {
@@ -593,7 +747,7 @@ export async function testProvider(entry, lang) {
       return { ok: false, steps };
     }
     try {
-      mkdirSync(CONFIG_DIR, { recursive: true });
+      mkdirSync(cfgDir, { recursive: true });
       writeFileSync(tmp, await testPng());
       const answer = await describeViaCustom(entry, tmp, TEST_QUESTION, entry.models?.[0] ?? 'default');
       if (answer === '') { push(tr('视觉调用', 'Vision call'), false, tr('命令成功但没有输出', 'the command succeeded but printed nothing')); return { ok: false, steps }; }
@@ -601,6 +755,8 @@ export async function testProvider(entry, lang) {
     } catch (err) {
       push(tr('视觉调用', 'Vision call'), false, String(err.message ?? err));
       return { ok: false, steps };
+    } finally {
+      cleanupTmp();
     }
   }
   if (entry.imagegen_command) {
@@ -629,7 +785,8 @@ export async function listVisionModels(provider, force = false, getConfig = null
     // meaningful "let the CLI decide" option.
     return entryType(entry ?? {}) === 'api' ? models : [{ value: 'default', label: tr('default（CLI 默认）', 'default (CLI default)') }, ...models];
   }
-  const cached = modelListCache.get(provider);
+  const cacheId = `${provider}:${getLang()}`;
+  const cached = modelListCache.get(cacheId);
   if (!force && cached && Date.now() - cached.at < 60 * 60 * 1000) return cached.models;
   let models = [];
   if (provider === 'agy') {
@@ -646,15 +803,17 @@ export async function listVisionModels(provider, force = false, getConfig = null
       .map((m) => ({ value: m[1], label: m[1] + (m[2] ? tr('（默认）', ' (default)') : '') }));
   }
   const result = [{ value: 'default', label: tr('default（CLI 默认）', 'default (CLI default)') }, ...models];
-  modelListCache.set(provider, { at: Date.now(), models: result });
+  modelListCache.set(cacheId, { at: Date.now(), models: result });
   return result;
 }
 
 function envelope(tool, text) { return { ok: true, tool, text }; }
 
-const VISION_PROVIDER_HINT = tr(
-  `未知视觉 provider: PROVIDER（内置: ${BUILTIN_VISION.join(' / ')} / native，或在设置 → DSH Crew → 自定义 Provider 里添加）`,
-  `Unknown vision provider: PROVIDER (built-in: ${BUILTIN_VISION.join(' / ')} / native, or add one under Settings → DSH Crew → Custom providers)`);
+function visionProviderHint() {
+  return tr(
+    `未知视觉 provider: PROVIDER（内置: ${BUILTIN_VISION.join(' / ')} / native，或在设置 → DSH Crew → 自定义 Provider 里添加）`,
+    `Unknown vision provider: PROVIDER (built-in: ${BUILTIN_VISION.join(' / ')} / native, or add one under Settings → DSH Crew → Custom providers)`);
+}
 
 /**
  * Cache key for one vision answer. The leading 'v3' version tag plus the
@@ -708,7 +867,7 @@ export async function describeFileWithProvenance(getConfig, imagePath, question)
   const isNativeId = NATIVE_VISION_PROVIDER_IDS.has(configured);
   const custom = BUILTIN_VISION.includes(configured) ? null : findCustomProvider(config, configured);
   if (!BUILTIN_VISION.includes(configured) && !isNativeId && !custom) {
-    throw new Error(VISION_PROVIDER_HINT.replace('PROVIDER', configured));
+    throw new Error(visionProviderHint().replace('PROVIDER', configured));
   }
   // For an explicit 'native' id the CLI degradation target is the default
   // chain entry; for built-in CLI providers it is that provider itself.
@@ -757,12 +916,6 @@ export async function describeFileWithProvenance(getConfig, imagePath, question)
     ? `${cliProvider} (native ${nativeIssue.skipped ? 'skipped' : 'failed'}: ${nativeIssue.reason.slice(0, 200)})`
     : cliProvider;
   return { text, provider, model, cached };
-}
-
-/** String-only view of the core call (kept for external callers). */
-export async function describeFile(getConfig, imagePath, question) {
-  const { text } = await describeFileWithProvenance(getConfig, imagePath, question);
-  return text;
 }
 
 /**

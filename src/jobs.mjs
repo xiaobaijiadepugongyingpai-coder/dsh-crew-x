@@ -12,8 +12,19 @@ import { createShardWriter } from './status-shard.mjs';
 /** @typedef {import('./types.d.ts').JobRecord} JobRecord */
 /** @typedef {import('./types.d.ts').JobView} JobView */
 
+export const MAX_LOCAL_JOBS = 200;
+
 const jobs = new Map();
 const shard = createShardWriter('mcp');
+
+/** Evict oldest settled jobs when the registry exceeds MAX_LOCAL_JOBS. Never evicts running jobs. */
+function pruneJobs() {
+  if (jobs.size <= MAX_LOCAL_JOBS) return;
+  for (const [id, j] of jobs) {
+    if (jobs.size <= MAX_LOCAL_JOBS) break;
+    if (j.status !== 'running') jobs.delete(id);
+  }
+}
 
 // Job shapes carry an execution backend: 'cli' (external coding CLI via
 // cli-workers.mjs — backend/profile name it), and hub jobs (hub/index.mjs view)
@@ -28,6 +39,7 @@ function clipTask(task, cap = 300) {
 }
 
 export function publishStatus() {
+  pruneJobs();
   shard.publish([...jobs.values()].map((j) => ({
     id: j.id, tier: j.tier, model: j.model, provider: j.provider, effort: j.effort, status: j.status, source: j.source,
     task: clipTask(j.task), cwd: j.cwd, turn: j.turn, step: j.step, toolCalls: j.toolCalls,
@@ -101,6 +113,7 @@ export function getJob(id) { return jobs.get(id); }
 /** Register a job created elsewhere (cli-workers.mjs) in the shared registry. */
 export function registerJob(job) {
   jobs.set(job.id, job);
+  pruneJobs();
   publishStatus();
   return job;
 }
@@ -110,13 +123,24 @@ export async function waitJob(id, timeoutMs) {
   if (!job) throw new Error(`no such job: ${id}`);
   if (job.status !== 'running') return job;
   let timer;
-  await Promise.race([
-    new Promise((res) => job.waiters.push(res)),
-    timeoutMs ? new Promise((res) => { timer = setTimeout(res, timeoutMs); }) : new Promise(() => {}),
-  ]);
-  // The losing branch's timer would otherwise pin the event loop for its full
-  // remaining duration and delay server exit after a job settles.
-  if (timer) clearTimeout(timer);
+  let waiter;
+  try {
+    await Promise.race([
+      new Promise((res) => {
+        waiter = res;
+        job.waiters.push(res);
+      }),
+      timeoutMs ? new Promise((res) => { timer = setTimeout(res, timeoutMs); }) : new Promise(() => {}),
+    ]);
+  } finally {
+    // The losing branch's timer would otherwise pin the event loop for its full
+    // remaining duration, and a timed-out waiter would leak in job.waiters.
+    if (timer) clearTimeout(timer);
+    if (waiter) {
+      const idx = job.waiters.indexOf(waiter);
+      if (idx >= 0) job.waiters.splice(idx, 1);
+    }
+  }
   return job;
 }
 
