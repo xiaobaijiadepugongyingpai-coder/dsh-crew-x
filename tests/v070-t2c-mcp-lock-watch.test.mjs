@@ -77,6 +77,24 @@ function writeGlobalConfig(cfg) {
   writeFileSync(join(dir, 'config.json'), JSON.stringify(cfg, null, 2), 'utf8');
 }
 
+// Under `node --test --test-isolation=none`, later-imported test files overwrite
+// process.env.HOME/USERPROFILE at module load before any test() runs. Re-assert
+// ISOLATED_HOME dynamically around tests that read/write ~/.config/dsh-crew.
+async function withIsolatedHome(fn) {
+  const prevHome = process.env.HOME;
+  const prevUserProfile = process.env.USERPROFILE;
+  process.env.HOME = ISOLATED_HOME;
+  process.env.USERPROFILE = ISOLATED_HOME;
+  try {
+    return await fn();
+  } finally {
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    if (prevUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = prevUserProfile;
+  }
+}
+
 async function startServer(handler) {
   const server = http.createServer(handler);
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
@@ -272,6 +290,7 @@ test('H-02, H-01, M-04, L-06, L-10: real MCP server enforces probe(false), job_i
 // ---------- H-03, M-03, M-06, M-08, L-05 ----------
 
 test('H-03, M-03, M-06, M-08, L-05: CLI ceiling, tasks[] override guard, prototype profile, watch_cmd filtering, inline_max_chars sanitize', async () => {
+  await withIsolatedHome(async () => {
   writeGlobalConfig({
     default_tier: 'flash',
     default_effort: 'off',
@@ -372,6 +391,7 @@ test('H-03, M-03, M-06, M-08, L-05: CLI ceiling, tasks[] override guard, prototy
     { sessionConfig: { inline_max_chars: -99, report_dir: '' } },
   );
   assert.equal(out.result, 'ok');
+  });
 });
 
 // ---------- H-04, M-12, L-08 ----------
@@ -453,12 +473,14 @@ test('H-05, M-01, M-11, L-04: status-shard detaches listeners, never resurrects 
   assert.equal(existsSync(w2.tmpFile), false, 'temp file must be cleaned up after dispose()');
 
   // L-04: missing / non-finite updatedAt shard is ignored as stale.
-  const shardDir = join(ISOLATED_HOME, '.config', 'dsh-crew', 'status.d');
-  mkdirSync(shardDir, { recursive: true });
-  const badShard = join(shardDir, 'hub-9999999.json');
-  writeFileSync(badShard, JSON.stringify({ writer: 'hub-9999999', updatedAt: 'not-a-date', jobs: [{ id: 'ghost-bad', status: 'running' }] }), 'utf8');
-  const merged = readMergedStatus();
-  assert.equal(merged.some((j) => j.id === 'ghost-bad'), false);
+  await withIsolatedHome(async () => {
+    const shardDir = join(ISOLATED_HOME, '.config', 'dsh-crew', 'status.d');
+    mkdirSync(shardDir, { recursive: true });
+    const badShard = join(shardDir, 'hub-9999999.json');
+    writeFileSync(badShard, JSON.stringify({ writer: 'hub-9999999', updatedAt: 'not-a-date', jobs: [{ id: 'ghost-bad', status: 'running' }] }), 'utf8');
+    const merged = readMergedStatus();
+    assert.equal(merged.some((j) => j.id === 'ghost-bad'), false);
+  });
 });
 
 // ---------- M-02, M-10 ----------
@@ -682,6 +704,7 @@ test('Audit H-01, H-03, M-04, M-09, M-26, L-01: extra adversarial inputs', async
 
   // H-03: batch tasks[] with worker: "agy" and "grok" blocked under read-only & workspace-write
   // both when permission is omitted and when explicitly passed.
+  await withIsolatedHome(async () => {
   writeGlobalConfig({
     default_tier: 'flash',
     default_effort: 'off',
@@ -738,6 +761,7 @@ test('Audit H-01, H-03, M-04, M-09, M-26, L-01: extra adversarial inputs', async
   } finally {
     delete process.env.DSH_CREW_MAX_PERMISSION;
   }
+  });
 });
 
 test('Audit L-08 & M-11: dsh-watch preserves --mode any --coalesce across 60s slice boundary; writeShardAtomically honors shouldAbort', async () => {

@@ -670,7 +670,9 @@ test('MCP server exposes permission & preset schemas and enforces ceiling/concur
       arguments: { task: 'x', allow_concurrent_cwd: true, permission: 'workspace-write' },
     });
     assert.equal(conflictRes.result.isError, true);
-    assert.match(conflictRes.result.content[0].text, /allow_concurrent_cwd requires permission="read-only"/);
+    const conflictPayload = JSON.parse(conflictRes.result.content[0].text);
+    assert.equal(conflictPayload.code, 'PERMISSION_DENIED');
+    assert.match(conflictPayload.error, /allow_concurrent_cwd requires permission="read-only"/);
 
     // Exceeding DSH_CREW_MAX_PERMISSION is refused
     const ceilingRes = await request('tools/call', {
@@ -678,7 +680,9 @@ test('MCP server exposes permission & preset schemas and enforces ceiling/concur
       arguments: { task: 'x', permission: 'full-access' },
     });
     assert.equal(ceilingRes.result.isError, true);
-    assert.match(ceilingRes.result.content[0].text, /exceeds maxPermission "read-only"/);
+    const ceilingPayload = JSON.parse(ceilingRes.result.content[0].text);
+    assert.equal(ceilingPayload.code, 'PERMISSION_DENIED');
+    assert.match(ceilingPayload.error, /exceeds maxPermission "read-only"/);
   } finally {
     child.kill();
     await new Promise((resolve) => child.once('exit', resolve));
@@ -689,14 +693,17 @@ test('server dispatches always cap child maxPermission to perm.childMaxPermissio
   const serverSource = [
     readFileSync(join(ROOT, 'src', 'server.mjs'), 'utf8'),
     readFileSync(join(ROOT, 'src', 'mcp', 'swarm-dispatch.mjs'), 'utf8'),
+    readFileSync(join(ROOT, 'src', 'mcp', 'dispatch-helpers.mjs'), 'utf8'),
+    readFileSync(join(ROOT, 'src', 'mcp', 'dispatch-validate.mjs'), 'utf8'),
+    readFileSync(join(ROOT, 'src', 'mcp', 'dispatch-runners.mjs'), 'utf8'),
     readFileSync(join(ROOT, 'src', 'mcp', 'hub-router.mjs'), 'utf8'),
   ].join('\n');
   // All Hub single/batch and local CLI dispatch sites consume one shared
   // payload/adapter; that shared construction must cap the child permission.
   assert.ok(serverSource.includes('maxPermission: perm.childMaxPermission'));
-  assert.ok(serverSource.includes('client.spawnBatch(prepared.map((item) => hubPayload(item)))'));
-  assert.ok(serverSource.includes('client.spawn(hubPayload(item))'));
-  assert.ok(serverSource.includes('const startLocalJob = async (item) =>'));
+  assert.ok(serverSource.includes('client.spawnBatch(prepared.map((item) => buildHubPayload(item,'));
+  assert.ok(serverSource.includes('client.spawn(buildHubPayload('));
+  assert.ok(serverSource.includes('export async function startLocalWorkerJob(item,'));
   assert.equal(serverSource.includes('startJob('), false, 'standalone startJob must be gone from the dispatch path');
 
   let receivedPayload = null;

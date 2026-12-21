@@ -24,6 +24,24 @@ after(() => {
   rmSync(TEST_HOME, { recursive: true, force: true });
 });
 
+// Under `node --test --test-isolation=none`, later-imported test files overwrite
+// process.env.HOME/USERPROFILE at module load before any test() runs. Re-assert
+// TEST_HOME dynamically around tests that read/write ~/.config/dsh-crew.
+async function withTestHome(fn) {
+  const prevHome = process.env.HOME;
+  const prevUserProfile = process.env.USERPROFILE;
+  process.env.HOME = TEST_HOME;
+  process.env.USERPROFILE = TEST_HOME;
+  try {
+    return await fn();
+  } finally {
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    if (prevUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = prevUserProfile;
+  }
+}
+
 function writeFakeCli(dir, baseName, jsBody) {
   const script = join(dir, `${baseName}.mjs`);
   writeFileSync(script, `#!/usr/bin/env node\n${jsBody}\n`, 'utf8');
@@ -149,58 +167,62 @@ test('M-31: downloadGeneratedImage enforces scheme, size cap, and timeout', asyn
 });
 
 test('M-31: testProvider keeps abort timer active until /models response body finishes', async () => {
-  const server = http.createServer((req, res) => {
-    if (req.url === '/models') {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ data: [{ id: 'vl-1' }] }));
-    } else if (req.url === '/chat/completions') {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ choices: [{ message: { content: 'red' } }] }));
+  await withTestHome(async () => {
+    const server = http.createServer((req, res) => {
+      if (req.url === '/models') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ data: [{ id: 'vl-1' }] }));
+      } else if (req.url === '/chat/completions') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ choices: [{ message: { content: 'red' } }] }));
+      }
+    });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    try {
+      const { port } = /** @type {import('node:net').AddressInfo} */ (server.address());
+      const res = await multimodal.testProvider({
+        id: 't1',
+        type: 'api',
+        base_url: `http://127.0.0.1:${port}`,
+        models: ['vl-1'],
+      }, 'en');
+      assert.equal(res.ok, true, JSON.stringify(res));
+      // L-15: testProvider must never leave a shared test-image.png behind.
+      assert.equal(existsSync(join(TEST_HOME, '.config', 'dsh-crew', 'test-image.png')), false);
+    } finally {
+      await new Promise((r) => server.close(r));
     }
   });
-  await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  try {
-    const { port } = /** @type {import('node:net').AddressInfo} */ (server.address());
-    const res = await multimodal.testProvider({
-      id: 't1',
-      type: 'api',
-      base_url: `http://127.0.0.1:${port}`,
-      models: ['vl-1'],
-    }, 'en');
-    assert.equal(res.ok, true, JSON.stringify(res));
-    // L-15: testProvider must never leave a shared test-image.png behind.
-    assert.equal(existsSync(join(TEST_HOME, '.config', 'dsh-crew', 'test-image.png')), false);
-  } finally {
-    await new Promise((r) => server.close(r));
-  }
 });
 
 test('L-15: concurrent testProvider calls use unique temp image paths and clean them up in finally', async () => {
-  const work = mkdtempSync(join(tmpdir(), 't2a-l15-img-'));
-  try {
-    const cli = writeFakeCli(work, 'echo-img', `
-      import { existsSync } from 'node:fs';
-      import { basename } from 'node:path';
-      const img = process.argv[2];
-      if (!existsSync(img)) process.exit(2);
-      setTimeout(() => console.log(basename(img)), 40);
-    `);
-    const entry = { id: 'cli-l15', type: 'cli', vision_command: [cli, '{image}'] };
-    const [r1, r2] = await Promise.all([
-      multimodal.testProvider(entry, 'en'),
-      multimodal.testProvider(entry, 'en'),
-    ]);
-    assert.equal(r1.ok, true, JSON.stringify(r1));
-    assert.equal(r2.ok, true, JSON.stringify(r2));
-    const p1 = r1.steps.find((s) => s.name === 'Vision call')?.detail ?? '';
-    const p2 = r2.steps.find((s) => s.name === 'Vision call')?.detail ?? '';
-    assert.notEqual(p1, p2, 'concurrent testProvider calls must use distinct temp image files');
-    assert.equal(p1.includes('test-image.png'), false);
-    const leftover = readdirSync(join(TEST_HOME, '.config', 'dsh-crew')).filter((f) => f.startsWith('test-image'));
-    assert.deepEqual(leftover, [], 'all per-request test-image temp files must be cleaned up in finally');
-  } finally {
-    rmSync(work, { recursive: true, force: true });
-  }
+  await withTestHome(async () => {
+    const work = mkdtempSync(join(tmpdir(), 't2a-l15-img-'));
+    try {
+      const cli = writeFakeCli(work, 'echo-img', `
+        import { existsSync } from 'node:fs';
+        import { basename } from 'node:path';
+        const img = process.argv[2];
+        if (!existsSync(img)) process.exit(2);
+        setTimeout(() => console.log(basename(img)), 40);
+      `);
+      const entry = { id: 'cli-l15', type: 'cli', vision_command: [cli, '{image}'] };
+      const [r1, r2] = await Promise.all([
+        multimodal.testProvider(entry, 'en'),
+        multimodal.testProvider(entry, 'en'),
+      ]);
+      assert.equal(r1.ok, true, JSON.stringify(r1));
+      assert.equal(r2.ok, true, JSON.stringify(r2));
+      const p1 = r1.steps.find((s) => s.name === 'Vision call')?.detail ?? '';
+      const p2 = r2.steps.find((s) => s.name === 'Vision call')?.detail ?? '';
+      assert.notEqual(p1, p2, 'concurrent testProvider calls must use distinct temp image files');
+      assert.equal(p1.includes('test-image.png'), false);
+      const leftover = readdirSync(join(TEST_HOME, '.config', 'dsh-crew')).filter((f) => f.startsWith('test-image'));
+      assert.deepEqual(leftover, [], 'all per-request test-image temp files must be cleaned up in finally');
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
+  });
 });
 
 test('M-31: loadDotEnv refreshes when .env mtime changes and respects runtime USERPROFILE/HOME', async () => {

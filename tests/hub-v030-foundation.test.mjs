@@ -259,9 +259,20 @@ test('settleJob writes a .dsh-reports report in a real workspace and KEEPS job.r
   assert.equal(Number.isInteger(job.settleSeq), true);
   assert.ok(job.settleSeq > 0);
 
-  // .gitignore is kept idempotent for the default report dir.
-  const gitignore = readFileSync(join(WORKSPACE, '.gitignore'), 'utf8');
-  assert.match(gitignore, /\.dsh-reports\//);
+  // L-02: non-Git workspaces must never get a .gitignore created automatically.
+  assert.equal(existsSync(join(WORKSPACE, '.gitignore')), false, 'non-git workspace must not gain a .gitignore');
+
+  // In a Git workspace, .gitignore is created/updated idempotently for the default report dir.
+  const gitWorkspace = mkdtempSync(join(tmpdir(), 'dsh-crew-v030-gitws-'));
+  try {
+    mkdirSync(join(gitWorkspace, '.git'));
+    const gitJob = await registry.spawn({ task: 'write it down in git', cwd: gitWorkspace, permission: 'workspace-write' });
+    await gitJob.promise;
+    const gitignore = readFileSync(join(gitWorkspace, '.gitignore'), 'utf8');
+    assert.match(gitignore, /\.dsh-reports\//);
+  } finally {
+    rmSync(gitWorkspace, { recursive: true, force: true });
+  }
 });
 
 test('settleJob creates no stray directories for a virtual (nonexistent) cwd', async () => {

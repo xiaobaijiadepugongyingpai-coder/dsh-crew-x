@@ -17,6 +17,9 @@ const read = (p) => readFileSync(join(root, p), 'utf8');
 const server = [
   read('src/server.mjs'),
   read('src/mcp/swarm-dispatch.mjs'),
+  read('src/mcp/dispatch-helpers.mjs'),
+  read('src/mcp/dispatch-validate.mjs'),
+  read('src/mcp/dispatch-runners.mjs'),
   read('src/mcp/hub-router.mjs'),
 ].join('\n');
 const hub = [
@@ -24,21 +27,24 @@ const hub = [
   read('src/hub/one-shot-runner.mjs'),
   read('src/hub/persistent-runner.mjs'),
   read('src/hub/routes.mjs'),
+  read('src/hub/routes-jobs.mjs'),
+  read('src/hub/routes-sessions.mjs'),
+  read('src/hub/routes-admin.mjs'),
   read('src/hub/watchdogs.mjs'),
   read('src/hub/http-helpers.mjs'),
 ].join('\n');
 const jobs = read('src/jobs.mjs');
 
 test('the shared hub and batch payload carries the validated tier binding', () => {
-  assert.ok(server.includes('bindingForTier(tier'));
+  assert.ok(server.includes('resolveTierBinding(tier, sessionConfig)'));
   assert.ok(server.includes('isBindingAllowed(binding, globalConfig)'));
   assert.ok(server.includes('...item.binding,'));
   // v0.4.0 routes every dispatch through the hub this call resolved, so the
-  // spawn sites take the PINNED client rather than the dynamic singleton — but
-  // the payload builder is still the one shared shape (`hubPayload(item)`).
-  assert.ok(server.includes('client.spawnBatch(prepared.map((item) => hubPayload(item)))'));
-  assert.ok(server.includes('client.spawn(hubPayload(item))'));
-  assert.ok(server.includes('const hubPayload = (item'));
+  // spawn sites take the PINNED client rather than the dynamic singleton — and
+  // L-28 keeps the shared payload builder in dispatch-helpers.mjs (`buildHubPayload`).
+  assert.ok(server.includes('client.spawnBatch(prepared.map((item) => buildHubPayload(item,'));
+  assert.ok(server.includes('client.spawn(buildHubPayload('));
+  assert.ok(server.includes('export function buildHubPayload('));
 });
 
 test('v0.6.0 retired standalone execution: no startJob anywhere in the dispatch path', async () => {
@@ -86,7 +92,8 @@ test('the config tool can enumerate what the host has, and says so when it canno
   // available_providers must be null (not []) when no hub is reachable: "we cannot
   // see them" is not "there are none".
   assert.ok(server.includes('available_providers: available'));
-  assert.ok(server.includes('const available = reachable ?'));
+  assert.ok(server.includes('const providersRes = reachable ? await hub.forBase(resolved.url).providers() : null;'));
+  assert.ok(server.includes('const available = providersRes && !providersRes.unavailable ? providersRes.providers : null;'));
   assert.ok(server.includes(': null;'));
 });
 
