@@ -58,7 +58,7 @@ export function installGrok({ home = homedir() } = {}) {
     toml = reenabled;
     actions.push('mcp: removed dsh-crew from disabled_mcp_servers');
   }
-  toml = removeTomlSection(toml, 'mcp_servers.dsh-crew').replace(/\n+$/, '');
+  toml = removeTomlSection(toml, 'mcp_servers.dsh-crew').replace(/(?:\r?\n)+$/, '');
   const block = `[mcp_servers.dsh-crew]\ncommand = "node"\nargs = [${tomlString(serverPath)}]\nenabled = true\n`;
   toml = toml ? `${toml}\n\n${block}` : block;
   writeFileAtomicSync(cfgFile, toml);
@@ -92,7 +92,7 @@ export function uninstallGrok({ home = homedir() } = {}) {
     after = removeFromTomlStringArray(after, 'disabled_mcp_servers', 'dsh-crew');
     if (after !== before) {
       backup(cfgFile);
-      writeFileAtomicSync(cfgFile, after.replace(/\n{3,}$/, '\n'));
+      writeFileAtomicSync(cfgFile, after.replace(/(?:\r?\n){3,}$/, '\n'));
       actions.push(`mcp: removed dsh-crew from ${cfgFile} (backup kept)`);
     }
   }

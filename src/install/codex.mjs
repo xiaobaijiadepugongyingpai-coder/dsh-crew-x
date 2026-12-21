@@ -45,7 +45,7 @@ export function installCodex({ home = homedir(), scope } = {}) {
   const bak = backup(cfgFile);
   if (bak) actions.push(`backup: ${bak}`);
   const existing = readText(cfgFile);
-  let toml = removeTomlSection(existing, 'mcp_servers.dsh-crew').replace(/\n+$/, '');
+  let toml = removeTomlSection(existing, 'mcp_servers.dsh-crew').replace(/(?:\r?\n)+$/, '');
   const block = `[mcp_servers.dsh-crew]\ncommand = "node"\nargs = [${tomlString(serverPath)}]\ntool_timeout_sec = ${CODEX_MCP_TIMEOUT_SECONDS}\n`;
   toml = toml ? `${toml}\n\n${block}` : block;
   writeFileAtomicSync(cfgFile, toml);
@@ -77,7 +77,7 @@ export function uninstallCodex({ home = homedir(), scope } = {}) {
     const after = removeTomlSection(before, 'mcp_servers.dsh-crew');
     if (after !== before) {
       backup(cfgFile);
-      writeFileAtomicSync(cfgFile, after.replace(/\n{3,}$/, '\n'));
+      writeFileAtomicSync(cfgFile, after.replace(/(?:\r?\n){3,}$/, '\n'));
       actions.push(`mcp: removed dsh-crew from ${cfgFile} (backup kept)`);
     }
   }

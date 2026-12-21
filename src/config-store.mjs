@@ -220,24 +220,34 @@ function isStrictLoopbackIpv4(host) {
  */
 function isValidLoopbackHubUrl(value) {
   if (value !== value.trim()) return false;
+  if (/[\\?#]/.test(value)) return false;
   const protoMatch = /^https?:\/\//i.exec(value);
   if (!protoMatch) return false;
   const rest = value.slice(protoMatch[0].length);
-  const authority = rest.split(/[/\\?#]/, 1)[0];
+  const authority = rest.split('/', 1)[0];
   if (!authority || /[\s@\\]/.test(authority)) return false;
 
-  // Reject encoded/non-canonical IP hosts by checking the raw authority host.
+  // Reject encoded/non-canonical IP hosts and port 0 by checking the raw authority.
   let rawHost;
+  let explicitPort = null;
   if (authority.startsWith('[')) {
     const closeIdx = authority.indexOf(']');
     if (closeIdx === -1) return false;
     rawHost = authority.slice(0, closeIdx + 1).toLowerCase();
     const afterBracket = authority.slice(closeIdx + 1);
-    if (afterBracket !== '' && !/^:\d+$/.test(afterBracket)) return false;
+    if (afterBracket !== '') {
+      const pm = /^:(\d+)$/.exec(afterBracket);
+      if (!pm) return false;
+      explicitPort = Number(pm[1]);
+    }
   } else {
     const hostPortMatch = /^([^:]+)(?::(\d+))?$/.exec(authority);
     if (!hostPortMatch) return false;
     rawHost = hostPortMatch[1].toLowerCase();
+    if (hostPortMatch[2] !== undefined) explicitPort = Number(hostPortMatch[2]);
+  }
+  if (explicitPort !== null && (!Number.isInteger(explicitPort) || explicitPort < 1 || explicitPort > 65535)) {
+    return false;
   }
   if (rawHost !== 'localhost' && rawHost !== '[::1]' && !isStrictLoopbackIpv4(rawHost)) {
     return false;
@@ -251,6 +261,7 @@ function isValidLoopbackHubUrl(value) {
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
   if (parsed.username !== '' || parsed.password !== '') return false;
+  if (parsed.search !== '' || parsed.hash !== '') return false;
   const host = parsed.hostname.toLowerCase();
   return host === 'localhost' || host === '[::1]' || isStrictLoopbackIpv4(host);
 }

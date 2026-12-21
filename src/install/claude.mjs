@@ -56,7 +56,7 @@ const MCP_TOOLS = [
  * @returns {string}
  */
 function quotePosixShellPath(p) {
-  if (/[\s'"$`\\&|;()<>]/.test(p)) {
+  if (/[^A-Za-z0-9_./:@%+=,-]/.test(p)) {
     return `'${p.replace(/'/g, `'\\''`)}'`;
   }
   return p;
@@ -71,11 +71,14 @@ function quotePosixShellPath(p) {
 function isOurStatuslineCommand(cmd, rootDir = ROOT, platform = process.platform) {
   if (typeof cmd !== 'string') return false;
   const target = join(rootDir, 'statusline', 'statusline.sh').replace(/\\/g, '/');
+  const quotedTarget = quotePosixShellPath(target);
   const normalizedCmd = cmd.replace(/\\/g, '/');
   if (platform === 'win32') {
-    return normalizedCmd.toLowerCase().includes(target.toLowerCase());
+    const lowCmd = cmd.toLowerCase();
+    const lowNorm = normalizedCmd.toLowerCase();
+    return lowNorm.includes(target.toLowerCase()) || lowCmd.includes(quotedTarget.toLowerCase());
   }
-  return normalizedCmd.includes(target);
+  return normalizedCmd.includes(target) || cmd.includes(quotedTarget);
 }
 
 /**
@@ -253,7 +256,11 @@ export async function installClaudeCode({
     ? settings.enabledPlugins
     : {};
   if (Array.isArray(settings.enabledPlugins)) {
-    for (const key of settings.enabledPlugins) if (typeof key === 'string') enabled[key] = true;
+    for (const key of settings.enabledPlugins) {
+      if (typeof key === 'string' && key !== '__proto__' && key !== 'constructor' && key !== 'prototype') {
+        enabled[key] = true;
+      }
+    }
     actions.push('migrated legacy enabledPlugins array');
   }
   enabled[PLUGIN_KEY] = true;
@@ -277,7 +284,8 @@ export async function installClaudeCode({
   }
   // Legacy `dsh-crew` rules: drop them ONLY when we migrated our own legacy
   // marketplace away, or when no third-party `dsh-crew@dsh-crew` plugin is enabled.
-  const thirdPartyLegacyActive = !migratedLegacyDshCrew && Boolean(enabled[LEGACY_PLUGIN_KEY]);
+  const thirdPartyLegacyActive = !migratedLegacyDshCrew
+    && (Boolean(enabled[LEGACY_PLUGIN_KEY]) || Boolean(markets[LEGACY_MARKETPLACE_NAME]));
   if (!thirdPartyLegacyActive) {
     const legacyDshCrew = allow.filter((r) => typeof r === 'string' && r.startsWith(LEGACY_DSH_CREW_PERM_PREFIX));
     if (legacyDshCrew.length) {
@@ -386,12 +394,12 @@ export function installHudSegment({
   const rawSegment = join(_root, 'statusline', 'worker-segment.sh');
   const segment = rawSegment.replace(/\\/g, '/');
   const quotedSegment = quotePosixShellPath(segment);
-  if (cmd.includes(segment) || cmd.includes(rawSegment)) return { ok: true, actions: ['already wired'] };
+  if (cmd.includes(segment) || cmd.includes(rawSegment) || cmd.includes(quotedSegment)) return { ok: true, actions: ['already wired'] };
   if (cmd.includes('worker-segment.sh')) {
     // Wired to a stale copy (e.g. pre-rename path) — repoint the --extra-cmd at the current segment.
     const next = cmd.replace(
-      /--extra-cmd "bash (?:'[^']*'|[^"]*?)worker-segment\.sh'?"/,
-      `--extra-cmd "bash ${quotedSegment}"`,
+      /--extra-cmd "bash (?:'(?:[^']|'\\'')*'|[^"]*?)worker-segment\.sh'?"/,
+      () => `--extra-cmd "bash ${quotedSegment}"`,
     );
     if (next === cmd) return { ok: false, actions: ['worker-segment.sh present but path not replaceable; rewire manually'] };
     const bak = backup(settingsFile);

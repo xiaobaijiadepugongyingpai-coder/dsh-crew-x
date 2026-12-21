@@ -97,15 +97,17 @@ function parseTomlHeaderKeys(line) {
   let i = isArrayTable ? 2 : 1;
   /** @type {string[]} */
   const keys = [];
+  let expectKey = true;
   while (i < trimmed.length) {
     while (i < trimmed.length && (trimmed[i] === ' ' || trimmed[i] === '\t')) i += 1;
     if (trimmed.startsWith(closeDelim, i)) {
       const rest = trimmed.slice(i + closeDelim.length).trim();
-      if (rest === '' || rest.startsWith('#')) {
-        return keys.length > 0 ? keys : null;
+      if (!expectKey && keys.length > 0 && (rest === '' || rest.startsWith('#'))) {
+        return keys;
       }
       return null;
     }
+    if (!expectKey) return null;
     if (trimmed[i] === '"') {
       let j = i + 1;
       let raw = '';
@@ -144,9 +146,11 @@ function parseTomlHeaderKeys(line) {
       if (i === start) return null;
       keys.push(trimmed.slice(start, i));
     }
+    expectKey = false;
     while (i < trimmed.length && (trimmed[i] === ' ' || trimmed[i] === '\t')) i += 1;
     if (trimmed[i] === '.') {
       i += 1;
+      expectKey = true;
       continue;
     }
     if (trimmed.startsWith(closeDelim, i)) continue;
@@ -287,11 +291,14 @@ export function removeTomlSection(toml, header) {
   const targetKeys = parseTomlHeaderKeys(`[${header}]`);
   if (!targetKeys) return toml;
   const lines = toml.split('\n');
+  const endsWithNewline = toml.endsWith('\n');
   const out = [];
   let removing = false;
   let removedAny = false;
   /** @type {null | '"""' | "'''"} */
   let mlState = null;
+
+  const isBlankLine = (l) => l.replace(/\r$/, '').trim() === '';
 
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
@@ -304,7 +311,11 @@ export function removeTomlSection(toml, header) {
           continue;
         }
         if (removing) {
-          // Drop blank lines that immediately trailed the removed section.
+          // Collapse excess blank lines that preceded the removed section to at
+          // most one blank line before the next kept section (works for LF & CRLF).
+          while (out.length >= 2 && isBlankLine(out[out.length - 1]) && isBlankLine(out[out.length - 2])) {
+            out.pop();
+          }
           removing = false;
         }
       }
@@ -314,15 +325,27 @@ export function removeTomlSection(toml, header) {
     out.push(line);
   }
   if (!removedAny) return toml;
-  // Also trim excess blank lines at the point where a section ended the file
-  // or immediately preceded the next kept section.
-  return out.join('\n').replace(/\n{3,}/g, '\n\n');
+  if (removing) {
+    // The removed section ran to EOF: trim blank lines that only existed to
+    // separate it from the previous section, preserving EOF newline style.
+    while (out.length > 0 && isBlankLine(out[out.length - 1])) {
+      out.pop();
+    }
+    if (out.length === 0) return '';
+    if (endsWithNewline) {
+      out.push('');
+    } else {
+      out[out.length - 1] = out[out.length - 1].replace(/\r$/, '');
+    }
+  }
+  return out.join('\n');
 }
 
 /**
- * Remove an exact string value from an inline TOML array assignment such as
- * `disabled_mcp_servers = ["dsh-crew", "other"]` without disturbing other
- * entries, quoted substrings like `"dsh-crew-extra"`, or trailing comments.
+ * Remove an exact string value from a TOML string array assignment (single-line
+ * or multiline) such as `disabled_mcp_servers = ["dsh-crew", "other"]` without
+ * disturbing other entries, quoted substrings like `"dsh-crew-extra"`, strings
+ * containing `]`, comments, or multiline triple-quoted string bodies.
  * @param {string} toml
  * @param {string} key
  * @param {string} value
@@ -330,38 +353,220 @@ export function removeTomlSection(toml, header) {
  */
 export function removeFromTomlStringArray(toml, key, value) {
   const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const lineRe = new RegExp(`^(\\s*${escapedKey}\\s*=\\s*\\[)([^\\]]*)(\\]\\s*(?:#.*)?)$`);
-  /** @type {null | '"""' | "'''"} */
-  let mlState = null;
-  return toml.split('\n').map((line) => {
-    const wasInMl = mlState !== null;
-    mlState = advanceTomlMultilineState(line, mlState);
-    if (wasInMl) return line;
-    const cr = line.endsWith('\r') ? '\r' : '';
-    const body = cr ? line.slice(0, -1) : line;
-    const m = lineRe.exec(body);
-    if (!m) return line;
-    const items = [];
-    const inner = m[2];
-    const tokenRe = /"((?:\\.|[^"\\])*)"|'([^']*)'/g;
-    let tok;
-    let changed = false;
-    while ((tok = tokenRe.exec(inner)) !== null) {
-      let decoded;
-      if (tok[1] !== undefined) {
-        try { decoded = JSON.parse(`"${tok[1]}"`); } catch { decoded = tok[1]; }
-      } else {
-        decoded = tok[2];
+  const assignStartRe = new RegExp(`^[ \\t]*${escapedKey}[ \\t]*=[ \\t]*\\[`);
+  let i = 0;
+  let atLineStart = true;
+  let out = '';
+  let lastCopied = 0;
+  let anyChanged = false;
+
+  while (i < toml.length) {
+    if (atLineStart) {
+      const m = assignStartRe.exec(toml.slice(i));
+      if (m) {
+        const bracketOpen = i + m[0].length - 1;
+        // Scan from bracketOpen + 1 to the matching closing `]`, respecting
+        // quoted strings and `#` comments inside the array.
+        let j = bracketOpen + 1;
+        let bracketClose = -1;
+        /** @type {Array<{ start: number, end: number, raw: string, decoded: string }>} */
+        const tokens = [];
+        while (j < toml.length) {
+          const ch = toml[j];
+          if (ch === '#') {
+            while (j < toml.length && toml[j] !== '\n') j += 1;
+            continue;
+          }
+          if (toml.startsWith('"""', j)) {
+            j += 3;
+            while (j < toml.length) {
+              if (toml[j] === '\\') { j += 2; continue; }
+              if (toml.startsWith('"""', j)) {
+                let run = 0;
+                while (toml[j + run] === '"') run += 1;
+                if (run >= 3 && run <= 5) { j += run; break; }
+              }
+              j += 1;
+            }
+            continue;
+          }
+          if (toml.startsWith("'''", j)) {
+            j += 3;
+            while (j < toml.length) {
+              if (toml.startsWith("'''", j)) {
+                let run = 0;
+                while (toml[j + run] === "'") run += 1;
+                if (run >= 3 && run <= 5) { j += run; break; }
+              }
+              j += 1;
+            }
+            continue;
+          }
+          if (ch === '"') {
+            const start = j;
+            j += 1;
+            let rawInner = '';
+            while (j < toml.length) {
+              if (toml[j] === '\\' && j + 1 < toml.length) {
+                rawInner += toml[j] + toml[j + 1];
+                j += 2;
+                continue;
+              }
+              if (toml[j] === '"') { j += 1; break; }
+              rawInner += toml[j];
+              j += 1;
+            }
+            let decoded;
+            try { decoded = JSON.parse(`"${rawInner}"`); } catch { decoded = rawInner; }
+            tokens.push({ start, end: j, raw: toml.slice(start, j), decoded });
+            continue;
+          }
+          if (ch === "'") {
+            const start = j;
+            j += 1;
+            while (j < toml.length && toml[j] !== "'") j += 1;
+            if (j < toml.length) j += 1;
+            const decoded = toml.slice(start + 1, j - 1);
+            tokens.push({ start, end: j, raw: toml.slice(start, j), decoded });
+            continue;
+          }
+          if (ch === ']') {
+            bracketClose = j;
+            break;
+          }
+          j += 1;
+        }
+
+        if (bracketClose !== -1) {
+          const matched = tokens.filter((t) => t.decoded === value);
+          if (matched.length > 0) {
+            anyChanged = true;
+            const kept = tokens.filter((t) => t.decoded !== value);
+            const inner = toml.slice(bracketOpen + 1, bracketClose);
+            const isMultiline = inner.includes('\n');
+            let replacement;
+            if (!isMultiline) {
+              replacement = `[${kept.map((t) => t.raw).join(', ')}]`;
+            } else if (kept.length === 0) {
+              replacement = '[]';
+            } else {
+              // Remove matched tokens from the multiline array body while
+              // preserving indentation, comments, and remaining items.
+              /** @type {Array<[number, number]>} */
+              const cuts = [];
+              for (const tok of matched) {
+                const relStart = tok.start - (bracketOpen + 1);
+                const relEnd = tok.end - (bracketOpen + 1);
+                const lineStart = inner.lastIndexOf('\n', relStart - 1) + 1;
+                const nlIdx = inner.indexOf('\n', relEnd);
+                const lineEnd = nlIdx === -1 ? inner.length : nlIdx + 1;
+                const beforeOnLine = inner.slice(lineStart, relStart);
+                const afterOnLine = inner.slice(relEnd, nlIdx === -1 ? inner.length : nlIdx).replace(/\r$/, '');
+                const aloneOnLine = /^[ \t]*$/.test(beforeOnLine) && /^[ \t]*,?[ \t]*(?:#.*)?$/.test(afterOnLine);
+                if (aloneOnLine && nlIdx !== -1) {
+                  cuts.push([lineStart, lineEnd]);
+                } else {
+                  // Shared line with another element: remove token + adjacent comma.
+                  let cutStart = relStart;
+                  let cutEnd = relEnd;
+                  const trailingComma = /^[ \t]*,[ \t]*/.exec(inner.slice(relEnd));
+                  if (trailingComma) {
+                    cutEnd += trailingComma[0].length;
+                  } else {
+                    const leadingComma = /,[ \t]*$/.exec(inner.slice(lineStart, relStart));
+                    if (leadingComma) {
+                      cutStart -= leadingComma[0].length;
+                    }
+                  }
+                  cuts.push([cutStart, cutEnd]);
+                }
+              }
+              cuts.sort((a, b) => a[0] - b[0]);
+              let rebuilt = '';
+              let pos = 0;
+              for (const [s, e] of cuts) {
+                const clampedS = Math.max(s, pos);
+                if (clampedS > pos) rebuilt += inner.slice(pos, clampedS);
+                pos = Math.max(pos, e);
+              }
+              rebuilt += inner.slice(pos);
+              replacement = `[${rebuilt}]`;
+            }
+            out += toml.slice(lastCopied, bracketOpen) + replacement;
+            lastCopied = bracketClose + 1;
+            i = bracketClose + 1;
+            atLineStart = false;
+            continue;
+          }
+          i = bracketClose + 1;
+          atLineStart = false;
+          continue;
+        }
       }
-      if (decoded === value) {
-        changed = true;
-        continue;
-      }
-      items.push(tok[0]);
     }
-    if (!changed) return line;
-    return `${m[1]}${items.join(', ')}${m[3]}${cr}`;
-  }).join('\n');
+
+    const ch = toml[i];
+    if (ch === '\n') {
+      atLineStart = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '#') {
+      while (i < toml.length && toml[i] !== '\n') i += 1;
+      continue;
+    }
+    if (toml.startsWith('"""', i)) {
+      i += 3;
+      while (i < toml.length) {
+        if (toml[i] === '\\') { i += 2; continue; }
+        if (toml.startsWith('"""', i)) {
+          let run = 0;
+          while (toml[i + run] === '"') run += 1;
+          if (run >= 3 && run <= 5) { i += run; break; }
+        }
+        i += 1;
+      }
+      atLineStart = false;
+      continue;
+    }
+    if (toml.startsWith("'''", i)) {
+      i += 3;
+      while (i < toml.length) {
+        if (toml.startsWith("'''", i)) {
+          let run = 0;
+          while (toml[i + run] === "'") run += 1;
+          if (run >= 3 && run <= 5) { i += run; break; }
+        }
+        i += 1;
+      }
+      atLineStart = false;
+      continue;
+    }
+    if (ch === '"') {
+      i += 1;
+      while (i < toml.length) {
+        if (toml[i] === '\\') { i += 2; continue; }
+        if (toml[i] === '"' || toml[i] === '\n') { i += 1; break; }
+        i += 1;
+      }
+      atLineStart = false;
+      continue;
+    }
+    if (ch === "'") {
+      i += 1;
+      while (i < toml.length && toml[i] !== "'" && toml[i] !== '\n') i += 1;
+      if (i < toml.length && toml[i] === "'") i += 1;
+      atLineStart = false;
+      continue;
+    }
+    if (ch !== ' ' && ch !== '\t' && ch !== '\r') {
+      atLineStart = false;
+    }
+    i += 1;
+  }
+
+  if (!anyChanged) return toml;
+  return out + toml.slice(lastCopied);
 }
 
 /**

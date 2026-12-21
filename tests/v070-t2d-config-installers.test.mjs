@@ -556,3 +556,146 @@ test('M-33: uninstallCodex respects scope=project and never deletes global promp
     process.chdir(savedCwd);
   }
 });
+
+// ---------- Wave 2 Adversarial Audit Regression Tests ----------
+
+test('audit M-28: removeFromTomlStringArray handles multiline arrays, comments, single-element, and ] in strings', () => {
+  // Multiline array with comments and trailing comma.
+  const multiline = [
+    'disabled_mcp_servers = [',
+    '  # keep this comment',
+    '  "foo",',
+    '  "dsh-crew", # temp disabled',
+    '  "bar",',
+    ']',
+    '',
+    '[mcp_servers.foo]',
+    'command = "npx"',
+    '',
+  ].join('\n');
+  const afterMulti = removeFromTomlStringArray(multiline, 'disabled_mcp_servers', 'dsh-crew');
+  assert.equal(afterMulti.includes('"dsh-crew"'), false, afterMulti);
+  assert.ok(afterMulti.includes('# keep this comment'), afterMulti);
+  assert.ok(afterMulti.includes('"foo",'), afterMulti);
+  assert.ok(afterMulti.includes('"bar",'), afterMulti);
+  assert.ok(afterMulti.includes('[mcp_servers.foo]\ncommand = "npx"\n'), afterMulti);
+
+  // Multiline single-element array collapses cleanly to [].
+  const singleMulti = 'disabled_mcp_servers = [\n  "dsh-crew",\n]\n';
+  assert.equal(
+    removeFromTomlStringArray(singleMulti, 'disabled_mcp_servers', 'dsh-crew'),
+    'disabled_mcp_servers = []\n',
+  );
+
+  // Single-line array containing `]` inside another quoted element.
+  const bracketInStr = 'disabled_mcp_servers = ["a]b", "dsh-crew", "c"] # trailing\n';
+  assert.equal(
+    removeFromTomlStringArray(bracketInStr, 'disabled_mcp_servers', 'dsh-crew'),
+    'disabled_mcp_servers = ["a]b", "c"] # trailing\n',
+  );
+
+  // Must not mutate inside multiline triple-quoted string.
+  const insideMl = 'note = """\ndisabled_mcp_servers = ["dsh-crew"]\n"""\n';
+  assert.equal(removeFromTomlStringArray(insideMl, 'disabled_mcp_servers', 'dsh-crew'), insideMl);
+});
+
+test('audit M-28: removeTomlSection preserves unrelated multiline newlines, CRLF, escaped quotes, and EOF without newline', () => {
+  // Unrelated section with 3+ consecutive newlines inside """ and escaped \" inside """.
+  const tricky = [
+    '[other]',
+    'desc = """',
+    'line1',
+    '',
+    '',
+    'escaped \\" [mcp_servers.dsh-crew]',
+    '"""',
+    '',
+    '[mcp_servers.dsh-crew]',
+    'command = "node"',
+  ].join('\n'); // intentionally NO trailing newline
+  const cleaned = removeTomlSection(tricky, 'mcp_servers.dsh-crew');
+  assert.equal(hasTomlSection(cleaned, 'mcp_servers.dsh-crew'), false);
+  assert.ok(cleaned.includes('line1\n\n\nescaped \\" [mcp_servers.dsh-crew]\n"""'), cleaned);
+  assert.equal(cleaned.endsWith('"""'), true, `unexpected trailing whitespace: ${JSON.stringify(cleaned)}`);
+
+  // CRLF line endings + EOF without trailing newline.
+  const crlf = '[keep]\r\na = 1\r\n\r\n[mcp_servers.dsh-crew]\r\ncommand = "node"';
+  const cleanedCrlf = removeTomlSection(crlf, 'mcp_servers.dsh-crew');
+  assert.equal(cleanedCrlf, '[keep]\r\na = 1');
+
+  // Trailing-dot invalid header is not matched.
+  const badHeader = '[mcp_servers.dsh-crew.]\ncommand = "node"\n';
+  assert.equal(hasTomlSection(badHeader, 'mcp_servers.dsh-crew'), false);
+});
+
+test('audit H-16 & M-29: single-quote and $ paths survive statusLine uninstall and installHudSegment idempotence/repoint', async () => {
+  const quoteRoot = join(tmpRoot, "O'Brien $HOME", 'dsh-crew-x');
+  const home = makeHome('audit-quote-root');
+
+  await installClaudeCode({
+    home,
+    statusline: true,
+    skipCli: true,
+    _root: quoteRoot,
+    _platform: 'win32',
+    _findBash: () => 'C:\\Program Files\\Git\\bin\\bash.exe',
+  });
+  const s1 = JSON.parse(readFileSync(join(home, '.claude', 'settings.json'), 'utf8'));
+  assert.ok(s1.statusLine.command.includes("'\\''"), `expected POSIX single-quote escape: ${s1.statusLine.command}`);
+
+  // Uninstall MUST recognize and remove our single-quote-escaped statusLine.
+  await uninstallClaudeCode({ home, skipCli: true, _root: quoteRoot, _platform: 'win32' });
+  const s2 = JSON.parse(readFileSync(join(home, '.claude', 'settings.json'), 'utf8'));
+  assert.equal(s2.statusLine, undefined, 'uninstall must remove our own statusLine even with single quote in path');
+
+  // installHudSegment: idempotence and repoint with `'` and `$&` in path.
+  const hHud = makeHome('audit-hud-special');
+  mkdirSync(join(hHud, '.claude'), { recursive: true });
+  writeFileSync(join(hHud, '.claude', 'settings.json'), JSON.stringify({
+    statusLine: { type: 'command', command: 'exec node claude-hud.js' },
+  }));
+  const r1 = installHudSegment({
+    home: hHud,
+    _root: quoteRoot,
+    _platform: 'win32',
+    _findBash: () => 'C:\\Program Files\\Git\\bin\\bash.exe',
+  });
+  assert.equal(r1.ok, true);
+  // Second call must detect already wired (idempotent).
+  const r2 = installHudSegment({
+    home: hHud,
+    _root: quoteRoot,
+    _platform: 'win32',
+    _findBash: () => 'C:\\Program Files\\Git\\bin\\bash.exe',
+  });
+  assert.deepEqual(r2, { ok: true, actions: ['already wired'] });
+
+  // Repoint to a path containing `$&` must NOT expand JS replace special tokens.
+  const dollarRoot = join(tmpRoot, 'dir $& test', 'dsh-crew-x');
+  const r3 = installHudSegment({
+    home: hHud,
+    _root: dollarRoot,
+    _platform: 'win32',
+    _findBash: () => 'C:\\Program Files\\Git\\bin\\bash.exe',
+  });
+  assert.equal(r3.ok, true, JSON.stringify(r3));
+  const hudCmd = JSON.parse(readFileSync(join(hHud, '.claude', 'settings.json'), 'utf8')).statusLine.command;
+  assert.ok(hudCmd.includes('dir $& test/dsh-crew-x/statusline/worker-segment.sh'), hudCmd);
+});
+
+test('audit M-26: hub_url rejects port 0, backslashes, query strings, and fragments', () => {
+  setHome(makeHome('audit-m26'));
+  for (const badUrl of [
+    'http://127.0.0.1:0',
+    'http://[::1]:0',
+    'http://127.0.0.1:3080?token=abc',
+    'http://127.0.0.1:3080#frag',
+    'http://127.0.0.1:3080\\@evil.com',
+  ]) {
+    assert.throws(
+      () => store.writeGlobalConfig({ hub_url: badUrl }),
+      (err) => err instanceof store.ConfigValidationError,
+      `expected hub_url=${JSON.stringify(badUrl)} to be rejected`,
+    );
+  }
+});
