@@ -29,7 +29,6 @@ import {
 import {
   HubRequestError,
   createPersistentSessionRecord,
-  resolvePersistedApprovalPolicy,
   resolvePersistedSessionPreset,
   snapshotEvents,
   summarizePersistentSession,
@@ -143,7 +142,6 @@ export async function openAgentHandle(registry, rec, { attemptCwd, attemptSessio
   const turnLive = isJobLive(turnJob);
   if (turnLive && rec.status !== 'closed' && registry.stillOwnsTurn(rec, turnJob)) {
     rec.handle = handle;
-    rec.approvalPolicy = null;
   }
   if (turnLive) {
     turnJob.handle = handle;
@@ -212,12 +210,7 @@ export async function runPersistentAttempt(registry, rec, job, {
     }
     await handle.agent.session.append('sandbox/mode', { mode: perm.effective_sandbox_mode });
     if (!isTurnLive(registry, rec, job)) return { aclFailed: false };
-    const nextApprovalPolicy = await syncApprovalPolicy(
-      handle.agent.session,
-      job.onApproval,
-      rec.approvalPolicy,
-    );
-    if (rec.handle === handle) rec.approvalPolicy = nextApprovalPolicy;
+    await syncApprovalPolicy(handle.agent.session, job.onApproval);
     if (!isTurnLive(registry, rec, job)) return { aclFailed: false };
     job.permission = perm.permission;
     job.effective_sandbox_mode = perm.effective_sandbox_mode;
@@ -439,7 +432,6 @@ export function startPersistentTurn(registry, rec, spec) {
     rec.isolation = 'git-worktree';
     rec.degradedFrom = perm.effective_sandbox_mode;
     rec.dshSessionId = `${rec.sessionId}-wt`;
-    rec.approvalPolicy = null;
     writeWorktreeMarker({
       worktreePath: rec.worktreePath,
       facts: {
@@ -772,7 +764,6 @@ export async function recoverPersistentSessionOnce(registry, sessionId, spec = {
   rec.handle = handle;
   rec.turns = countSettledTurns(handle?.agent?.session);
   rec.preset = resolvePersistedSessionPreset(handle?.agent?.session) ?? rec.preset ?? null;
-  rec.approvalPolicy = resolvePersistedApprovalPolicy(handle?.agent?.session);
   rec.lastActiveAt = Date.now();
   if (persistedWorktree !== null) rec.recoveredDegradation = true;
   registry.persistentSessions.set(sessionId, rec);

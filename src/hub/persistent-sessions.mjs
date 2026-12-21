@@ -113,16 +113,14 @@ export function resolvePersistedApprovalPolicy(session) {
 }
 
 /**
- * Synchronize DSH's durable `approval/policy` with `onApproval` idempotently,
- * treating the persisted session log as authoritative over any cached value.
+ * Synchronize DSH's durable `approval/policy` with `onApproval` idempotently.
  *
  * @param {any} session
  * @param {unknown} onApproval
- * @param {import('../types.d.ts').DshApprovalPolicy | null} [fallbackPolicy]
  * @returns {Promise<import('../types.d.ts').DshApprovalPolicy | null>}
  */
-export async function syncApprovalPolicy(session, onApproval, fallbackPolicy = null) {
-  const current = resolvePersistedApprovalPolicy(session) ?? fallbackPolicy;
+export async function syncApprovalPolicy(session, onApproval) {
+  const current = resolvePersistedApprovalPolicy(session);
   const desired = dshApprovalPolicyFor(onApproval);
   if (desired === 'never') {
     if (current !== 'never') {
@@ -300,7 +298,6 @@ export function createPersistentSessionRecord({
     lastActiveAt: lastActiveAt ?? now,
     handle: null,
     activeJob: null,
-    approvalPolicy: null,
     createdAt: createdAt ?? now,
   };
 }

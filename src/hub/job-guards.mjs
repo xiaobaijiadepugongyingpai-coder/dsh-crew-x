@@ -19,9 +19,6 @@ export const DEFAULT_DISPOSE_TIMEOUT_MS = 5_000;
 /** No session event for this long means the worker stalled. `0` disables. */
 export const DEFAULT_STALL_TIMEOUT_SEC = 180;
 
-/** @type {readonly ['abort', 'wait', 'deny']} */
-export const ON_APPROVAL_POLICIES = Object.freeze(['abort', 'wait', 'deny']);
-
 /** Maximum denied-approval audit records retained per job. */
 export const MAX_DENIED_APPROVALS = 20;
 

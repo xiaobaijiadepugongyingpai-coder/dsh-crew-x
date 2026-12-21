@@ -1510,8 +1510,6 @@ test('one-shot cancel() signals agent.cancel({ kind: "user" }) before dispose wh
 });
 
 test('on_approval deny domain helpers map deny to never and abort/wait/unknown to ask', () => {
-  assert.deepEqual(guards.ON_APPROVAL_POLICIES, ['abort', 'wait', 'deny']);
-  assert.equal(hubMod.ON_APPROVAL_POLICIES, guards.ON_APPROVAL_POLICIES);
   assert.equal(guards.MAX_DENIED_APPROVALS, 20);
   assert.equal(typeof guards.dshApprovalPolicyFor, 'function');
   assert.equal(hubMod.dshApprovalPolicyFor, guards.dshApprovalPolicyFor);

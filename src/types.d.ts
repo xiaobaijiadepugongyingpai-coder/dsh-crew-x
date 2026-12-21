@@ -380,7 +380,6 @@ export interface PersistentSessionRecord {
   activeJob: JobRecord | null;
   createdAt: number;
   permission?: WorkerPermission;
-  approvalPolicy?: DshApprovalPolicy | null;
   stallTimeoutSec?: number;
   recoveredDegradation?: boolean;
   turnWatchdogTimer?: any;

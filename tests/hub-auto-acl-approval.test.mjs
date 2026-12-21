@@ -114,6 +114,7 @@ function makeCtx({ onFollowup } = {}) {
       header: { cwd: record.cwd },
       events: [],
       async append(type, data) {
+        this.events.push({ type, data });
         log.appends.push({ type, mode: data?.mode, policy: data?.policy, sessionId: options.sessionId });
       },
     };
@@ -634,7 +635,6 @@ test("persistent auto + on_approval: 'deny' degrades onto -wt session and re-app
 
   const rec = registry.persistentSessions.get(turn.sessionId);
   assert.equal(rec.dshSessionId, `${turn.sessionId}-wt`);
-  assert.equal(rec.approvalPolicy, 'never');
 
   const wtPolicyAppends = fake.log.appends.filter((a) => a.sessionId === `${turn.sessionId}-wt` && a.type === 'approval/policy');
   assert.deepEqual(wtPolicyAppends.map((a) => a.policy), ['never']);
