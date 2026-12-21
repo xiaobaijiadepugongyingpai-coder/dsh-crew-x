@@ -1,11 +1,13 @@
 // Configuration state hook for DSH Crew X: owns the config snapshot, the
 // backend-reported active hubUrl, the serialized configSaveChainRef write queue,
-// and validated draft state with Escape rollback semantics.
+// per-field optimistic rollback on save failure, and validated draft state with
+// Escape rollback semantics.
 
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { isValidHubProfile } from '../../hub-profile.mjs';
+import { isValidClientHubUrl } from '../client-helpers';
 import type { Copy } from '../copy';
-import type { ClientPostFn, CrewConfig } from '../types';
+import { errorMessage, type ClientPostFn, type CrewConfig } from '../types';
 
 export const TIMEOUT_MIN = 60;
 export const TIMEOUT_MAX = 7200;
@@ -16,26 +18,129 @@ export const HUB_IDLE_MAX = 86400;
 export const HUB_BOOT_MIN = 1;
 export const HUB_BOOT_MAX = 120;
 
+export interface SavePatchResult {
+  ok: boolean;
+  config?: CrewConfig;
+  error?: string;
+}
+
 export interface UseCrewConfigArgs {
   copy: Copy;
   post: ClientPostFn;
   setNotice: (msg: string) => void;
+  /** Optional shared timed notice callback (M-45); falls back to internal ref timer. */
+  showNotice?: (msg: string, autoClearMs?: number) => void;
 }
 
-export function useCrewConfig({ copy, post, setNotice }: UseCrewConfigArgs) {
-  const [config, setConfig] = useState<CrewConfig | null>(null);
+function mergeServerWithPending(
+  serverConfig: CrewConfig,
+  currentConfig: CrewConfig | null,
+  fieldSeq: Partial<Record<keyof CrewConfig, number>>,
+  settledSeq: number,
+): CrewConfig {
+  if (!currentConfig) return serverConfig;
+  const merged = { ...serverConfig } as Record<string, unknown>;
+  const currentRec = currentConfig as unknown as Record<string, unknown>;
+  for (const key of Object.keys(fieldSeq) as Array<keyof CrewConfig>) {
+    const kSeq = fieldSeq[key];
+    if (kSeq !== undefined && kSeq > settledSeq) {
+      merged[key] = currentRec[key];
+    }
+  }
+  return merged as unknown as CrewConfig;
+}
+
+function rollbackFailedFields(
+  currentConfig: CrewConfig | null,
+  committedConfig: CrewConfig | null,
+  patch: Partial<CrewConfig>,
+  fieldSeq: Partial<Record<keyof CrewConfig, number>>,
+  failedSeq: number,
+): CrewConfig | null {
+  if (!currentConfig || !committedConfig) return currentConfig;
+  let changed = false;
+  const next = { ...currentConfig } as Record<string, unknown>;
+  const committedRec = committedConfig as unknown as Record<string, unknown>;
+  for (const key of Object.keys(patch) as Array<keyof CrewConfig>) {
+    if (fieldSeq[key] !== failedSeq) continue;
+    changed = true;
+    if (key in committedRec) {
+      next[key] = committedRec[key];
+    } else {
+      delete next[key];
+    }
+  }
+  return changed ? (next as unknown as CrewConfig) : currentConfig;
+}
+
+export function useCrewConfig({ copy, post, setNotice, showNotice }: UseCrewConfigArgs) {
+  const [config, setConfigState] = useState<CrewConfig | null>(null);
   const [hubUrl, setHubUrl] = useState<string | null>(null);
 
+  const configRef = useRef<CrewConfig | null>(null);
+  const committedConfigRef = useRef<CrewConfig | null>(null);
+  const patchSeqRef = useRef(0);
+  const fieldSeqRef = useRef<Partial<Record<keyof CrewConfig, number>>>({});
+  const failedFieldErrorsRef = useRef<Partial<Record<keyof CrewConfig, string>>>({});
+  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    configRef.current = config;
+  }, [config]);
+
+  useEffect(() => () => {
+    if (noticeTimerRef.current !== null) {
+      clearTimeout(noticeTimerRef.current);
+      noticeTimerRef.current = null;
+    }
+  }, []);
+
+  const notifyTimed = useCallback((msg: string, autoClearMs?: number) => {
+    if (showNotice) {
+      showNotice(msg, autoClearMs);
+      return;
+    }
+    if (noticeTimerRef.current !== null) {
+      clearTimeout(noticeTimerRef.current);
+      noticeTimerRef.current = null;
+    }
+    setNotice(msg);
+    if (autoClearMs && autoClearMs > 0) {
+      noticeTimerRef.current = setTimeout(() => {
+        noticeTimerRef.current = null;
+        setNotice('');
+      }, autoClearMs);
+    }
+  }, [setNotice, showNotice]);
+
+  const setConfig = useCallback((updater: CrewConfig | null | ((prev: CrewConfig | null) => CrewConfig | null)) => {
+    setConfigState((prev) => {
+      const next = typeof updater === 'function' ? updater(prev) : updater;
+      configRef.current = next;
+      return next;
+    });
+  }, []);
+
+  /** Record the authoritative config returned by the hub (GET/POST /config). */
+  const setCommittedConfig = useCallback((serverConfig: CrewConfig, settledSeq?: number) => {
+    committedConfigRef.current = serverConfig;
+    setConfigState((prev) => {
+      const next = settledSeq !== undefined
+        ? mergeServerWithPending(serverConfig, prev, fieldSeqRef.current, settledSeq)
+        : serverConfig;
+      configRef.current = next;
+      return next;
+    });
+  }, []);
+
   // Issue #1: every /config write is tracked here as a serialized tail Promise.
-  // A save is fire-and-forget for the UI (the field already shows the new
-  // value), but the probe CANNOT start before the write lands: the hub checks
-  // the requested provider/model against the config on disk, so a probe that
-  // overtakes its own save is refused with 403 MODEL_NOT_ALLOWED while the
-  // dropdown visibly says the route is fine.
+  // A save is optimistic for the UI, but the probe waits for this tail and
+  // aborts cleanly if the relevant binding save failed (H-17).
   const configSaveChainRef = useRef<Promise<void>>(Promise.resolve());
 
   // Draft-validated fields: null = follow the saved config value. An invalid
-  // draft shows an inline error and is never written to disk; Escape reverts it.
+  // draft keeps the user's input visible alongside the inline error (L-30);
+  // Escape reverts it cleanly.
   const [timeoutDraft, setTimeoutDraft] = useState<string | null>(null);
   const [timeoutError, setTimeoutError] = useState('');
 
@@ -52,33 +157,68 @@ export function useCrewConfig({ copy, post, setNotice }: UseCrewConfigArgs) {
   const [hubBootError, setHubBootError] = useState('');
 
   const [hubUrlDraft, setHubUrlDraft] = useState<string | null>(null);
+  const [hubUrlError, setHubUrlError] = useState('');
 
-  const applyPatch = useCallback((patch: Partial<CrewConfig>) => {
-    // Chain every write so saves land in the order the user made them (two
-    // quick dropdown changes must not race each other either), and expose the
-    // chain's tail so the connectivity probe can wait for it.
+  const getFieldSaveError = useCallback((keys: ReadonlyArray<keyof CrewConfig>): string | null => {
+    for (const k of keys) {
+      const msg = failedFieldErrorsRef.current[k];
+      if (msg) return msg;
+    }
+    return null;
+  }, []);
+
+  const applyPatch = useCallback((patch: Partial<CrewConfig>): Promise<SavePatchResult> => {
+    const seq = ++patchSeqRef.current;
+    const keys = Object.keys(patch) as Array<keyof CrewConfig>;
+    for (const key of keys) {
+      fieldSeqRef.current[key] = seq;
+    }
+    let outcome: SavePatchResult = { ok: false, error: 'save failed' };
+
     const run = configSaveChainRef.current.then(async () => {
-      const r = await post<{ ok?: boolean; config?: CrewConfig }>('/config', patch);
-      if (r.ok && r.config) {
-        setConfig(r.config);
-        setNotice(copy.saved);
-        setTimeout(() => setNotice(''), 1500);
+      try {
+        const r = await post<{ ok?: boolean; config?: CrewConfig; error?: string }>('/config', patch);
+        if (r.ok && r.config) {
+          for (const key of keys) {
+            if (fieldSeqRef.current[key] === seq) {
+              delete failedFieldErrorsRef.current[key];
+            }
+          }
+          setCommittedConfig(r.config, seq);
+          notifyTimed(copy.saved, 1500);
+          outcome = { ok: true, config: r.config };
+        } else {
+          const msg = String(r.error ?? 'save failed');
+          for (const key of keys) {
+            if (fieldSeqRef.current[key] === seq) {
+              failedFieldErrorsRef.current[key] = msg;
+            }
+          }
+          setConfig((prev) => rollbackFailedFields(prev, committedConfigRef.current, patch, fieldSeqRef.current, seq));
+          notifyTimed(copy.saveFailed(msg));
+          outcome = { ok: false, error: msg };
+        }
+      } catch (e) {
+        const msg = errorMessage(e);
+        for (const key of keys) {
+          if (fieldSeqRef.current[key] === seq) {
+            failedFieldErrorsRef.current[key] = msg;
+          }
+        }
+        setConfig((prev) => rollbackFailedFields(prev, committedConfigRef.current, patch, fieldSeqRef.current, seq));
+        notifyTimed(copy.saveFailed(msg));
+        outcome = { ok: false, error: msg };
       }
-    }).catch(() => {});
+    });
     configSaveChainRef.current = run;
-    return run;
-  }, [post, copy, setNotice]);
+    return run.then(() => outcome);
+  }, [post, copy, notifyTimed, setCommittedConfig, setConfig]);
 
-  /** Selects & checkboxes: apply immediately. */
+  /** Selects & checkboxes: apply immediately with rollback on save error. */
   const field = useCallback(<K extends keyof CrewConfig>(key: K, value: CrewConfig[K]) => {
     setConfig((c) => (c ? { ...c, [key]: value } : c));
     void applyPatch({ [key]: value } as Partial<CrewConfig>);
-  }, [applyPatch]);
-
-  /** Text/number inputs: track locally, apply on blur. */
-  const fieldLocal = useCallback(<K extends keyof CrewConfig>(key: K, value: CrewConfig[K]) => {
-    setConfig((c) => (c ? { ...c, [key]: value } : c));
-  }, []);
+  }, [applyPatch, setConfig]);
 
   /** Default per-job timeout (seconds, 60..7200). */
   const timeoutSaved = (() => {
@@ -88,14 +228,14 @@ export function useCrewConfig({ copy, post, setNotice }: UseCrewConfigArgs) {
   const commitTimeout = () => {
     if (timeoutDraft === null) return;
     const raw = timeoutDraft.trim();
-    setTimeoutDraft(null);
-    if (raw === '') { setTimeoutError(''); return; }
+    if (raw === '') { setTimeoutDraft(null); setTimeoutError(''); return; }
     const n = Number(raw);
     if (!Number.isInteger(n) || n < TIMEOUT_MIN || n > TIMEOUT_MAX) {
       setTimeoutError(copy.timeoutInvalid(TIMEOUT_MIN, TIMEOUT_MAX));
       return;
     }
     setTimeoutError('');
+    setTimeoutDraft(null);
     if (n === timeoutSaved) return;
     setConfig((c) => (c ? { ...c, default_timeout_seconds: n } : c));
     void applyPatch({ default_timeout_seconds: n });
@@ -109,14 +249,14 @@ export function useCrewConfig({ copy, post, setNotice }: UseCrewConfigArgs) {
   const commitIdleMinutes = () => {
     if (idleMinutesDraft === null) return;
     const raw = idleMinutesDraft.trim();
-    setIdleMinutesDraft(null);
-    if (raw === '') { setIdleMinutesError(''); return; } // empty draft = revert
+    if (raw === '') { setIdleMinutesDraft(null); setIdleMinutesError(''); return; } // empty draft = revert
     const n = Number(raw);
     if (!Number.isInteger(n) || n < IDLE_MINUTES_MIN || n > IDLE_MINUTES_MAX) {
       setIdleMinutesError(copy.persistentIdleInvalid(IDLE_MINUTES_MIN, IDLE_MINUTES_MAX));
       return;
     }
     setIdleMinutesError('');
+    setIdleMinutesDraft(null);
     if (n === idleMinutesSaved) return;
     setConfig((c) => (c ? { ...c, persistent_session_idle_timeout_minutes: n } : c));
     void applyPatch({ persistent_session_idle_timeout_minutes: n });
@@ -132,14 +272,14 @@ export function useCrewConfig({ copy, post, setNotice }: UseCrewConfigArgs) {
   const commitHubIdle = () => {
     if (hubIdleDraft === null) return;
     const raw = hubIdleDraft.trim();
-    setHubIdleDraft(null);
-    if (raw === '') { setHubIdleError(''); return; } // empty draft = revert
+    if (raw === '') { setHubIdleDraft(null); setHubIdleError(''); return; } // empty draft = revert
     const n = Number(raw);
     if (!Number.isInteger(n) || n < HUB_IDLE_MIN || n > HUB_IDLE_MAX) {
       setHubIdleError(copy.hubIdleInvalid(HUB_IDLE_MIN, HUB_IDLE_MAX));
       return;
     }
     setHubIdleError('');
+    setHubIdleDraft(null);
     if (n === hubIdleSaved) return;
     setConfig((c) => (c ? { ...c, hub_idle_shutdown_sec: n } : c));
     void applyPatch({ hub_idle_shutdown_sec: n });
@@ -155,27 +295,26 @@ export function useCrewConfig({ copy, post, setNotice }: UseCrewConfigArgs) {
   const commitHubBoot = () => {
     if (hubBootDraft === null) return;
     const raw = hubBootDraft.trim();
-    setHubBootDraft(null);
-    if (raw === '') { setHubBootError(''); return; }
+    if (raw === '') { setHubBootDraft(null); setHubBootError(''); return; }
     const n = Number(raw);
     if (!Number.isInteger(n) || n < HUB_BOOT_MIN || n > HUB_BOOT_MAX) {
       setHubBootError(copy.hubBootInvalid(HUB_BOOT_MIN, HUB_BOOT_MAX));
       return;
     }
     setHubBootError('');
+    setHubBootDraft(null);
     if (n === hubBootSaved) return;
     setConfig((c) => (c ? { ...c, hub_boot_timeout_sec: n } : c));
     void applyPatch({ hub_boot_timeout_sec: n });
   };
 
-  /** `hub_profile` is a `dsh --profile <name>` argument: empty is not a legal value. */
+  /** `hub_profile` is a `dsh --profile <name>` argument: validate before clearing draft (L-30). */
   const hubProfileSaved = typeof config?.hub_profile === 'string' && config.hub_profile.trim() !== ''
     ? config.hub_profile
     : 'web';
   const commitHubProfile = () => {
     if (hubProfileDraft === null) return;
     const trimmed = hubProfileDraft.trim();
-    setHubProfileDraft(null);
     if (trimmed === '') {
       setHubProfileError(copy.hubProfileEmpty);
       return;
@@ -185,16 +324,22 @@ export function useCrewConfig({ copy, post, setNotice }: UseCrewConfigArgs) {
       return;
     }
     setHubProfileError('');
+    setHubProfileDraft(null);
     if (trimmed === hubProfileSaved) return;
     setConfig((c) => (c ? { ...c, hub_profile: trimmed } : c));
     void applyPatch({ hub_profile: trimmed });
   };
 
-  /** Optional pinned `hub_url` in the Advanced disclosure section. */
+  /** Optional pinned `hub_url` validated against M-26 loopback-only rules (H-17, L-30). */
   const hubUrlSaved = typeof config?.hub_url === 'string' ? config.hub_url : '';
   const commitHubUrl = () => {
     if (hubUrlDraft === null) return;
     const trimmed = hubUrlDraft.trim();
+    if (!isValidClientHubUrl(trimmed)) {
+      setHubUrlError(copy.hubUrlInvalid);
+      return;
+    }
+    setHubUrlError('');
     setHubUrlDraft(null);
     if (trimmed === hubUrlSaved.trim()) return;
     setConfig((c) => (c ? { ...c, hub_url: trimmed } : c));
@@ -204,12 +349,17 @@ export function useCrewConfig({ copy, post, setNotice }: UseCrewConfigArgs) {
   return {
     config,
     setConfig,
+    setCommittedConfig,
+    committedConfigRef,
+    patchSeqRef,
+    fieldSeqRef,
+    failedFieldErrorsRef,
+    getFieldSaveError,
     hubUrl,
     setHubUrl,
     configSaveChainRef,
     applyPatch,
     field,
-    fieldLocal,
     timeoutDraft,
     setTimeoutDraft,
     timeoutError,
@@ -242,6 +392,8 @@ export function useCrewConfig({ copy, post, setNotice }: UseCrewConfigArgs) {
     commitHubBoot,
     hubUrlDraft,
     setHubUrlDraft,
+    hubUrlError,
+    setHubUrlError,
     hubUrlSaved,
     commitHubUrl,
   };

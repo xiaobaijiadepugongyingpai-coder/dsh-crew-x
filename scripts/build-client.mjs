@@ -20,4 +20,4 @@ const wrapped = [
 await mkdir(join(root, 'lib'), { recursive: true });
 await writeFile(join(root, 'lib', 'client.js'), wrapped);
 await rm(join(root, '.client-build'), { recursive: true, force: true });
-console.log(`built lib/client.js (${wrapped.length} bytes) as module "${pluginId}"`);
+console.log(`built lib/client.js (${Buffer.byteLength(wrapped, 'utf8')} bytes) as module "${pluginId}"`);

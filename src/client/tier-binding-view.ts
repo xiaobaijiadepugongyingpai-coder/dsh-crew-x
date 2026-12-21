@@ -695,6 +695,59 @@ export function deleteCustomTierDraft(
  * target row's normalized values while keeping every other saved row at its
  * persisted snapshot (uncommitted edits or other unsaved drafts stay local).
  */
+/**
+ * Merge a single row save onto the latest committed `custom_tiers[]` snapshot.
+ * Used inside the serialized save chain (H-19) so concurrent row saves never
+ * overwrite or resurrect each other from stale render-time draft snapshots.
+ */
+export function applyCustomTierUpsert(
+  committed: readonly CustomTierConfig[],
+  entry: CustomTierConfig,
+  previousId?: string | null,
+): { ok: true; payload: CustomTierConfig[] } | { ok: false; error: string } {
+  const norm = normalizeCustomTierSnapshot(entry);
+  const normLower = norm.id.toLowerCase();
+  const prevId = previousId ? clean(previousId) : null;
+  const list = (committed ?? []).map(normalizeCustomTierSnapshot);
+  const next: CustomTierConfig[] = [];
+  let replaced = false;
+
+  for (const existing of list) {
+    if (prevId !== null && existing.id === prevId) {
+      next.push(norm);
+      replaced = true;
+      continue;
+    }
+    if (existing.id.toLowerCase() === normLower) {
+      if (prevId === null && !replaced) {
+        next.push(norm);
+        replaced = true;
+        continue;
+      }
+      return { ok: false, error: DEFAULT_VALIDATION_COPY.customTierIdDuplicate(norm.id) };
+    }
+    next.push(existing);
+  }
+
+  if (!replaced) next.push(norm);
+  if (next.length > MAX_CUSTOM_TIERS) {
+    return { ok: false, error: DEFAULT_VALIDATION_COPY.customTierMaxExceeded(MAX_CUSTOM_TIERS) };
+  }
+  return { ok: true, payload: next };
+}
+
+/**
+ * Remove a single saved tier by id from the latest committed `custom_tiers[]`
+ * snapshot inside the serialized save chain (H-19).
+ */
+export function applyCustomTierDelete(
+  committed: readonly CustomTierConfig[],
+  targetId: string,
+): CustomTierConfig[] {
+  const id = clean(targetId);
+  return (committed ?? []).map(normalizeCustomTierSnapshot).filter((entry) => entry.id !== id);
+}
+
 export function buildCustomTiersSavePayload(
   rows: readonly CustomTierRowDraft[],
   targetRowKey: string,
@@ -792,5 +845,34 @@ export function syncCustomTierDraftsWithConfig(
     });
   }
 
-  return [...keptSavedDrafts, ...unsavedNewDrafts];
+  const merged = [...keptSavedDrafts, ...unsavedNewDrafts];
+  // L-32: avoid replacing drafts state when every row is structurally unchanged.
+  if (merged.length === currentDrafts.length) {
+    let same = true;
+    for (let i = 0; i < merged.length; i += 1) {
+      const a = merged[i];
+      const b = currentDrafts[i];
+      const snapSame = (a.savedSnapshot === null && b.savedSnapshot === null)
+        || (a.savedSnapshot !== null && b.savedSnapshot !== null
+          && a.savedSnapshot.id === b.savedSnapshot.id
+          && a.savedSnapshot.provider === b.savedSnapshot.provider
+          && a.savedSnapshot.model === b.savedSnapshot.model
+          && a.savedSnapshot.preset === b.savedSnapshot.preset);
+      if (
+        a.rowKey !== b.rowKey
+        || a.id !== b.id
+        || a.provider !== b.provider
+        || a.model !== b.model
+        || a.preset !== b.preset
+        || a.idLocked !== b.idLocked
+        || a.isNew !== b.isNew
+        || !snapSame
+      ) {
+        same = false;
+        break;
+      }
+    }
+    if (same) return currentDrafts as CustomTierRowDraft[];
+  }
+  return merged;
 }

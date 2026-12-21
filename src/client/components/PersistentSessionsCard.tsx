@@ -16,27 +16,54 @@ export function PersistentSessionsCard({ copy, cfg }: { copy: Copy; cfg: CrewCon
   } = cfg;
   if (!config) return null;
 
+  const persistentEnabled = !!config.persistent_sessions;
+  const idleEnabled = config.persistent_session_idle_timeout_enabled !== false;
+  const minutesDisabled = !persistentEnabled || !idleEnabled;
+
   return (
     <CardBlock
       text={copy.cardPersistent}
       gridded={false}
       fields={(
         <>
-          <label style={{ ...S.field, flexDirection: 'row' as const, alignItems: 'center', gap: 6 }} title={copy.persistentSessionsHint}>
-            <input type="checkbox" checked={!!config.persistent_sessions}
+          <label style={{ ...S.field, flexDirection: 'row' as const, alignItems: 'center', gap: 6, cursor: 'pointer' }} title={copy.persistentSessionsHint}>
+            <input type="checkbox" checked={persistentEnabled}
               onChange={(e) => field('persistent_sessions', e.target.checked)} />
             <span style={{ fontSize: 12.5 }}>{copy.persistentSessions}</span>
           </label>
-          <label style={{ ...S.field, flexDirection: 'row' as const, alignItems: 'center', gap: 6 }} title={copy.persistentIdleEnabledHint}>
-            <input type="checkbox" checked={config.persistent_session_idle_timeout_enabled !== false}
+          <label
+            style={{
+              ...S.field,
+              flexDirection: 'row' as const,
+              alignItems: 'center',
+              gap: 6,
+              opacity: persistentEnabled ? 1 : 0.5,
+              cursor: persistentEnabled ? 'pointer' : 'not-allowed',
+            }}
+            title={copy.persistentIdleEnabledHint}
+          >
+            <input type="checkbox" disabled={!persistentEnabled} checked={idleEnabled}
               onChange={(e) => field('persistent_session_idle_timeout_enabled', e.target.checked)} />
             <span style={{ fontSize: 12.5 }}>{copy.persistentIdleEnabled}</span>
           </label>
-          <label style={S.field} title={copy.persistentIdleMinutesHint}>
+          <label
+            style={{
+              ...S.field,
+              opacity: minutesDisabled ? 0.5 : 1,
+            }}
+            title={copy.persistentIdleMinutesHint}
+          >
             <span style={S.fieldLabel}>{copy.persistentIdleMinutes}</span>
             <input
-              style={{ ...S.input, width: '100%', boxSizing: 'border-box' as const, ...S.mono }}
+              style={{
+                ...S.input,
+                width: '100%',
+                boxSizing: 'border-box' as const,
+                ...S.mono,
+                cursor: minutesDisabled ? 'not-allowed' : undefined,
+              }}
               type="number"
+              disabled={minutesDisabled}
               min={IDLE_MINUTES_MIN}
               max={IDLE_MINUTES_MAX}
               step={1}

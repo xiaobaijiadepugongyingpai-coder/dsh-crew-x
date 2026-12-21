@@ -2,7 +2,8 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Copy } from '../copy';
 import { S } from '../styles';
 import {
-  buildCustomTiersSavePayload,
+  applyCustomTierDelete,
+  applyCustomTierUpsert,
   createDraftsFromConfig,
   createNewCustomTierDraft,
   customTierModelSelectOptions,
@@ -28,6 +29,10 @@ import {
 import type { CrewConfig, CustomTierConfig } from '../types';
 import { CustomSelect, type SelectOption } from './CustomSelect';
 
+export type CustomTiersPayloadBuilder = (
+  latestCommitted: readonly CustomTierConfig[],
+) => { ok: true; payload: CustomTierConfig[] } | { ok: false; error: string };
+
 export interface CustomTiersSectionProps {
   copy: Copy;
   customTiers: CustomTierConfig[];
@@ -35,7 +40,7 @@ export interface CustomTiersSectionProps {
   providerCatalog: ProviderCatalogEntry[];
   tierProbe: Record<string, TierProbeState>;
   saveCustomTiers: (
-    nextCustomTiers: CustomTierConfig[],
+    buildPayload: CustomTiersPayloadBuilder,
   ) => Promise<{ ok: true; config?: CrewConfig } | { ok: false; error: string }>;
   runCustomTierProbe: (rowKey: string, binding: { provider: string; model: string }) => void;
   clearCustomTierProbe: (rowKey: string) => void;
@@ -57,6 +62,7 @@ export function CustomTiersSection({
   const cancelledEditIdRef = useRef<number | null>(null);
   const [savingRows, setSavingRows] = useState<Record<string, boolean>>({});
   const [saveErrors, setSaveErrors] = useState<Record<string, string>>({});
+  const anySaving = Object.values(savingRows).some(Boolean);
 
   useEffect(() => {
     setDrafts((cur) => syncCustomTierDraftsWithConfig(cur, customTiers));
@@ -103,6 +109,7 @@ export function CustomTiersSection({
   };
 
   const handleSaveRow = async (rowKey: string) => {
+    if (anySaving) return;
     const row = drafts.find((r) => r.rowKey === rowKey);
     if (!row) return;
     const rowIndex = drafts.findIndex((r) => r.rowKey === rowKey);
@@ -113,21 +120,13 @@ export function CustomTiersSection({
     const normalized = validation.normalized[rowIndex];
     if (!normalized) return;
 
-    const payload = buildCustomTiersSavePayload(drafts, rowKey);
-    const payloadLowerSet = new Set<string>();
-    for (const entry of payload) {
-      const lower = entry.id.toLowerCase();
-      if (payloadLowerSet.has(lower)) {
-        setSaveErrors((prev) => ({ ...prev, [rowKey]: copy.customTierIdDuplicate(normalized.id) }));
-        return;
-      }
-      payloadLowerSet.add(lower);
-    }
-
+    const previousId = !row.isNew && row.savedSnapshot ? row.savedSnapshot.id : null;
     clearSaveError(rowKey);
     setSavingRows((prev) => ({ ...prev, [rowKey]: true }));
     try {
-      const res = await saveCustomTiers(payload);
+      // H-19: compute full custom_tiers[] inside the serialized save chain from
+      // the latest committed ref rather than a stale pre-enqueue drafts snapshot.
+      const res = await saveCustomTiers((committed) => applyCustomTierUpsert(committed, normalized, previousId));
       if (res.ok) {
         setDrafts((cur) => markCustomTierDraftSaved(cur, rowKey, normalized));
       } else {
@@ -139,29 +138,30 @@ export function CustomTiersSection({
   };
 
   const handleDeleteRow = async (row: CustomTierRowDraft) => {
-    if (modelEdit?.rowKey === row.rowKey) cancelModelEdit(modelEdit.editId);
-    clearSaveError(row.rowKey);
-    clearCustomTierProbe(row.rowKey);
-
+    if (anySaving) return;
     if (row.isNew || row.savedSnapshot === null) {
+      if (modelEdit?.rowKey === row.rowKey) cancelModelEdit(modelEdit.editId);
+      clearSaveError(row.rowKey);
+      clearCustomTierProbe(row.rowKey);
       setDrafts((cur) => deleteCustomTierDraft(cur, row.rowKey));
       return;
     }
 
+    // L-32: confirm BEFORE clearing model edit, save errors, or probe state.
     const displayId = row.savedSnapshot.id || row.id;
     if (!window.confirm(copy.customTierConfirmDelete(displayId))) return;
 
-    const remainingPayload: CustomTierConfig[] = [];
-    for (const d of drafts) {
-      if (d.rowKey === row.rowKey) continue;
-      if (!d.isNew && d.savedSnapshot !== null) {
-        remainingPayload.push(d.savedSnapshot);
-      }
-    }
+    if (modelEdit?.rowKey === row.rowKey) cancelModelEdit(modelEdit.editId);
+    clearSaveError(row.rowKey);
+    clearCustomTierProbe(row.rowKey);
 
+    const targetId = row.savedSnapshot.id;
     setSavingRows((prev) => ({ ...prev, [row.rowKey]: true }));
     try {
-      const res = await saveCustomTiers(remainingPayload);
+      const res = await saveCustomTiers((committed) => ({
+        ok: true,
+        payload: applyCustomTierDelete(committed, targetId),
+      }));
       if (res.ok) {
         setDrafts((cur) => deleteCustomTierDraft(cur, row.rowKey));
       } else {
@@ -198,6 +198,7 @@ export function CustomTiersSection({
         const rowInvalid = !!(errors.id || errors.provider || errors.model || errors.preset || validation.listError);
         const dirty = isCustomTierDraftDirty(row);
         const isSaving = !!savingRows[row.rowKey];
+        const rowLocked = isSaving || anySaving;
         const saveErr = saveErrors[row.rowKey] ?? '';
         const provOpts = customTierProviderSelectOptions(providerCatalog, row.provider, copy);
         const modelOpts = customTierModelSelectOptions(providerCatalog, row.provider, row.model);
@@ -209,13 +210,15 @@ export function CustomTiersSection({
           : [...presetOptions, { value: rowPreset, label: rowPreset }];
         const probeState = tierProbe[row.rowKey];
         const outcome = formatProbeOutcome(probeState, copy);
-        const probeBlocked = row.isNew || dirty || rowInvalid || isSaving;
+        const probeBlocked = row.isNew || dirty || rowInvalid || rowLocked;
+        const idInputId = `custom-tier-id-${row.rowKey}`;
+        const modelInputId = `custom-tier-model-${row.rowKey}`;
 
         return (
           <div
             key={row.rowKey}
             onKeyDown={(e) => {
-              if (e.key === 'Escape' && (row.isNew || dirty) && !editingModel) {
+              if (e.key === 'Escape' && (row.isNew || dirty) && !editingModel && !rowLocked) {
                 e.preventDefault();
                 e.stopPropagation();
                 handleRevertRow(row.rowKey);
@@ -263,17 +266,17 @@ export function CustomTiersSection({
                 <>
                   <button
                     type="button"
-                    disabled={rowInvalid || isSaving}
-                    style={{ ...S.btn, padding: '2px 10px', opacity: rowInvalid || isSaving ? 0.5 : 1 }}
+                    disabled={rowInvalid || rowLocked}
+                    style={{ ...S.btn, padding: '2px 10px', opacity: rowInvalid || rowLocked ? 0.5 : 1 }}
                     onClick={() => { void handleSaveRow(row.rowKey); }}
                   >
                     {isSaving ? copy.customTierSaving : copy.customTierSave}
                   </button>
                   <button
                     type="button"
-                    disabled={isSaving}
+                    disabled={rowLocked}
                     title={copy.customTierEscapeHint}
-                    style={{ ...S.btn, padding: '2px 8px', opacity: 0.75 }}
+                    style={{ ...S.btn, padding: '2px 8px', opacity: rowLocked ? 0.5 : 0.75 }}
                     onClick={() => handleRevertRow(row.rowKey)}
                   >
                     {row.isNew ? copy.customTierDiscard : copy.customTierCancel}
@@ -296,8 +299,8 @@ export function CustomTiersSection({
               {!row.isNew && (
                 <button
                   type="button"
-                  disabled={isSaving}
-                  style={{ ...S.btn, padding: '2px 8px', opacity: 0.75 }}
+                  disabled={rowLocked}
+                  style={{ ...S.btn, padding: '2px 8px', opacity: rowLocked ? 0.5 : 0.75 }}
                   onClick={() => { void handleDeleteRow(row); }}
                 >
                   {copy.customTierDelete}
@@ -306,8 +309,8 @@ export function CustomTiersSection({
             </div>
 
             <div style={S.blockGrid}>
-              <label style={S.field}>
-                <span style={{ ...S.fieldLabel, display: 'flex', alignItems: 'center', gap: 6 }}>
+              <div style={S.field}>
+                <label htmlFor={idInputId} style={{ ...S.fieldLabel, display: 'flex', alignItems: 'center', gap: 6 }}>
                   <span>{copy.customTierIdLabel}</span>
                   <span
                     style={{ fontSize: 10.5, opacity: 0.7 }}
@@ -315,24 +318,25 @@ export function CustomTiersSection({
                   >
                     {row.idLocked ? `🔒 ${copy.customTierLockedChip}` : copy.customTierAutoChip}
                   </span>
-                </span>
+                </label>
                 <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
                   <input
+                    id={idInputId}
                     style={{ ...S.input, width: '100%', boxSizing: 'border-box' as const, ...S.mono }}
                     value={row.id}
                     placeholder={copy.customTierIdPlaceholder}
-                    disabled={isSaving}
+                    disabled={rowLocked}
                     onChange={(e) => {
                       clearSaveError(row.rowKey);
                       clearCustomTierProbe(row.rowKey);
                       setDrafts((cur) => updateCustomTierDraftId(cur, row.rowKey, e.target.value));
                     }}
                     onKeyDown={(e) => {
-                      if (e.key === 'Enter' && (row.isNew || dirty) && !rowInvalid && !isSaving) {
+                      if (e.key === 'Enter' && (row.isNew || dirty) && !rowInvalid && !rowLocked) {
                         e.preventDefault();
                         void handleSaveRow(row.rowKey);
                       }
-                      if (e.key === 'Escape' && (row.isNew || dirty)) {
+                      if (e.key === 'Escape' && (row.isNew || dirty) && !rowLocked) {
                         e.preventDefault();
                         e.stopPropagation();
                         handleRevertRow(row.rowKey);
@@ -342,7 +346,7 @@ export function CustomTiersSection({
                   {row.idLocked && (
                     <button
                       type="button"
-                      disabled={isSaving}
+                      disabled={rowLocked}
                       title={copy.customTierLockTip}
                       style={{ ...S.btn, padding: '3px 8px', flexShrink: 0, fontSize: 11.5 }}
                       onClick={() => {
@@ -356,11 +360,12 @@ export function CustomTiersSection({
                   )}
                 </div>
                 {errors.id && <span style={{ fontSize: 11.5, color: '#f85149' }}>{errors.id}</span>}
-              </label>
+              </div>
 
               <label style={S.field}>
                 <span style={S.fieldLabel}>{copy.customTierPresetLabel}</span>
                 <CustomSelect
+                  disabled={rowLocked}
                   value={rowPreset}
                   options={rowPresetOpts}
                   onChange={(v) => {
@@ -377,6 +382,7 @@ export function CustomTiersSection({
                   <div style={{ ...S.input, opacity: 0.55 }}>{copy.customTierNoProviders}</div>
                 ) : (
                   <CustomSelect
+                    disabled={rowLocked}
                     value={row.provider}
                     options={provOpts}
                     onChange={(v) => {
@@ -390,13 +396,15 @@ export function CustomTiersSection({
                 {errors.provider && <span style={{ fontSize: 11.5, color: '#f85149' }}>{errors.provider}</span>}
               </label>
 
-              <label style={S.field}>
-                <span style={S.fieldLabel}>{copy.modelLabel}</span>
+              <div style={S.field}>
+                <label htmlFor={modelInputId} style={S.fieldLabel}>{copy.modelLabel}</label>
                 <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
                   {editingModel && modelEdit ? (
                     <>
                       <input
+                        id={modelInputId}
                         autoFocus
+                        disabled={rowLocked}
                         style={{ ...S.input, width: '100%', boxSizing: 'border-box' as const, ...S.mono }}
                         value={modelEdit.value}
                         placeholder={copy.customModelPlaceholder}
@@ -416,6 +424,7 @@ export function CustomTiersSection({
                       />
                       <button
                         type="button"
+                        disabled={rowLocked}
                         title={copy.confirmModelTip}
                         style={{ ...S.btn, padding: '3px 8px', flexShrink: 0 }}
                         onMouseDown={(e) => e.preventDefault()}
@@ -425,6 +434,7 @@ export function CustomTiersSection({
                       </button>
                       <button
                         type="button"
+                        disabled={rowLocked}
                         title={copy.cancelModelTip}
                         style={{ ...S.btn, padding: '3px 8px', flexShrink: 0 }}
                         onMouseDown={(e) => e.preventDefault()}
@@ -433,8 +443,12 @@ export function CustomTiersSection({
                         ×
                       </button>
                     </>
+                  ) : modelOpts.length === 0 ? (
+                    <div style={{ ...S.input, flex: 1, opacity: 0.55 }}>{copy.noModelsOption}</div>
                   ) : (
                     <CustomSelect
+                      id={modelInputId}
+                      disabled={rowLocked}
                       value={row.model}
                       options={modelOpts}
                       onChange={(v) => {
@@ -447,7 +461,7 @@ export function CustomTiersSection({
                   {!editingModel && (
                     <button
                       type="button"
-                      disabled={isSaving}
+                      disabled={rowLocked}
                       title={copy.customModelTip}
                       style={{ ...S.btn, padding: '3px 8px', flexShrink: 0 }}
                       onClick={() => {
@@ -461,7 +475,7 @@ export function CustomTiersSection({
                   )}
                 </div>
                 {errors.model && <span style={{ fontSize: 11.5, color: '#f85149' }}>{errors.model}</span>}
-              </label>
+              </div>
             </div>
 
             {matchedProv && (!matchedProv.models || matchedProv.models.length === 0) && (
@@ -500,8 +514,8 @@ export function CustomTiersSection({
       <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
         <button
           type="button"
-          disabled={atLimit}
-          style={{ ...S.btn, opacity: atLimit ? 0.5 : 1 }}
+          disabled={atLimit || anySaving}
+          style={{ ...S.btn, opacity: atLimit || anySaving ? 0.5 : 1 }}
           onClick={() => {
             const next = createNewCustomTierDraft(drafts, providerCatalog);
             setDrafts((cur) => [...cur, next]);

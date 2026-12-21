@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { S } from '../styles';
 
@@ -7,65 +7,221 @@ export interface SelectOption<T extends string = string> {
   label?: string;
 }
 
-export function CustomSelect<T extends string = string>({ value, options, onChange, minWidth }: {
+interface MenuCoords {
+  left: number;
+  top: number;
+  bottom: number;
+  width: number;
+  up: boolean;
+}
+
+export function CustomSelect<T extends string = string>({
+  value,
+  options,
+  onChange,
+  minWidth,
+  disabled = false,
+  id,
+}: {
   value: T;
   options: readonly SelectOption<T>[];
   onChange: (v: T) => void;
   minWidth?: number;
+  disabled?: boolean;
+  id?: string;
 }) {
-  const [open, setOpen] = useState<{ left: number; top: number; bottom: number; width: number; up: boolean } | null>(null);
+  const [open, setOpen] = useState<MenuCoords | null>(null);
+  const [activeIndex, setActiveIndex] = useState<number>(-1);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const listboxId = useId();
+
+  const computeCoords = useCallback((): MenuCoords | null => {
+    const el = triggerRef.current;
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    const up = window.innerHeight - r.bottom < 240;
+    return {
+      left: r.left,
+      top: r.bottom + 4,
+      bottom: window.innerHeight - r.top + 4,
+      width: Math.max(r.width, 130),
+      up,
+    };
+  }, []);
+
+  const openMenu = useCallback(() => {
+    if (disabled) return;
+    const coords = computeCoords();
+    if (!coords) return;
+    const selectedIdx = options.findIndex((o) => o.value === value);
+    setActiveIndex(selectedIdx >= 0 ? selectedIdx : (options.length > 0 ? 0 : -1));
+    setOpen(coords);
+  }, [disabled, computeCoords, options, value]);
+
+  const closeMenu = useCallback(() => {
+    setOpen(null);
+    setActiveIndex(-1);
+  }, []);
+
+  useEffect(() => {
+    if (disabled && open) closeMenu();
+  }, [disabled, open, closeMenu]);
 
   useEffect(() => {
     if (!open) return;
-    const close = () => setOpen(null);
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') close(); };
-    const t = setTimeout(() => document.addEventListener('mousedown', close), 0);
-    document.addEventListener('keydown', onKey);
-    return () => {
-      clearTimeout(t);
-      document.removeEventListener('mousedown', close);
-      document.removeEventListener('keydown', onKey);
+
+    const onMouseDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (target && (triggerRef.current?.contains(target) || menuRef.current?.contains(target))) {
+        return;
+      }
+      closeMenu();
     };
-  }, [open]);
+
+    // M-38: capture Escape before row-level React onKeyDown handlers so pressing
+    // Escape inside an open dropdown closes ONLY the dropdown and never reverts the row.
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        closeMenu();
+        triggerRef.current?.focus();
+      }
+    };
+
+    const onScroll = (e: Event) => {
+      const target = e.target as Node | null;
+      if (target && menuRef.current?.contains(target)) return;
+      closeMenu();
+    };
+
+    const onResize = () => closeMenu();
+
+    document.addEventListener('mousedown', onMouseDown);
+    document.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('scroll', onScroll, true);
+    window.addEventListener('resize', onResize);
+    return () => {
+      document.removeEventListener('mousedown', onMouseDown);
+      document.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('scroll', onScroll, true);
+      window.removeEventListener('resize', onResize);
+    };
+  }, [open, closeMenu]);
+
+  const handleTriggerKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>) => {
+    if (disabled) return;
+    if (!open) {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        openMenu();
+      }
+      return;
+    }
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      closeMenu();
+      return;
+    }
+    if (options.length === 0) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setActiveIndex((idx) => (idx < options.length - 1 ? idx + 1 : 0));
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setActiveIndex((idx) => (idx > 0 ? idx - 1 : options.length - 1));
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      setActiveIndex(0);
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      setActiveIndex(options.length - 1);
+    } else if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      const chosen = activeIndex >= 0 ? options[activeIndex] : undefined;
+      if (chosen) onChange(chosen.value);
+      closeMenu();
+    } else if (e.key === 'Tab') {
+      closeMenu();
+    }
+  };
 
   const current = options.find((o) => o.value === value);
+  const activeOptionId = open && activeIndex >= 0 ? `${listboxId}-opt-${activeIndex}` : undefined;
+
   return (
     <>
       <button
+        ref={triggerRef}
+        id={id}
         type="button"
-        style={{ ...S.input, display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer', minWidth: minWidth ?? 92, width: '100%', boxSizing: 'border-box' as const, justifyContent: 'space-between' }}
-        onClick={(e) => {
-          const r = e.currentTarget.getBoundingClientRect();
-          const up = window.innerHeight - r.bottom < 240;
-          setOpen({ left: r.left, top: r.bottom + 4, bottom: window.innerHeight - r.top + 4, width: Math.max(r.width, 130), up });
-        }}>
+        role="combobox"
+        aria-expanded={!!open}
+        aria-haspopup="listbox"
+        aria-controls={open ? listboxId : undefined}
+        aria-disabled={disabled || undefined}
+        aria-activedescendant={activeOptionId}
+        disabled={disabled}
+        style={{
+          ...S.input,
+          display: 'flex',
+          alignItems: 'center',
+          gap: 6,
+          cursor: disabled ? 'not-allowed' : 'pointer',
+          opacity: disabled ? 0.55 : 1,
+          minWidth: minWidth ?? 92,
+          width: '100%',
+          boxSizing: 'border-box' as const,
+          justifyContent: 'space-between',
+        }}
+        onClick={() => {
+          if (disabled) return;
+          if (open) closeMenu();
+          else openMenu();
+        }}
+        onKeyDown={handleTriggerKeyDown}
+      >
         <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{current?.label ?? value}</span>
-        <span style={{ opacity: 0.5, fontSize: 10 }}>▾</span>
+        <span aria-hidden="true" style={{ opacity: 0.5, fontSize: 10 }}>▾</span>
       </button>
-      {open && createPortal(
+      {open && !disabled && createPortal(
         <div
+          ref={menuRef}
+          id={listboxId}
+          role="listbox"
           style={{
             position: 'fixed', left: open.left, ...(open.up ? { bottom: open.bottom } : { top: open.top }),
             minWidth: open.width, zIndex: 9999, background: 'Canvas', color: 'CanvasText',
             border: '1px solid rgba(128,128,128,0.3)', borderRadius: 8,
             boxShadow: '0 8px 28px rgba(0,0,0,0.22)', padding: 4, maxHeight: 240, overflowY: 'auto',
           }}
-          onMouseDown={(e) => e.stopPropagation()}>
-          {options.map((o) => (
-            <div
-              key={o.value}
-              onClick={() => { onChange(o.value); setOpen(null); }}
-              style={{
-                padding: '5px 10px', borderRadius: 5, cursor: 'pointer', fontSize: 12.5, whiteSpace: 'nowrap',
-                background: o.value === value ? 'rgba(128,128,128,0.16)' : 'transparent',
-                display: 'flex', justifyContent: 'space-between', gap: 12, alignItems: 'center',
-              }}
-              onMouseEnter={(e) => { e.currentTarget.style.background = 'rgba(128,128,128,0.24)'; }}
-              onMouseLeave={(e) => { e.currentTarget.style.background = o.value === value ? 'rgba(128,128,128,0.16)' : 'transparent'; }}>
-              <span>{o.label ?? o.value}</span>
-              {o.value === value && <span style={{ opacity: 0.6, fontSize: 11 }}>✓</span>}
-            </div>
-          ))}
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          {options.map((o, idx) => {
+            const isSelected = o.value === value;
+            const isActive = idx === activeIndex;
+            return (
+              <div
+                key={o.value}
+                id={`${listboxId}-opt-${idx}`}
+                role="option"
+                aria-selected={isSelected}
+                onClick={() => { onChange(o.value); closeMenu(); triggerRef.current?.focus(); }}
+                style={{
+                  padding: '5px 10px', borderRadius: 5, cursor: 'pointer', fontSize: 12.5, whiteSpace: 'nowrap',
+                  background: isActive ? 'rgba(128,128,128,0.24)' : (isSelected ? 'rgba(128,128,128,0.16)' : 'transparent'),
+                  display: 'flex', justifyContent: 'space-between', gap: 12, alignItems: 'center',
+                }}
+                onMouseEnter={() => setActiveIndex(idx)}
+                onMouseLeave={() => setActiveIndex(options.findIndex((item) => item.value === value))}
+              >
+                <span>{o.label ?? o.value}</span>
+                {isSelected && <span aria-hidden="true" style={{ opacity: 0.6, fontSize: 11 }}>✓</span>}
+              </div>
+            );
+          })}
         </div>,
         document.body,
       )}

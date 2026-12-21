@@ -88,20 +88,53 @@ export function useWorkspaceCollapse(wsKey: string): [boolean, () => void] {
 // that died while nobody was looking (the WPC10 incident). Same try/catch
 // degradation as the collapse keys.
 const GHOST_STORE_KEY = 'dsh-crew.jobs.ghosts';
-const ghostSessionMemory: Record<string, GhostEntry> = {};
+let ghostSessionMemory: Record<string, GhostEntry> = {};
+
+function isValidGhostEntry(value: unknown): value is GhostEntry {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const entry = value as Record<string, unknown>;
+  if (!entry.job || typeof entry.job !== 'object' || Array.isArray(entry.job)) return false;
+  const job = entry.job as Record<string, unknown>;
+  if (typeof job.id !== 'string' || job.id === '') return false;
+  if (typeof entry.lastSeenAt !== 'number' || !Number.isFinite(entry.lastSeenAt)) return false;
+  if (typeof entry.misses !== 'number' || !Number.isFinite(entry.misses) || entry.misses < 0) return false;
+  return true;
+}
+
+function sanitizeGhosts(raw: unknown): Record<string, GhostEntry> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Record<string, GhostEntry> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (k === '' || !isValidGhostEntry(v)) continue;
+    out[k] = {
+      job: { ...v.job },
+      lastSeenAt: v.lastSeenAt,
+      misses: v.misses,
+    };
+  }
+  return out;
+}
+
 export function readGhosts(): Record<string, GhostEntry> {
   try {
     const raw = window.localStorage.getItem(GHOST_STORE_KEY);
     if (!raw) return {};
     const parsed: unknown = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? (parsed as Record<string, GhostEntry>)
-      : {};
-  } catch { return ghostSessionMemory; }
+    return sanitizeGhosts(parsed);
+  } catch {
+    return sanitizeGhosts(ghostSessionMemory);
+  }
 }
+
 export function writeGhosts(ghosts: Record<string, GhostEntry>): void {
-  try { window.localStorage.setItem(GHOST_STORE_KEY, JSON.stringify(ghosts)); }
-  catch { Object.assign(ghostSessionMemory, ghosts); }
+  const clean = sanitizeGhosts(ghosts);
+  try {
+    window.localStorage.setItem(GHOST_STORE_KEY, JSON.stringify(clean));
+    ghostSessionMemory = clean;
+  } catch {
+    // M-39: replace fallback memory completely so deleted/settled keys are pruned.
+    ghostSessionMemory = clean;
+  }
 }
 
 export function sourceLabel(source?: string): string {
@@ -111,10 +144,14 @@ export function sourceLabel(source?: string): string {
   return source;
 }
 
-export function elapsed(startedAt: string | number | undefined, endedAt?: string | number | null): string {
-  const s = startedAt !== undefined
-    ? Math.max(0, Math.round(((endedAt ? +new Date(endedAt) : Date.now()) - +new Date(startedAt)) / 1000))
-    : 0;
+export function elapsed(startedAt: string | number | null | undefined, endedAt?: string | number | null): string {
+  if (startedAt === undefined || startedAt === null || startedAt === '') return '-';
+  const startMs = +new Date(startedAt);
+  if (!Number.isFinite(startMs)) return '-';
+  const hasEnd = endedAt !== undefined && endedAt !== null && endedAt !== '';
+  const endMs = hasEnd ? +new Date(endedAt) : Date.now();
+  if (!Number.isFinite(endMs)) return '-';
+  const s = Math.max(0, Math.round((endMs - startMs) / 1000));
   return s >= 60 ? `${Math.floor(s / 60)}m${s % 60}s` : `${s}s`;
 }
 
