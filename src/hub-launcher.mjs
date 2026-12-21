@@ -598,7 +598,7 @@ export function ensureManagedWebHub(options = {}) {
         }
 
         if (!latchedOrigin?.fromDshWebLine) {
-          let start = Math.max(logStartOffset, logCursor - SCAN_OVERLAP_BYTES);
+          let start = logCursor;
           let slice = readLogSlice(logFile, start, MAX_LOG_BYTES);
           const rotated = Boolean(slice) && (slice.size < logCursor || (logAnchor !== null && !logAnchorMatches(logFile, logAnchor)));
           if (rotated && slice) {
@@ -611,8 +611,8 @@ export function ensureManagedWebHub(options = {}) {
             slice = slice.size > 0 ? readLogSlice(logFile, 0, MAX_LOG_BYTES) : slice;
           }
           if (slice && slice.size > logCursor && slice.bytesRead > 0) {
-            if (logAnchor === null && slice.size > 0) {
-              logAnchor = captureLogAnchor(logFile, Math.min(slice.size, SCAN_OVERLAP_BYTES));
+            if (slice.size > 0 && (logAnchor === null || (logAnchor.tail === null && slice.size > SCAN_OVERLAP_BYTES))) {
+              logAnchor = captureLogAnchor(logFile, slice.size);
             }
             const lastNewline = slice.bytes.lastIndexOf(0x0a);
             if (lastNewline >= 0) {
@@ -624,9 +624,9 @@ export function ensureManagedWebHub(options = {}) {
               }
             } else if (slice.bytesRead === MAX_LOG_BYTES) {
               // Single oversized line without a newline in the entire window:
-              // advance past it so polling makes progress, without latching a
-              // truncated `dsh web:` URL.
-              logCursor = Math.min(slice.size, start + slice.bytesRead);
+              // advance past it while retaining a small tail overlap so a
+              // trailing `dsh web:` URL is still caught once its newline lands.
+              logCursor = Math.min(slice.size, start + Math.max(1, slice.bytesRead - SCAN_OVERLAP_BYTES));
             }
           }
         }

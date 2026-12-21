@@ -2679,6 +2679,9 @@ test('R10-2: applyStreamFrame rejects empty deltas and error finish chunks witho
     { type: 'tool-call-delta', name: 'read_file', argumentsDelta: '' },
     { type: 'tool-call-delta', argumentsDelta: '{"path":' },
     { type: 'finish', reason: { kind: 'stop' } },
+    { type: 'block-start' },
+    { type: 'block-end' },
+    { type: 'usage' },
   ]) {
     job.streamState = 'waiting';
     assert.equal(watchdogs.applyStreamFrame(job, { type: 'chunk', chunk }), 'chunk', JSON.stringify(chunk));

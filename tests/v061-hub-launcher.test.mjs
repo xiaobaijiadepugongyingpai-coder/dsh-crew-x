@@ -1506,3 +1506,90 @@ test('R7-3: non-dsh-web loopback URL returning 404 does not kill a booting hub',
     sb.cleanup();
   }
 });
+
+test('R7-1: oversized >256 KiB single line after an earlier newline does not livelock logCursor', async () => {
+  const sb = makeSandbox();
+  const realOrigin = 'http://127.0.0.1:54325';
+  const probed = [];
+  const terminateCalls = [];
+  let clock = 1_000_000;
+  // First line ends with \n at byte 2000; second line is > 256 KiB with no \n
+  // until after the real `dsh web:` banner at the end.
+  const firstLine = 'a'.repeat(1999) + '\n';
+  const hugeLine = 'b'.repeat(270_000) + ` dsh web: ${realOrigin}/?token=huge-line-secret\n`;
+  try {
+    await assert.rejects(
+      () => ensureManagedWebHub(baseOptions(sb, {
+        bootTimeoutSec: 5,
+        now: () => clock,
+        sleep: async () => { clock += 200; },
+        spawnImpl: () => {
+          writeFileSync(sb.logFile, firstLine + hugeLine);
+          return makeFakeChild(DEAD_PID);
+        },
+        probePingStatus: async (target) => {
+          probed.push(target);
+          return 404;
+        },
+        terminateChild: async (c) => { terminateCalls.push(c); },
+      })),
+      (err) => {
+        assert.ok(err.message.includes(realOrigin), err.message);
+        assert.equal(err.message.includes('huge-line-secret'), false);
+        return true;
+      },
+    );
+    assert.deepEqual(probed, [realOrigin]);
+    assert.equal(terminateCalls.length, 1);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test('R7-2: empty-start log rotated in-place with matching initial prefix and larger size is still detected', async () => {
+  const sb = makeSandbox();
+  const rotatedOrigin = 'http://127.0.0.1:54029';
+  const probed = [];
+  const terminateCalls = [];
+  let clock = 1_000_000;
+  let polls = 0;
+  const sharedHeader = 'dsh boot header line\n';
+  try {
+    await assert.rejects(
+      () => ensureManagedWebHub(baseOptions(sb, {
+        bootTimeoutSec: 5,
+        now: () => clock,
+        sleep: async () => {
+          polls += 1;
+          clock += 200;
+          if (polls === 1) {
+            // Grow past 256 bytes so tail anchor is captured on poll 2.
+            appendFileSync(sb.logFile, 'x'.repeat(1000) + '\n');
+          } else if (polls === 2) {
+            // In-place copytruncate rewrite: keeps same inode and same short
+            // initial header, but replaces body and grows larger than old cursor.
+            writeFileSync(sb.logFile, `${sharedHeader}dsh web: ${rotatedOrigin}/?token=tail-rot-secret\n${'y'.repeat(2000)}\n`);
+          }
+        },
+        spawnImpl: () => {
+          writeFileSync(sb.logFile, sharedHeader);
+          return makeFakeChild(DEAD_PID);
+        },
+        probePingStatus: async (target) => {
+          probed.push(target);
+          return 404;
+        },
+        terminateChild: async (c) => { terminateCalls.push(c); },
+      })),
+      (err) => {
+        assert.ok(err.message.includes(rotatedOrigin), err.message);
+        assert.equal(err.message.includes('tail-rot-secret'), false);
+        return true;
+      },
+    );
+    assert.deepEqual(probed, [rotatedOrigin]);
+    assert.equal(terminateCalls.length, 1);
+  } finally {
+    sb.cleanup();
+  }
+});
