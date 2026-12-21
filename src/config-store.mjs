@@ -13,8 +13,9 @@ import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileS
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { ConfigValidationError, normalizeCustomTiers, validateCustomTiers } from './tier-binding.mjs';
+import { HUB_PROFILE_ERROR, HUB_PROFILE_RE, isValidHubProfile } from './hub-profile.mjs';
 
-export { ConfigValidationError };
+export { ConfigValidationError, HUB_PROFILE_ERROR, HUB_PROFILE_RE, isValidHubProfile };
 
 /** @typedef {import('./types.d.ts').GlobalConfig} GlobalConfig */
 
@@ -159,8 +160,6 @@ export function readGlobalConfig() {
 // ---------- writeGlobalConfig validation (#9) ----------
 
 const CONTROL_CHARS_RE = /[\u0000-\u001F\u007F-\u009F]/u;
-/** `dsh --profile <name>` argument whitelist: 1..64 chars, no leading dot/dash. */
-const HUB_PROFILE_RE = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$/;
 
 /** True for a JSON object: non-null, not an array, not a primitive. */
 function isPlainObject(value) {
@@ -297,9 +296,7 @@ function validateConfigValue(key, value) {
     case 'custom_tiers':
       return validateCustomTiers(value);
     case 'hub_profile':
-      if (typeof value !== 'string' || !HUB_PROFILE_RE.test(value) || value.includes('..')) {
-        throw invalid('hub_profile must be 1..64 characters matching [A-Za-z0-9_][A-Za-z0-9._-]* and must not contain ".."');
-      }
+      if (!isValidHubProfile(value)) throw invalid(HUB_PROFILE_ERROR);
       return value;
     default:
       return value;

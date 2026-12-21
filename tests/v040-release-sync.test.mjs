@@ -257,12 +257,13 @@ test('split src/client/** modules expose and save all five hub_* keys, merged Ru
   for (const marker of [
     'cardDispatch:', 'cardRuntimeHub:', 'hubTargetDesc:',
     'hubAutoStartHint:', 'hubIdleShutdownHint:', 'hubIdleInvalid:', 'hubProfileHint:',
-    'hubProfileEmpty:', 'hubBootTimeoutHint:', 'hubBootInvalid:', 'hubPinningHint:',
+    'hubProfileEmpty:', 'hubProfileInvalid:', 'hubBootTimeoutHint:', 'hubBootInvalid:', 'hubPinningHint:',
     'hubAdvancedTitle:', 'hubAdvancedCustomReminder:',
   ]) {
     const occurrences = copySrc.split(marker).length - 1;
     assert.equal(occurrences, 2, `${marker} must exist in both COPY.zh and COPY.en (found ${occurrences})`);
   }
+  assert.ok(hookSrc.includes('copy.hubProfileInvalid'), 'useCrewConfig.ts must validate hub_profile against the whitelist');
   // modeDesc carries only the two surviving execution modes, in both languages.
   assert.equal(copySrc.includes('standalone:'), false, 'copy.ts modeDesc must not carry the retired standalone mode');
   assert.equal(copySrc.split('modeDesc:').length - 1, 2, 'modeDesc must exist in both COPY.zh and COPY.en');

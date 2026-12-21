@@ -1503,3 +1503,210 @@ test('one-shot cancel() signals agent.cancel({ kind: "user" }) before dispose wh
   assert.equal(view.dispose_timed_out, true);
   registry.clearStallWatchdog(job);
 });
+
+test('cancelling a one-shot job during pre-turn whenIdle, model.select, or session.append never invokes followup and disposes once', async () => {
+  const defer = () => {
+    let resolve;
+    const promise = new Promise((r) => { resolve = r; });
+    return { promise, resolve };
+  };
+
+  for (const stage of ['whenIdle', 'modelSelect', 'sessionAppend']) {
+    const entered = defer();
+    const release = defer();
+    const log = { modelSelects: 0, appends: 0, followups: 0, disposes: 0 };
+
+    const ctx = {
+      logger: { warn() {}, info() {} },
+      get(name) {
+        if (name === 'agentPresets') {
+          return { async resolve(id) { return { id: id ?? 'builtin-default' }; }, async mount() {} };
+        }
+        return undefined;
+      },
+      sessions: { async flush() {} },
+      agents: {
+        async create(options) {
+          let activeModel = {
+            provider: options.agentOptions?.provider,
+            model: options.agentOptions?.model,
+            reasoningEffort: undefined,
+          };
+          const session = {
+            header: { cwd: options.meta?.cwd ?? null },
+            events: [],
+            async append() {
+              log.appends += 1;
+              if (stage === 'sessionAppend') {
+                entered.resolve();
+                await release.promise;
+              }
+            },
+          };
+          const agent = {
+            session,
+            id: options.sessionId,
+            model: {
+              current() { return { ...activeModel }; },
+              async select(sel) {
+                log.modelSelects += 1;
+                if (stage === 'modelSelect') {
+                  entered.resolve();
+                  await release.promise;
+                }
+                activeModel = { ...sel };
+              },
+            },
+            async whenIdle() {
+              if (stage === 'whenIdle') {
+                entered.resolve();
+                await release.promise;
+              }
+            },
+            followup() {
+              log.followups += 1;
+            },
+            cancel() {},
+          };
+          await options.setup({
+            agent: { session, id: options.sessionId },
+            on() {},
+          });
+          return {
+            agent,
+            async dispose() {
+              log.disposes += 1;
+            },
+          };
+        },
+      },
+    };
+
+    const registry = makeRegistry({ ctx });
+    const job = await registry.spawn({ task: `cancel one-shot at ${stage}`, cwd: WORKSPACE, effort: 'high' });
+    await entered.promise;
+
+    await registry.cancel(job.id);
+    assert.equal(job.status, 'cancelled', stage);
+
+    release.resolve();
+    await job.promise;
+
+    assert.equal(log.followups, 0, `${stage}: cancelled one-shot job must never invoke followup`);
+    if (stage === 'whenIdle') {
+      assert.equal(log.modelSelects, 0, 'whenIdle cancel must skip model.select');
+      assert.equal(log.appends, 0, 'whenIdle cancel must skip session.append');
+    } else if (stage === 'modelSelect') {
+      assert.equal(log.appends, 0, 'model.select cancel must skip session.append');
+    }
+    assert.equal(log.disposes, 1, `${stage}: handle must be disposed exactly once`);
+  }
+});
+
+test('cancelling a one-shot job during wsRegistry.resolveByPath or create skips downstream workspace calls and disposes once', async () => {
+  const defer = () => {
+    let resolve;
+    const promise = new Promise((r) => { resolve = r; });
+    return { promise, resolve };
+  };
+
+  for (const stage of ['resolveByPath', 'create']) {
+    const entered = defer();
+    const release = defer();
+    const wsLog = { resolves: 0, creates: 0, attaches: [] };
+    const fake = makeCtx();
+    const origGet = fake.ctx.get.bind(fake.ctx);
+    fake.ctx.get = (name) => {
+      if (name === 'workspaceRegistry') {
+        return {
+          async resolveByPath() {
+            wsLog.resolves += 1;
+            if (stage === 'resolveByPath') {
+              entered.resolve();
+              await release.promise;
+            }
+            return null;
+          },
+          async create() {
+            wsLog.creates += 1;
+            if (stage === 'create') {
+              entered.resolve();
+              await release.promise;
+            }
+            return {
+              async attachSession(sid) {
+                wsLog.attaches.push(sid);
+              },
+            };
+          },
+        };
+      }
+      return origGet(name);
+    };
+
+    const registry = makeRegistry(fake);
+    const job = await registry.spawn({ task: `cancel one-shot during ${stage}`, cwd: WORKSPACE });
+    await entered.promise;
+
+    await registry.cancel(job.id);
+    assert.equal(job.status, 'cancelled', stage);
+
+    release.resolve();
+    await job.promise;
+
+    assert.equal(wsLog.resolves, 1, stage);
+    assert.equal(wsLog.creates, stage === 'resolveByPath' ? 0 : 1, stage);
+    assert.deepEqual(wsLog.attaches, [], stage);
+    assert.equal(fake.log.followups.length, 0, stage);
+    assert.equal(fake.log.appends.length, 0, stage);
+    assert.equal(fake.log.disposes, 1, `${stage}: handle must be disposed exactly once`);
+  }
+});
+
+test('cancelling a one-shot job during createWorktree cleans up the orphaned worktree and keeps status cancelled', async () => {
+  const defer = () => {
+    let resolve;
+    const promise = new Promise((r) => { resolve = r; });
+    return { promise, resolve };
+  };
+
+  const wtEntered = defer();
+  const wtRelease = defer();
+  const removedWorktrees = [];
+  const fake = makeCtx({
+    onFollowup: async ({ emit }) => {
+      emit('turn/end', { reason: { kind: 'error', message: 'SetNamedSecurityInfoW failed: Win32 5' } });
+    },
+  });
+  const registry = makeRegistry(fake);
+
+  const worktreePath = join(WORKSPACE, 'wt-oneshot-cancel');
+  const job = await registry.spawn({
+    task: 'one-shot cancel during worktree',
+    cwd: WORKSPACE,
+    permission: 'auto',
+    createWorktree: async () => {
+      wtEntered.resolve();
+      await wtRelease.promise;
+      return { worktreePath, repoRoot: WORKSPACE, cwd: worktreePath };
+    },
+    removeWorktree: async (wt) => {
+      removedWorktrees.push(wt);
+      return true;
+    },
+  });
+  await wtEntered.promise;
+
+  await registry.cancel(job.id);
+  assert.equal(job.status, 'cancelled');
+
+  wtRelease.resolve();
+  await job.promise;
+
+  assert.equal(job.status, 'cancelled');
+  assert.equal(job.worktree_path, null);
+  assert.equal(job.isolation, null);
+  assert.equal(removedWorktrees.length, 1);
+  assert.equal(removedWorktrees[0]?.worktreePath, worktreePath);
+  assert.equal(fake.log.followups.length, 1);
+});

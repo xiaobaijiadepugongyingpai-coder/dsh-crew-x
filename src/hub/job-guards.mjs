@@ -61,6 +61,31 @@ export const FILE_MUTATION_OPERATIONS = new Set([
 /** Stop reasons after which the underlying handle may be wedged. */
 const ABNORMAL_ABORT_REASONS = new Set(['stalled', 'timeout', 'approval_required', 'budget_exceeded']);
 
+/** True while a job is still active and has not settled, aborted, cancelled, or paused for input. */
+export function isJobLive(job) {
+  return Boolean(job)
+    && !job.settled
+    && !job._aborting
+    && job.status !== 'cancelled'
+    && job.status !== 'needs_input';
+}
+
+/** True while a persistent session record is open and this job still owns its active turn. */
+export function isTurnLive(registry, rec, job) {
+  return Boolean(rec)
+    && rec.status !== 'closed'
+    && registry.stillOwnsTurn(rec, job)
+    && isJobLive(job);
+}
+
+/** Reset attempt-scoped ACL-degrade fields before relocating a job to a temporary worktree. */
+export function resetJobForAclDegrade(job) {
+  job.status = 'running';
+  job._aclDegrading = false;
+  job._allowAutoDegrade = false;
+  job.blockedAction = null;
+}
+
 /**
  * Dispose ONE agent handle with a hard time budget.
  *

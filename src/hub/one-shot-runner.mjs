@@ -17,6 +17,7 @@ import {
   resolveEffectivePreset,
   detectWindowsAclFailure,
   createTempWorktree,
+  removeTempWorktree,
 } from '../permission-policy.mjs';
 import {
   formatAllowedBindings,
@@ -25,6 +26,8 @@ import {
   resolveTierBinding,
 } from '../tier-binding.mjs';
 import {
+  isJobLive,
+  resetJobForAclDegrade,
   resolveOnApproval,
   resolveOptionalCount,
   resolveStallTimeoutSec,
@@ -200,6 +203,7 @@ export async function spawnOneShot(registry, {
   maxPermission,
   max_permission,
   createWorktree,
+  removeWorktree,
   stall_timeout_sec,
   stallTimeoutSec,
   on_approval,
@@ -350,6 +354,16 @@ export async function spawnOneShot(registry, {
       registry.publish();
     };
 
+    const bailIfAborted = async () => {
+      if (isJobLive(job)) return false;
+      attemptActive = false;
+      if (job.handle === handle) {
+        job.handle = null;
+        await registry.disposeJobHandle(job, handle);
+      }
+      return true;
+    };
+
     try {
       handle = await registry.ctx.agents.create({
         sessionId: attemptSessionId,
@@ -374,21 +388,22 @@ export async function spawnOneShot(registry, {
         },
       });
       job.handle = handle;
-      if (job.settled || job._aborting || job.status === 'needs_input' || job.status === 'cancelled') {
-        job.handle = null;
-        await registry.disposeJobHandle(job, handle);
-        return { aclFailed: false };
-      }
+      if (await bailIfAborted()) return { aclFailed: false };
       try {
         const wsRegistry = registry.ctx.get('workspaceRegistry');
         if (wsRegistry !== undefined) {
-          const ws = (await wsRegistry.resolveByPath(attemptCwd)) ?? (await wsRegistry.create(attemptCwd));
-          await ws.attachSession(attemptSessionId);
+          let ws = await wsRegistry.resolveByPath(attemptCwd);
+          if (isJobLive(job)) {
+            if (!ws) ws = await wsRegistry.create(attemptCwd);
+            if (isJobLive(job) && ws) await ws.attachSession(attemptSessionId);
+          }
         }
       } catch (err) {
         registry.ctx.logger?.warn?.(`dsh-crew: workspace attach failed for ${attemptCwd}: ${err?.message ?? err}`);
       }
+      if (await bailIfAborted()) return { aclFailed: false };
       await handle.agent.whenIdle();
+      if (await bailIfAborted()) return { aclFailed: false };
       if (typeof handle?.agent?.session?.append !== 'function') {
         throw new Error('agent session does not support sandbox/mode append');
       }
@@ -405,20 +420,20 @@ export async function spawnOneShot(registry, {
             model: selection.model,
             ...(selection.reasoningEffort === undefined ? {} : { reasoningEffort: selection.reasoningEffort }),
           });
+          if (await bailIfAborted()) return { aclFailed: false };
         }
       }
       await handle.agent.session.append('sandbox/mode', { mode: perm.effective_sandbox_mode });
+      if (await bailIfAborted()) return { aclFailed: false };
       handle.agent.followup(userMessage(task));
       await handle.agent.whenIdle();
       if (job.settled || job._aborting) return { aclFailed: false };
       if (
-        !job.settled && !job._aborting && job.status !== 'cancelled'
+        isJobLive(job)
         && job._aclDegrading === true && allowAutoDegrade && perm.permission === 'auto'
       ) {
         attemptActive = false;
-        job._aclDegrading = false;
-        job._allowAutoDegrade = false;
-        job.blockedAction = null;
+        resetJobForAclDegrade(job);
         job.handle = null;
         await registry.disposeJobHandle(job, handle);
         return { aclFailed: true };
@@ -440,11 +455,9 @@ export async function spawnOneShot(registry, {
         job.handle = null;
         await registry.disposeJobHandle(job, handle);
       }
-      if (job.settled || job._aborting || job.status === 'cancelled') return { aclFailed: false };
+      if (!isJobLive(job)) return { aclFailed: false };
       if (allowAutoDegrade && perm.permission === 'auto' && isAcl) {
-        job._aclDegrading = false;
-        job._allowAutoDegrade = false;
-        job.blockedAction = null;
+        resetJobForAclDegrade(job);
         return { aclFailed: true };
       }
       throw err;
@@ -456,13 +469,11 @@ export async function spawnOneShot(registry, {
       || job.aclDetected === true
       || detectWindowsAclFailure([job.error, job.reasonDetail]);
     if (
-      !job.settled && !job._aborting && job.status !== 'cancelled'
+      isJobLive(job)
       && (job._aclDegrading === true || job.status === 'failed')
       && allowAutoDegrade && perm.permission === 'auto' && isAcl
     ) {
-      job._aclDegrading = false;
-      job._allowAutoDegrade = false;
-      job.blockedAction = null;
+      resetJobForAclDegrade(job);
       job.handle = null;
       await registry.disposeJobHandle(job, handle);
       return { aclFailed: true };
@@ -472,19 +483,23 @@ export async function spawnOneShot(registry, {
 
   const run = async () => {
     const first = await runAttempt(cwdPath, sessionId, true);
-    if (first.aclFailed && !job.settled && !job._aborting && job.status !== 'cancelled') {
-      const firstAclError = job.error;
-      const worktreeFn = createWorktree ?? registry.createWorktree ?? createTempWorktree;
-      let wt;
+    if (!first.aclFailed || !isJobLive(job)) return;
+    const firstAclError = job.error;
+    const worktreeFn = createWorktree ?? registry.createWorktree ?? createTempWorktree;
+    const removeWorktreeFn = removeWorktree ?? registry.removeWorktree ?? removeTempWorktree;
+    let adopted = false;
+    let createdWt = null;
+    try {
       try {
-        wt = await worktreeFn({ cwd: cwdPath, jobId: id });
+        createdWt = await worktreeFn({ cwd: cwdPath, jobId: id }) ?? null;
       } catch (wtErr) {
+        if (!isJobLive(job)) return;
         job.status = 'failed';
         job.error = firstAclError ? `${firstAclError}; ${wtErr?.message ?? wtErr}` : (wtErr?.message ?? String(wtErr));
         return;
       }
-      if (job.settled || job._aborting || job.status === 'cancelled') return;
-      const attemptCwd = wt?.cwd ?? wt?.worktreePath;
+      if (!isJobLive(job)) return;
+      const attemptCwd = createdWt?.cwd ?? createdWt?.worktreePath;
       if (!attemptCwd) {
         job.status = 'failed';
         job.error = 'auto worktree fallback failed: missing worktree cwd';
@@ -492,9 +507,10 @@ export async function spawnOneShot(registry, {
       }
       const retrySessionId = `session-${randomUUID()}`;
       job.sessionId = retrySessionId;
-      job.worktree_path = wt.worktreePath;
+      job.worktree_path = createdWt.worktreePath;
       job.isolation = 'git-worktree';
       job.degraded_from = perm.effective_sandbox_mode;
+      adopted = true;
       job.status = 'running';
       job.turn = 0;
       job.step = 0;
@@ -515,6 +531,10 @@ export async function spawnOneShot(registry, {
       registry.armStallWatchdog(job);
       registry.publish();
       await runAttempt(attemptCwd, retrySessionId, false);
+    } finally {
+      if (!adopted && createdWt !== null) {
+        try { await removeWorktreeFn(createdWt); } catch {}
+      }
     }
   };
 

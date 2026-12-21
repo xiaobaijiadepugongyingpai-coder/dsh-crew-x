@@ -344,8 +344,13 @@ function writeCrewFiles({ config = null, discovery = null } = {}) {
   if (discovery !== null) writeFileSync(join(dir, 'hub.json'), JSON.stringify(discovery, null, 2));
 }
 
-/** Spawn the REAL src/server.mjs over stdio against an isolated HOME/config. */
-async function startMcp({ config = null, discovery = null, env = {}, emptyPath = false } = {}) {
+async function startMcp({
+  config = null,
+  discovery = null,
+  env = {},
+  emptyPath = false,
+  entry = join(ROOT, 'src', 'server.mjs'),
+} = {}) {
   writeCrewFiles({ config, discovery });
   const childEnv = {
     ...process.env,
@@ -365,7 +370,7 @@ async function startMcp({ config = null, discovery = null, env = {}, emptyPath =
     childEnv.Path = EMPTY_PATH;
   }
 
-  const child = spawn(process.execPath, [join(ROOT, 'src', 'server.mjs')], {
+  const child = spawn(process.execPath, [entry], {
     cwd: ROOT,
     env: childEnv,
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -1340,5 +1345,31 @@ test('#7 runOnce spawn failure releases lock cleanly, and runPersistent releases
   } finally {
     resetProcessHubEnv();
     await hub.close();
+  }
+});
+
+test('compiled lib/server.mjs dsh_worker_config rejects invalid hub_profile values and accepts valid ones', async () => {
+  const mcp = await startMcp({
+    entry: join(ROOT, 'lib', 'server.mjs'),
+    config: { mode: 'hub', hub_target: 'desktop', hub_auto_start: false, hub_url: 'http://127.0.0.1:9' },
+  });
+  try {
+    for (const bad of ['../../outside-flag', '-flag', 'a..b', 'a/b', '']) {
+      const res = await mcp.callTool('dsh_worker_config', { hub_profile: bad });
+      const rejected = Boolean(res.res.error) || res.isError;
+      assert.equal(rejected, true, `expected lib/server.mjs to reject hub_profile=${JSON.stringify(bad)}, got ${JSON.stringify(res.res)}`);
+      const check = await mcp.callTool('dsh_worker_config', {});
+      assert.equal(check.payload.hub_profile, 'web', `rejected hub_profile=${JSON.stringify(bad)} must not mutate session config`);
+    }
+
+    for (const valid of ['web', 'alpha_1.b-c']) {
+      const res = await mcp.callTool('dsh_worker_config', { hub_profile: valid });
+      assert.equal(Boolean(res.res.error), false, JSON.stringify(res.res));
+      assert.equal(res.isError, false, res.text);
+      assert.equal(res.payload.hub_profile, valid);
+    }
+  } finally {
+    await mcp.stop();
+    writeCrewFiles({});
   }
 });

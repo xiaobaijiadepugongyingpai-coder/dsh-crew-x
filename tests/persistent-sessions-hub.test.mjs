@@ -8,7 +8,7 @@
 
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1628,4 +1628,364 @@ test('recoverPersistentSessionOnce accepts configured custom_tiers and rejects u
     (err) => err instanceof HubRequestError && err.status === 400 && err.code === 'INVALID_TIER',
   );
   assert.equal(resumeCalls, 1, 'revoked custom tier must fail before agents.resume()');
+});
+
+test('cancelling a persistent turn during pre-turn whenIdle, model.select, or session.append never invokes followup and keeps session idle and reusable', async () => {
+  const defer = () => {
+    let resolve;
+    const promise = new Promise((r) => { resolve = r; });
+    return { promise, resolve };
+  };
+
+  for (const stage of ['whenIdle', 'modelSelect', 'sessionAppend']) {
+    const fake = makeCtx();
+    const registry = makeRegistry(fake);
+
+    const turn1 = await registry.spawnPersistentSession({
+      task: 'turn 1',
+      cwd: ISOLATED_HOME,
+      effort: 'high',
+    });
+    await turn1.promise;
+    assert.equal(turn1.status, 'done');
+    assert.equal(fake.log.followups.length, 1);
+
+    const sessionId = turn1.sessionId;
+    const rec = registry.persistentSessions.get(sessionId);
+    const built = fake.agents.get(sessionId);
+    const entered = defer();
+    const release = defer();
+
+    const origWhenIdle = built.agent.whenIdle.bind(built.agent);
+    const origSelect = built.agent.model.select.bind(built.agent.model);
+    const origAppend = built.session.append.bind(built.session);
+    let armed = true;
+
+    if (stage === 'whenIdle') {
+      built.agent.whenIdle = async () => {
+        if (armed) {
+          armed = false;
+          entered.resolve();
+          await release.promise;
+          return;
+        }
+        return origWhenIdle();
+      };
+    } else if (stage === 'modelSelect') {
+      built.agent.model.select = async (sel) => {
+        if (armed) {
+          armed = false;
+          entered.resolve();
+          await release.promise;
+          return origSelect(sel);
+        }
+        return origSelect(sel);
+      };
+    } else {
+      built.session.append = async (type, data) => {
+        if (armed) {
+          armed = false;
+          entered.resolve();
+          await release.promise;
+          return origAppend(type, data);
+        }
+        return origAppend(type, data);
+      };
+    }
+
+    const selectsBefore = fake.log.modelSelects.length;
+    const appendsBefore = fake.log.appends.length;
+
+    const turn2 = await registry.spawnPersistentTurn({
+      task: `cancelled during ${stage}`,
+      sessionId,
+      effort: 'max',
+    });
+    await entered.promise;
+
+    await registry.cancel(turn2.id);
+    assert.equal(turn2.status, 'cancelled', stage);
+    assert.equal(rec.status, 'idle', `${stage}: session returns to idle on cancel`);
+
+    release.resolve();
+    await turn2.promise;
+
+    assert.equal(fake.log.followups.length, 1, `${stage}: cancelled turn must never call followup`);
+    if (stage === 'whenIdle') {
+      assert.equal(fake.log.modelSelects.length, selectsBefore, 'whenIdle cancel must skip model.select');
+      assert.equal(fake.log.appends.length, appendsBefore, 'whenIdle cancel must skip session.append');
+    } else if (stage === 'modelSelect') {
+      assert.equal(fake.log.appends.length, appendsBefore, 'model.select cancel must skip session.append');
+    }
+    assert.equal(rec.status, 'idle', `${stage}: session stays idle after cancelled attempt exits`);
+
+    const turn3 = await registry.spawnPersistentTurn({
+      task: `follow-up after ${stage} cancel`,
+      sessionId,
+      effort: 'high',
+    });
+    await turn3.promise;
+    assert.equal(turn3.status, 'done', `${stage}: subsequent turn must succeed`);
+    assert.equal(rec.status, 'idle');
+    assert.equal(fake.log.followups.length, 2, `${stage}: only turn 1 and turn 3 invoke followup`);
+  }
+});
+
+test('superseded persistent turn whose delayed session.append resolves during a newer turn does not invoke followup or disturb the newer turn', async () => {
+  const defer = () => {
+    let resolve;
+    const promise = new Promise((r) => { resolve = r; });
+    return { promise, resolve };
+  };
+
+  const fake = makeCtx();
+  const registry = makeRegistry(fake);
+  const turn1 = await registry.spawnPersistentSession({ task: 'turn 1', cwd: ISOLATED_HOME });
+  await turn1.promise;
+  const sessionId = turn1.sessionId;
+  const rec = registry.persistentSessions.get(sessionId);
+  const built = fake.agents.get(sessionId);
+
+  const entered = defer();
+  const release = defer();
+  const origAppend = built.session.append.bind(built.session);
+  let blockNext = true;
+  built.session.append = async (type, data) => {
+    if (blockNext) {
+      blockNext = false;
+      entered.resolve();
+      await release.promise;
+      return origAppend(type, data);
+    }
+    return origAppend(type, data);
+  };
+
+  const turn2 = await registry.spawnPersistentTurn({ task: 'superseded turn 2', sessionId });
+  await entered.promise;
+  await registry.cancel(turn2.id);
+  assert.equal(rec.status, 'idle');
+
+  const turn3 = await registry.spawnPersistentTurn({ task: 'active turn 3', sessionId });
+  await turn3.promise;
+  assert.equal(turn3.status, 'done');
+
+  release.resolve();
+  await turn2.promise;
+
+  assert.equal(fake.log.followups.length, 2);
+  assert.deepEqual(fake.log.followups.map((f) => f.text), ['turn 1', 'active turn 3']);
+  assert.equal(rec.status, 'idle');
+});
+
+test('late-resolving cancelled Turn 1 openAgentHandle does not overwrite or leak Turn 2 live rec.handle', async () => {
+  const defer = () => {
+    let resolve;
+    const promise = new Promise((r) => { resolve = r; });
+    return { promise, resolve };
+  };
+
+  const fake = makeCtx();
+  const entered1 = defer();
+  const release1 = defer();
+  const origCreate = fake.ctx.agents.create.bind(fake.ctx.agents);
+  let createCalls = 0;
+  let handle1Disposes = 0;
+  let handle2Disposes = 0;
+  let handle1 = null;
+  let handle2 = null;
+
+  fake.ctx.agents.create = async (options) => {
+    createCalls += 1;
+    const callIndex = createCalls;
+    if (callIndex === 1) {
+      entered1.resolve();
+      await release1.promise;
+    }
+    const created = await origCreate(options);
+    const wrapped = {
+      agent: created.agent,
+      async dispose() {
+        if (callIndex === 1) handle1Disposes += 1;
+        if (callIndex === 2) handle2Disposes += 1;
+        return created.dispose();
+      },
+    };
+    if (callIndex === 1) handle1 = wrapped;
+    if (callIndex === 2) handle2 = wrapped;
+    return wrapped;
+  };
+
+  const registry = makeRegistry(fake);
+  const turn1 = await registry.spawnPersistentSession({ task: 'turn 1', cwd: ISOLATED_HOME });
+  await entered1.promise;
+
+  const sessionId = turn1.sessionId;
+  const rec = registry.persistentSessions.get(sessionId);
+  assert.equal(rec.handle, null);
+
+  await registry.cancel(turn1.id);
+  assert.equal(turn1.status, 'cancelled');
+  assert.equal(rec.status, 'idle');
+
+  const turn2 = await registry.spawnPersistentTurn({ task: 'turn 2', sessionId });
+  await turn2.promise;
+  assert.equal(turn2.status, 'done');
+  assert.equal(rec.handle, handle2);
+  assert.notEqual(handle2, null);
+
+  release1.resolve();
+  await turn1.promise;
+
+  assert.notEqual(handle1, null);
+  assert.equal(rec.handle, handle2, 'late Turn 1 create must not overwrite Turn 2 live handle');
+  assert.equal(turn1.handle, null);
+  assert.equal(handle1Disposes, 1, 'late Turn 1 handle must be disposed instead of leaked');
+  assert.equal(handle2Disposes, 0, 'Turn 2 live handle must not be disposed');
+  assert.deepEqual(fake.log.followups.map((f) => f.text), ['turn 2']);
+
+  const turn3 = await registry.spawnPersistentTurn({ task: 'turn 3', sessionId });
+  await turn3.promise;
+  assert.equal(turn3.status, 'done');
+  assert.equal(createCalls, 2, 'Turn 3 reuses Turn 2 live handle');
+  assert.equal(rec.handle, handle2);
+});
+
+test('cancelled Turn 1 awaiting createWorktree does not mutate rec, write .degradation.json, or dispose Turn 2 handle', async () => {
+  const defer = () => {
+    let resolve;
+    const promise = new Promise((r) => { resolve = r; });
+    return { promise, resolve };
+  };
+
+  const worktreePath = join(ISOLATED_HOME, 'wt-cancel-race');
+  const markerPath = `${worktreePath}.degradation.json`;
+  const wtEntered = defer();
+  const wtRelease = defer();
+  const removedWorktrees = [];
+  let followupCalls = 0;
+
+  const fake = makeCtx({
+    onFollowup({ emit, fail }) {
+      followupCalls += 1;
+      if (followupCalls === 1) {
+        fail(new Error('SetNamedSecurityInfoW failed: Win32 5'));
+        emit('turn/end', { reason: { kind: 'error' } });
+        return;
+      }
+      emit('assistant/message', { message: { content: [{ type: 'text', text: 'turn 2 ok' }] } });
+      emit('turn/end', { reason: { kind: 'completed' } });
+    },
+  });
+  const registry = makeRegistry(fake);
+
+  const turn1 = await registry.spawn({
+    task: 'acl turn 1',
+    cwd: ISOLATED_HOME,
+    permission: 'auto',
+    persistent: true,
+    createWorktree: async () => {
+      wtEntered.resolve();
+      await wtRelease.promise;
+      return { worktreePath, repoRoot: ISOLATED_HOME, cwd: worktreePath };
+    },
+    removeWorktree: async (wt) => {
+      removedWorktrees.push(wt);
+      return true;
+    },
+  });
+  await wtEntered.promise;
+
+  const sessionId = turn1.sessionId;
+  const rec = registry.persistentSessions.get(sessionId);
+  await registry.cancel(turn1.id);
+  assert.equal(turn1.status, 'cancelled');
+  assert.equal(rec.status, 'idle');
+
+  const turn2 = await registry.spawn({ task: 'healthy turn 2', sessionId, permission: 'auto' });
+  await turn2.promise;
+  assert.equal(turn2.status, 'done');
+  const turn2Handle = rec.handle;
+  assert.notEqual(turn2Handle, null);
+  const disposesAfterTurn2 = fake.log.disposes;
+
+  wtRelease.resolve();
+  await turn1.promise;
+
+  assert.equal(rec.worktreePath, null);
+  assert.equal(rec.effectiveCwd, ISOLATED_HOME);
+  assert.equal(rec.isolation, null);
+  assert.equal(rec.degradedFrom, null);
+  assert.equal(rec.dshSessionId, sessionId);
+  assert.equal(existsSync(markerPath), false);
+  assert.equal(removedWorktrees.length, 1);
+  assert.equal(removedWorktrees[0]?.worktreePath, worktreePath);
+  assert.equal(rec.handle, turn2Handle);
+  assert.equal(fake.log.disposes, disposesAfterTurn2);
+  assert.deepEqual(fake.log.followups.map((f) => f.text), ['acl turn 1', 'healthy turn 2']);
+});
+
+test('cancelling a persistent turn during wsRegistry.resolveByPath or create skips downstream workspace calls', async () => {
+  const defer = () => {
+    let resolve;
+    const promise = new Promise((r) => { resolve = r; });
+    return { promise, resolve };
+  };
+
+  for (const stage of ['resolveByPath', 'create']) {
+    const fake = makeCtx();
+    const entered = defer();
+    const release = defer();
+    const wsLog = { resolves: 0, creates: 0, attaches: [] };
+    let blockNext = true;
+
+    const origGet = fake.ctx.get.bind(fake.ctx);
+    fake.ctx.get = (name) => {
+      if (name === 'workspaceRegistry') {
+        return {
+          async resolveByPath() {
+            wsLog.resolves += 1;
+            if (blockNext && stage === 'resolveByPath') {
+              blockNext = false;
+              entered.resolve();
+              await release.promise;
+            }
+            return null;
+          },
+          async create() {
+            wsLog.creates += 1;
+            if (blockNext && stage === 'create') {
+              blockNext = false;
+              entered.resolve();
+              await release.promise;
+            }
+            return {
+              async attachSession(sid) {
+                wsLog.attaches.push(sid);
+              },
+            };
+          },
+        };
+      }
+      return origGet(name);
+    };
+
+    const registry = makeRegistry(fake);
+    const turn1 = await registry.spawnPersistentSession({ task: `cancel during ${stage}`, cwd: ISOLATED_HOME });
+    await entered.promise;
+
+    const sessionId = turn1.sessionId;
+    const rec = registry.persistentSessions.get(sessionId);
+    await registry.cancel(turn1.id);
+    assert.equal(turn1.status, 'cancelled', stage);
+    assert.equal(rec.status, 'idle', stage);
+
+    release.resolve();
+    await turn1.promise;
+
+    assert.equal(wsLog.resolves, 1, stage);
+    assert.equal(wsLog.creates, stage === 'resolveByPath' ? 0 : 1, stage);
+    assert.deepEqual(wsLog.attaches, [], stage);
+    assert.equal(fake.log.followups.length, 0, stage);
+    assert.equal(rec.status, 'idle', stage);
+  }
 });
