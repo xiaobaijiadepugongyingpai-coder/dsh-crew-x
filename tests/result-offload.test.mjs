@@ -177,6 +177,7 @@ test('small done results stay inline with parsed summary and create no report fi
 
 test('done results over the 50,000-char default offload to <cwd>/.dsh-reports, keep .gitignore idempotent, and omit result unless fullReply', () => {
   const ws = mkdtempSync(join(ISOLATED_HOME, 'ws-large-'));
+  mkdirSync(join(ws, '.git'));
   writeFileSync(join(ws, '.gitignore'), 'node_modules/', 'utf8'); // deliberately no trailing newline
 
   const longBody = 'x'.repeat(51_000);
@@ -235,8 +236,9 @@ test('done results over the 50,000-char default offload to <cwd>/.dsh-reports, k
   assert.equal(existsSync(join(ws, '.dsh-reports', '20261122-153045-job-large-3.md')), false);
   assert.equal(readFileSync(join(ws, '.gitignore'), 'utf8'), 'node_modules/\n.dsh-reports/\n');
 
-  // ensureGitignoreHasReports creates .gitignore when missing and recognizes .dsh-reports without trailing slash.
+  // ensureGitignoreHasReports creates .gitignore in a git workspace when missing and recognizes .dsh-reports without trailing slash.
   const wsNoGi = mkdtempSync(join(ISOLATED_HOME, 'ws-nogi-'));
+  mkdirSync(join(wsNoGi, '.git'));
   assert.equal(ensureGitignoreHasReports(wsNoGi).updated, true);
   assert.equal(readFileSync(join(wsNoGi, '.gitignore'), 'utf8'), '.dsh-reports/\n');
   writeFileSync(join(wsNoGi, '.gitignore'), '.dsh-reports\n', 'utf8');
@@ -601,6 +603,7 @@ test('legacy inline_limit keeps the old token/char double threshold end-to-end',
 
 test('MCP server integrates summary contract, offload, inline_max_chars, legacy inline_limit, full_reply, and report_dir end-to-end', async () => {
   const ws = mkdtempSync(join(ISOLATED_HOME, 'ws-mcp-'));
+  mkdirSync(join(ws, '.git'));
   const customDir = 'custom-reports';
   const spawnedRequests = [];
   const hubJobs = new Map();
@@ -829,8 +832,8 @@ test('MCP server integrates summary contract, offload, inline_max_chars, legacy 
     assert.ok(largePayload.report_index.total_lines > 1);
     assert.ok(largePayload.report_index.headings.some((h) => h.title === 'Full Output'));
 
-    // 2. Reset report_dir to '' -> returns to <cwd>/.dsh-reports + .gitignore;
-    //    the same 21,000-char reply still offloads under the default policy.
+    // 2. Reset report_dir to '' -> returns to <cwd>/.dsh-reports + .gitignore (writable git repo);
+    //    read-only must NOT modify .gitignore (L-02).
     await request('tools/call', { name: 'dsh_worker_config', arguments: { report_dir: '' } });
     const runDefault = await request('tools/call', {
       name: 'dsh_swarm_worker',
@@ -841,6 +844,13 @@ test('MCP server integrates summary contract, offload, inline_max_chars, legacy 
     assert.ok(defaultPayload.report_path.startsWith(resolve(ws, '.dsh-reports')));
     assert.equal(existsSync(defaultPayload.report_path), true);
     assert.equal(defaultPayload.report_index.path, defaultPayload.report_path);
+    assert.equal(existsSync(join(ws, '.gitignore')), false);
+    const runWrite = await request('tools/call', {
+      name: 'dsh_swarm_worker',
+      arguments: { task: 'Write defaults', cwd: ws, permission: 'workspace-write', wait: true },
+    });
+    const writePayload = JSON.parse(runWrite.result.content[0].text);
+    assert.equal(existsSync(writePayload.report_path), true);
     assert.equal(existsSync(join(ws, '.gitignore')), true);
 
     // 3. full_reply: true under the new precedence keeps a done job inline and

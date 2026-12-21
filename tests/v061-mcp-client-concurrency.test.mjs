@@ -1000,16 +1000,20 @@ test('#7 runOnce keeps the cwd lock on 5xx/network probe failures and releases i
       hub.state.behaviors.set(expectedId, { wait: c.wait, probe: c.probe });
       const spawnsBefore = hub.state.spawns.length;
 
-      await assert.rejects(
-        () => dispatcher({
-          task: `runOnce lock scenario ${c.name}`,
-          cwd,
-          timeout_seconds: 1,
-          wait: true,
-        }),
-        (err) => Boolean(err),
-        `${c.name}: the blocking dispatch must surface the failure`,
-      );
+      // M-07: post-spawn wait failure returns structured HUB_WAIT_FAILED envelope
+      // preserving job_id and hub_url instead of throwing and losing identifiers.
+      const res = await dispatcher({
+        task: `runOnce lock scenario ${c.name}`,
+        cwd,
+        timeout_seconds: 1,
+        wait: true,
+      });
+      assert.equal(res.isError, true, `${c.name}: the blocking dispatch must surface isError: true`);
+      const body = JSON.parse(res.content[0].text);
+      assert.equal(body.code, 'HUB_WAIT_FAILED', `${c.name}: ${res.content[0].text}`);
+      assert.equal(body.job_id, expectedId, `${c.name}: preserves job_id`);
+      assert.equal(body.hub_url, hub.url, `${c.name}: preserves hub_url`);
+      assert.equal(body.retryable, true, `${c.name}: marks retryable`);
       assert.equal(hub.state.spawns.length, spawnsBefore + 1, `${c.name}: the hub accepted exactly one spawn`);
       assert.equal([...hub.state.jobs.keys()].at(-1), expectedId, `${c.name}: job id`);
 
@@ -1328,10 +1332,14 @@ test('#7 runOnce spawn failure releases lock cleanly, and runPersistent releases
     hub.state.failSpawn500 = false;
     hub.state.forgetAfterSpawn = 'edge-1';
     const persistCwd = tempDir('persist-404-cwd');
-    await assert.rejects(
-      () => dispatcher({ task: 'persistent 404 probe', cwd: persistCwd, persistent: true, wait: true }),
-      /wait 500/,
-    );
+    const persistRes = await dispatcher({ task: 'persistent 404 probe', cwd: persistCwd, persistent: true, wait: true });
+    assert.equal(persistRes.isError, true);
+    const persistBody = JSON.parse(persistRes.content[0].text);
+    assert.equal(persistBody.code, 'HUB_WAIT_FAILED');
+    assert.match(persistBody.error, /wait 500/);
+    assert.equal(persistBody.job_id, 'edge-1');
+    assert.equal(persistBody.session_id, 'sess-edge-1');
+    assert.equal(persistBody.hub_url, hub.url);
     assert.deepEqual(
       getCwdLocks().filter((entry) => entry.cwd === normalizeCwd(persistCwd)),
       [],

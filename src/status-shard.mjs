@@ -168,6 +168,7 @@ export function createShardWriter(kind, { debounceMs } = {}) {
   let debounceTimer = null;
   let pendingJson = null;
   let writing = null;
+  let writeGeneration = 0;
   let disposed = false;
   let lastWrite = Promise.resolve();
 
@@ -182,17 +183,37 @@ export function createShardWriter(kind, { debounceMs } = {}) {
   };
 
   const flushNow = () => {
+    // M-01 / M-11: serialize all writes so concurrent debounce + flush() never
+    // race on the same `.json.tmp`, and never write/resurrect after dispose().
+    if (disposed || writing !== null) return lastWrite;
     const json = pendingJson;
     if (json === null) return lastWrite;
     pendingJson = null;
+    const targetFile = filePath();
+    const targetTmp = tmpPath();
+    const myGen = writeGeneration;
     writing = (async () => {
       try {
+        if (disposed || myGen !== writeGeneration) return;
         await mkdir(shardDir(), { recursive: true });
-        await writeFile(tmpPath(), json);
-        await writeShardAtomically(filePath(), tmpPath(), json);
+        if (disposed || myGen !== writeGeneration) return;
+        await writeFile(targetTmp, json);
+        if (disposed || myGen !== writeGeneration) {
+          try { await unlink(targetTmp); } catch {}
+          return;
+        }
+        await writeShardAtomically(targetFile, targetTmp, json);
+        if (disposed) {
+          try { await unlink(targetTmp); } catch {}
+          try { await unlink(targetFile); } catch {}
+        }
       } catch {
         // A status mirror must never break the caller: the next publish retries.
       } finally {
+        if (disposed) {
+          try { await unlink(targetTmp); } catch {}
+          try { await unlink(targetFile); } catch {}
+        }
         writing = null;
       }
     })();
@@ -205,9 +226,10 @@ export function createShardWriter(kind, { debounceMs } = {}) {
     return lastWrite;
   };
 
+  // H-05: NEVER register unremovable SIGINT/SIGTERM listeners that call
+  // process.exit() inside a library module. Only hook `exit` and detach it
+  // in dispose() so reloading or creating writers leaves zero leaked listeners.
   process.once('exit', cleanup);
-  process.once('SIGINT', () => { cleanup(); process.exit(130); });
-  process.once('SIGTERM', () => { cleanup(); process.exit(143); });
 
   return {
     writer,
@@ -268,6 +290,7 @@ export function createShardWriter(kind, { debounceMs } = {}) {
         debounceTimer = null;
       }
       pendingJson = null;
+      writeGeneration += 1;
       try {
         mkdirSync(shardDir(), { recursive: true });
         writeFileSync(filePath(), json);
@@ -294,6 +317,7 @@ export function createShardWriter(kind, { debounceMs } = {}) {
     },
     dispose: () => {
       disposed = true;
+      process.off('exit', cleanup);
       cleanup();
     },
   };
@@ -330,8 +354,13 @@ export function readMergedStatus({ excludeWriter } = {}) {
   const consume = (raw, file) => {
     try {
       const shard = JSON.parse(raw);
+      if (!shard || typeof shard !== 'object') return;
       if (shard.writer === excludeWriter) return;
-      if (now - +new Date(shard.updatedAt) > SHARD_FRESH_MS) {
+      const updatedMs = typeof shard.updatedAt === 'string' || typeof shard.updatedAt === 'number'
+        ? Date.parse(String(shard.updatedAt))
+        : NaN;
+      // L-04: treat missing/non-finite updatedAt as stale so corrupt shards never linger.
+      if (!Number.isFinite(updatedMs) || now - updatedMs > SHARD_FRESH_MS) {
         // A writer killed hard (SIGKILL, crash) never ran its exit cleanup, so
         // its shard file lingers and every reader re-reads it forever. Once the
         // shard is stale AND its writer is provably gone, drop the file. Unknown

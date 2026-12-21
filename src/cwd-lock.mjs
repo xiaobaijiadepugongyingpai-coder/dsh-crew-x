@@ -26,14 +26,45 @@
 //     settled state is observed (hub.get after wait, dsh_worker_status purge,
 //     stale-check on acquire).
 
-import { resolve } from 'node:path';
-import { realpathSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { existsSync, realpathSync } from 'node:fs';
 
 const locks = new Map(); // canonical cwd -> holder
 
+function windowsRootOf(p) {
+  const m = /^(?:[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+[\\/]?)/.exec(p);
+  return m ? m[0] : '/';
+}
+
 /** Canonical absolute path of a workspace cwd (realpath when it exists). */
 export function normalizeCwd(cwd) {
-  try { return realpathSync.native(String(cwd)); } catch { return resolve(String(cwd)); }
+  const raw = String(cwd);
+  try {
+    return realpathSync.native(raw);
+  } catch {
+    const abs = resolve(raw);
+    if (process.platform !== 'win32') return abs;
+    // M-09: on Windows, resolve 8.3 short names and canonical casing from the
+    // nearest existing ancestor, then lowercase the non-existent tail so
+    // NTFS case-insensitive paths share one lock key.
+    const tail = [];
+    let cur = abs;
+    const root = windowsRootOf(cur);
+    while (cur && cur !== root && !existsSync(cur)) {
+      const parent = dirname(cur);
+      if (parent === cur) break;
+      tail.unshift(cur.slice(parent.length).replace(/^[\\/]+/, ''));
+      cur = parent;
+    }
+    let base = cur;
+    if (cur && existsSync(cur)) {
+      try { base = realpathSync.native(cur); } catch { base = cur; }
+    } else if (root && abs.startsWith(root)) {
+      base = root.toUpperCase();
+    }
+    if (tail.length === 0) return base;
+    return resolve(base, ...tail.map((seg) => seg.toLowerCase()));
+  }
 }
 
 /** Thrown by acquireCwdLock when another running job holds the cwd. */
@@ -148,9 +179,18 @@ export async function acquireCwdLockWithSelfHeal({
 }
 
 /** Backfill the real job id after a spawn whose id was unknown at acquire time (hub path). */
-export function updateCwdLockHolder({ cwd, jobId }) {
+export function updateCwdLockHolder({ cwd, jobId, expectedHolder }) {
   const holder = locks.get(normalizeCwd(cwd));
-  if (holder) holder.jobId = jobId;
+  if (!holder) return false;
+  // C-01: never let a non-owner (e.g. a concurrent read-only dispatch) or a
+  // stale caller overwrite an active lock holder's jobId.
+  if (expectedHolder !== undefined) {
+    if (holder !== expectedHolder) return false;
+  } else if (holder.jobId !== null) {
+    return false;
+  }
+  holder.jobId = jobId;
+  return true;
 }
 
 /** Release whichever lock the given job holds (idempotent). */

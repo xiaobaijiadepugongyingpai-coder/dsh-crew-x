@@ -1171,16 +1171,17 @@ test('a persistent session stays pinned to its hub and dsh_session_close cleans 
 });
 
 test('route maps are bounded so a long-lived session cannot grow them forever', async () => {
-  // The cap is a source-level invariant: the maps must evict, not accumulate.
+  // M-02: all route & metadata maps use bounded LRU eviction (protecting active locks).
   const source = readFileSync(join(ROOT, 'src', 'mcp', 'hub-router.mjs'), 'utf8');
   assert.match(source, /const MAX_ROUTE_ENTRIES = 2000;/);
   assert.match(source, /const hubJobRoutes = new Map\(\)/);
   assert.match(source, /const hubSessionRoutes = new Map\(\)/);
-  assert.match(source, /hubJobRoutes\.delete\(oldest\)/);
-  assert.match(source, /hubSessionRoutes\.delete\(oldest\)/);
-  // ...and the cap is actually CONSULTED on both insert paths.
-  assert.match(source, /hubJobRoutes\.size >= MAX_ROUTE_ENTRIES/);
-  assert.match(source, /hubSessionRoutes\.size >= MAX_ROUTE_ENTRIES/);
+  assert.match(source, /const hubOrigins = new Map\(\)/);
+  assert.match(source, /const hubDispatchMeta = new Map\(\)/);
+  assert.match(source, /lruSet\(hubJobRoutes,/);
+  assert.match(source, /lruSet\(hubSessionRoutes,/);
+  assert.match(source, /lruSet\(hubOrigins,/);
+  assert.match(source, /lruSet\(hubDispatchMeta,/);
 });
 
 test('read-only tools pass allowAutoStart: false and dispatch paths pass true', async () => {

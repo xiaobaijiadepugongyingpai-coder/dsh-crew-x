@@ -290,7 +290,7 @@ export async function runWatch(options = {}) {
 
   let unreachableStreak = 0;
   let legacyFallback = false;
-  // Legacy-fallback coalescing window (absolute `now()` timestamp or null).
+  // L-08: coalescing window preserved across both legacy polls and 60s wait slices.
   let coalesceUntil = null;
 
   // Every watched id owns one record for the whole run: a job that settles
@@ -343,9 +343,12 @@ export async function runWatch(options = {}) {
 
     let snap;
     try {
+      const waitCoalesceMs = coalesceUntil !== null
+        ? Math.max(0, coalesceUntil - now())
+        : coalesceMs;
       snap = legacyFallback
         ? await pollLegacy(client, pending)
-        : await waitSlice(client, { ids: pending, mode, coalesceMs, waitSec: sliceSeconds(remainingMs()) });
+        : await waitSlice(client, { ids: pending, mode, coalesceMs: waitCoalesceMs, waitSec: sliceSeconds(remainingMs()) });
     } catch (err) {
       if (!legacyFallback && statusOf(err) === 404) {
         // An old hub has no `/jobs/wait` route: its `GET /jobs/:id` wildcard
@@ -367,17 +370,29 @@ export async function runWatch(options = {}) {
       if (backoffMs > 0) await sleep(backoffMs);
       continue;
     }
+    // M-12: do NOT reset unreachableStreak on persistent 5xx/503/403 from pollLegacy.
+    if (snap && snap._allHttpErrors === true) {
+      unreachableStreak += 1;
+      if (deadlineReached()) return snapshotResult(false, 'deadline');
+      if (unreachableStreak >= MAX_UNREACHABLE_STREAK) {
+        return { ...snapshotResult(false, 'unreachable'), e: clipError(snap._lastError ?? 'hub returned HTTP errors') };
+      }
+      const backoffMs = Math.min(pollMs, remainingMs());
+      if (backoffMs > 0) await sleep(backoffMs);
+      continue;
+    }
     unreachableStreak = 0;
     const before = settledIds.size;
     applySnapshot(snap, { records, settledIds, missingIds, ids });
 
-    // Legacy fallback has no hub-side coalescing, so the FIXED window is
-    // emulated here: the first `any`-mode settlement that still leaves jobs
-    // running opens a window of exactly `coalesceMs` (never slides); the
-    // watcher keeps polling until it expires or everything settles.
-    if (legacyFallback && mode === 'any' && coalesceMs > 0 && coalesceUntil === null) {
+    // Coalescing window (legacy fallback has no hub-side coalescing; on the
+    // waitJobs path, preserve the fixed window across 60s slice boundaries when
+    // the hub reported a partial `coalescing` slice or returned early while
+    // still running jobs remain).
+    if (mode === 'any' && coalesceMs > 0 && coalesceUntil === null) {
       const stillRunning = ids.some((id) => !settledIds.has(id) && !missingIds.has(id));
-      if (settledIds.size > before && stillRunning) coalesceUntil = now() + coalesceMs;
+      const needsClientWindow = legacyFallback || snap?.coalescing === true;
+      if (needsClientWindow && settledIds.size > before && stillRunning) coalesceUntil = now() + coalesceMs;
     }
     if (legacyFallback) {
       const nextPending = ids.filter((id) => !settledIds.has(id) && !missingIds.has(id));
@@ -436,24 +451,35 @@ async function pollLegacy(client, pending) {
   const settled = [];
   const running = [];
   const missing = [];
+  let okCount = 0;
+  let errorCount = 0;
+  let lastError = null;
   for (const outcome of outcomes) {
     if (outcome.kind === 'missing') {
+      okCount += 1;
       missing.push(outcome.key);
       continue;
     }
     if (outcome.kind === 'ok') {
-      (outcome.terminal ? settled : running).push(outcome.view);
+      okCount += 1;
+      // M-12: push string id for running[] (matches keyForId), view object for settled[].
+      if (outcome.terminal) settled.push(outcome.view);
+      else running.push(outcome.key);
       continue;
     }
     if (outcome.kind === 'error') {
-      // The hub answered with a 4xx for that id: it is alive, the job is
-      // simply not readable yet. Treated as still running for this round.
+      errorCount += 1;
+      lastError = outcome.error;
+      // M-12: persistent 5xx/503/403 must NOT reset unreachableStreak forever.
+      const st = statusOf(outcome.error);
+      if (st !== 403 && st !== 503 && !(st >= 500)) okCount += 1;
       running.push(outcome.key);
       continue;
     }
     throw outcome.error;
   }
-  return { ok: true, settled, running, missing };
+  const _allHttpErrors = errorCount > 0 && okCount === 0;
+  return { ok: true, settled, running, missing, _allHttpErrors, _lastError: lastError };
 }
 
 /** Query one job; classify the answer instead of throwing at the caller. */
@@ -509,6 +535,11 @@ function keyForId(value, ctx) {
   return null;
 }
 
+function hasSummary(summary) {
+  if (typeof summary === 'string') return summary !== '';
+  return Boolean(summary && typeof summary === 'object' && !Array.isArray(summary));
+}
+
 /** Shape a settled job view for the output (`sr`, `s`, summary, report, error). */
 function recordFromView(id, view) {
   const rec = {
@@ -517,7 +548,8 @@ function recordFromView(id, view) {
     sr: view.stopReason ?? view.sr ?? null,
     s: toStep(view.step ?? view.s),
   };
-  if (typeof view.summary === 'string' && view.summary !== '') rec.summary = view.summary;
+  // H-04: accept both structured object summaries (production Hub output) and strings.
+  if (hasSummary(view.summary)) rec.summary = view.summary;
   if (typeof view.report_path === 'string' && view.report_path !== '') rec.report_path = view.report_path;
   if (view.report_index !== undefined && view.report_index !== null) rec.report_index = view.report_index;
   if (view.dispose_timed_out === true) rec.dto = 1;
@@ -591,7 +623,7 @@ export function formatCompactLine(payload, maxLen) {
 
 function fullRecord(rec) {
   const out = { id: String(rec.id ?? ''), st: String(rec.st ?? 'unknown'), sr: rec.sr ?? null, s: toStep(rec.s) };
-  if (typeof rec.summary === 'string' && rec.summary !== '') out.summary = rec.summary;
+  if (hasSummary(rec.summary)) out.summary = rec.summary;
   if (typeof rec.report_path === 'string' && rec.report_path !== '') out.report_path = rec.report_path;
   if (rec.report_index !== undefined && rec.report_index !== null) out.report_index = rec.report_index;
   if (rec.dto === 1 || rec.dto === true) out.dto = 1;
@@ -612,7 +644,7 @@ function buildNextWatchCmd({ ids, mode, coalesceSec, deadlineSec, hubUrl, script
   const parts = [
     'node',
     quoteForShell(scriptPath),
-    '--job', ids.join(','),
+    '--job', quoteForShell(ids.join(',')),
     '--mode', mode,
     '--coalesce', String(coalesceSec),
     '--deadline', String(deadlineSec),
@@ -623,10 +655,12 @@ function buildNextWatchCmd({ ids, mode, coalesceSec, deadlineSec, hubUrl, script
   return parts.join(' ');
 }
 
-/** Double-quote a path when it contains spaces (safe for cmd, pwsh and bash). */
+/** Double-quote a token when it contains whitespace, quotes, or shell metacharacters. */
 function quoteForShell(text) {
   const value = String(text ?? '');
-  return /\s/.test(value) ? `"${value.replace(/"/g, '\\"')}"` : value;
+  return /[\s"'`$&|;<>()^%]/.test(value)
+    ? `"${value.replace(/(["$`])/g, '\\$1')}"`
+    : value;
 }
 
 // ---------------------------------------------------------------------------
@@ -660,7 +694,15 @@ async function main() {
 /** Write one line and resolve once the stream accepted it (no truncated pipe). */
 function writeLine(line) {
   return new Promise((done) => {
-    process.stdout.write(line + '\n', () => done());
+    const onError = (err) => {
+      // L-08: tolerate EPIPE cleanly when caller closed stdout early.
+      if (err?.code === 'EPIPE') done();
+    };
+    process.stdout.once('error', onError);
+    process.stdout.write(line + '\n', () => {
+      process.stdout.off('error', onError);
+      done();
+    });
   });
 }
 

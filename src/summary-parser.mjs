@@ -29,7 +29,17 @@ export const IMPLEMENTATION_CONTRACT = [
 
 const READ_ONLY_KEYS = new Set(['VERDICT', 'FINDINGS']);
 const IMPLEMENTATION_KEYS = new Set(['CHANGED', 'VERIFIED', 'UNVERIFIED']);
-const HEADER_RE = /^(?:#{1,6}\s+)?(?:\*\*)?(VERDICT|FINDINGS|CHANGED|VERIFIED|UNVERIFIED)(?:\*\*)?(?:\s*:\s*(.*)|\s*$)/;
+// L-01: support bold-colon headers like `**VERDICT:** PASS` and `**FINDINGS:**`
+// without leaking stray `**` into verdict/findings values.
+const HEADER_RE = /^(?:#{1,6}\s+)?(?:\*\*(VERDICT|FINDINGS|CHANGED|VERIFIED|UNVERIFIED)(?::\*\*\s*(.*)|\*\*\s*:\s*(.*)|\*\*\s*$)|(VERDICT|FINDINGS|CHANGED|VERIFIED|UNVERIFIED)(?:\s*:\s*(.*)|\s*$))/;
+
+function matchHeader(line) {
+  const m = line.match(HEADER_RE);
+  if (!m) return null;
+  const key = m[1] ?? m[4];
+  const inline = (m[2] ?? m[3] ?? m[5] ?? '').trim();
+  return { key, inline };
+}
 const LIST_ITEM_RE = /^\s*(?:[-*+]|\d+\.)\s+(.+?)\s*$/;
 const NONE_RE = /^(?:[-*+]\s*)?\(?none\)?\.?$/i;
 
@@ -114,18 +124,18 @@ export function parseWorkerSummary(text, { permission } = {}) {
   while (firstIdx < lines.length && lines[firstIdx].trim() === '') firstIdx++;
   if (firstIdx >= lines.length) return { summary: null, summary_missing: true };
 
-  const firstHeader = lines[firstIdx].trim().match(HEADER_RE);
+  const firstHeader = matchHeader(lines[firstIdx].trim());
   if (!firstHeader) return { summary: null, summary_missing: true };
 
   let expectedType = resolveSummaryType(permission);
   if (expectedType === null) {
-    if (READ_ONLY_KEYS.has(firstHeader[1])) expectedType = SUMMARY_TYPES.READ_ONLY;
-    else if (IMPLEMENTATION_KEYS.has(firstHeader[1])) expectedType = SUMMARY_TYPES.IMPLEMENTATION;
+    if (READ_ONLY_KEYS.has(firstHeader.key)) expectedType = SUMMARY_TYPES.READ_ONLY;
+    else if (IMPLEMENTATION_KEYS.has(firstHeader.key)) expectedType = SUMMARY_TYPES.IMPLEMENTATION;
     else return { summary: null, summary_missing: true };
   }
 
   const allowedKeys = expectedType === SUMMARY_TYPES.READ_ONLY ? READ_ONLY_KEYS : IMPLEMENTATION_KEYS;
-  if (!allowedKeys.has(firstHeader[1])) {
+  if (!allowedKeys.has(firstHeader.key)) {
     return { summary: null, summary_missing: true };
   }
 
@@ -142,20 +152,20 @@ export function parseWorkerSummary(text, { permission } = {}) {
       while (nextIdx < lines.length && lines[nextIdx].trim() === '') nextIdx++;
       if (nextIdx >= lines.length) break;
       const nextTrimmed = lines[nextIdx].trim();
-      const nextHeader = nextTrimmed.match(HEADER_RE);
-      if (nextHeader && allowedKeys.has(nextHeader[1])) continue;
+      const nextHeader = matchHeader(nextTrimmed);
+      if (nextHeader && allowedKeys.has(nextHeader.key)) continue;
       if (currentKey && currentKey !== 'VERDICT' && LIST_ITEM_RE.test(lines[nextIdx])) continue;
       break;
     }
 
     if (/^(?:[-*_]){3,}$/.test(trimmedLine)) break;
 
-    const headerMatch = trimmedLine.match(HEADER_RE);
+    const headerMatch = matchHeader(trimmedLine);
     if (headerMatch) {
-      const key = headerMatch[1];
+      const key = headerMatch.key;
       if (!allowedKeys.has(key) || sections.has(key)) break;
       currentKey = key;
-      const inline = (headerMatch[2] ?? '').trim();
+      const inline = headerMatch.inline;
       const bucket = [];
       if (inline) {
         const listInLine = inline.match(LIST_ITEM_RE);

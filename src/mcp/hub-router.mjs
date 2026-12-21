@@ -6,8 +6,9 @@ import {
   hub,
   getActiveHubUrl,
   redactHubUrl,
+  resetHubClientState,
   resolveHubTarget,
-  withDrainingRetry,
+  isHubShuttingDownError,
 } from '../hub-client.mjs';
 import {
   releaseCwdLockByJobId,
@@ -88,44 +89,89 @@ export function hubUnreachable(err, hubUrl) {
   };
 }
 
+function isConnRefusedError(err) {
+  if (!err) return false;
+  if (err.code === 'ECONNREFUSED' || err.cause?.code === 'ECONNREFUSED') return true;
+  const agg = err.cause?.errors;
+  return Array.isArray(agg) && agg.length > 0 && agg.every((e) => e?.code === 'ECONNREFUSED');
+}
+
+function activeLockedJobIds() {
+  const locked = new Set();
+  for (const entry of getCwdLocks()) {
+    if (typeof entry?.holder?.jobId === 'string' && entry.holder.jobId !== '') {
+      locked.add(entry.holder.jobId);
+    }
+  }
+  return locked;
+}
+
+/** LRU touch: move an existing key to the newest position in Map insertion order. */
+function lruTouch(map, key) {
+  if (!map.has(key)) return undefined;
+  const val = map.get(key);
+  map.delete(key);
+  map.set(key, val);
+  return val;
+}
+
+/**
+ * Bounded LRU insert that prefers evicting entries whose job does not hold an
+ * active `cwd-lock` (M-02).
+ */
+function lruSet(map, key, value, maxSize = MAX_ROUTE_ENTRIES, protectActiveLocks = false) {
+  if (map.has(key)) {
+    map.delete(key);
+    map.set(key, value);
+    return;
+  }
+  if (map.size >= maxSize) {
+    let victim;
+    if (protectActiveLocks) {
+      const locked = activeLockedJobIds();
+      for (const candidate of map.keys()) {
+        if (!locked.has(candidate)) {
+          victim = candidate;
+          break;
+        }
+      }
+    }
+    if (victim === undefined) victim = map.keys().next().value;
+    if (victim !== undefined) map.delete(victim);
+  }
+  map.set(key, value);
+}
+
 /**
  * Create a per-MCP-server hub router holding bounded job/session route maps,
  * hub metadata maps, draining retry coordination, and lock reconciliation.
  */
 export function createHubRouter({ getConfig }) {
   // A job (or persistent session) belongs to the hub that ACCEPTED it.
-  // Bounded at MAX_ROUTE_ENTRIES so a long-lived MCP server cannot leak memory.
+  // Bounded at MAX_ROUTE_ENTRIES with LRU + active-lock protection (M-02).
   const hubJobRoutes = new Map();     // jobId -> { url, kind }
   const hubSessionRoutes = new Map(); // sessionId -> { url, kind }
 
   // Hub jobs run inside the DSH host and have no settle callback on this side,
   // so spawn-time origin and permission metadata are kept here and re-attached
-  // to every hub view this session returns.
+  // to every hub view this session returns. Also bounded with LRU (M-02).
   const hubOrigins = new Map();
   const hubDispatchMeta = new Map();
 
   function recordJobRoute(jobId, hubInfo) {
     if (typeof jobId !== 'string' || jobId === '') return;
     if (!hubInfo || typeof hubInfo.url !== 'string' || hubInfo.url === '') return;
-    if (hubJobRoutes.size >= MAX_ROUTE_ENTRIES && !hubJobRoutes.has(jobId)) {
-      const oldest = hubJobRoutes.keys().next().value;
-      if (oldest !== undefined) hubJobRoutes.delete(oldest);
-    }
-    hubJobRoutes.set(jobId, { url: hubInfo.url, kind: hubInfo.kind ?? null });
+    lruSet(hubJobRoutes, jobId, { url: hubInfo.url, kind: hubInfo.kind ?? null }, MAX_ROUTE_ENTRIES, true);
   }
 
   function recordSessionRoute(sessionId, hubInfo) {
     if (typeof sessionId !== 'string' || sessionId === '') return;
     if (!hubInfo || typeof hubInfo.url !== 'string' || hubInfo.url === '') return;
-    if (hubSessionRoutes.size >= MAX_ROUTE_ENTRIES && !hubSessionRoutes.has(sessionId)) {
-      const oldest = hubSessionRoutes.keys().next().value;
-      if (oldest !== undefined) hubSessionRoutes.delete(oldest);
-    }
-    hubSessionRoutes.set(sessionId, { url: hubInfo.url, kind: hubInfo.kind ?? null });
+    lruSet(hubSessionRoutes, sessionId, { url: hubInfo.url, kind: hubInfo.kind ?? null }, MAX_ROUTE_ENTRIES, false);
   }
 
   function getJobRouteUrl(jobId) {
-    return hubJobRoutes.get(jobId)?.url ?? null;
+    return lruTouch(hubJobRoutes, jobId)?.url ?? null;
   }
 
   function hasSessionRoute(sessionId) {
@@ -133,7 +179,7 @@ export function createHubRouter({ getConfig }) {
   }
 
   function getSessionRoute(sessionId) {
-    return hubSessionRoutes.get(sessionId) ?? null;
+    return lruTouch(hubSessionRoutes, sessionId) ?? null;
   }
 
   function deleteSessionRoute(sessionId) {
@@ -142,12 +188,12 @@ export function createHubRouter({ getConfig }) {
 
   function attachOrigin(view, jobId) {
     if (!view || typeof view !== 'object') return view;
-    const o = hubOrigins.get(jobId);
+    const o = lruTouch(hubOrigins, jobId);
     if (o && view.origin_depth === undefined) {
       view.origin_depth = o.depth;
       view.origin_chain = o.chain;
     }
-    const m = hubDispatchMeta.get(jobId);
+    const m = lruTouch(hubDispatchMeta, jobId);
     if (m) {
       if (view.permission === undefined) view.permission = m.permission;
       if (view.effective_sandbox_mode === undefined) view.effective_sandbox_mode = m.effective_sandbox_mode;
@@ -158,15 +204,20 @@ export function createHubRouter({ getConfig }) {
   }
 
   function registerHubJob(item, view, hubInfo) {
-    updateCwdLockHolder({ cwd: item.workDir, jobId: view.id });
+    if (!view || typeof view !== 'object' || typeof view.id !== 'string' || view.id === '') return view;
+    // C-01: NEVER overwrite an active writer's cwd-lock when this item is a
+    // concurrent read-only dispatch or does not own a real lock holder.
+    if (!item?.allowConcurrent && item?.lock?.holder) {
+      updateCwdLockHolder({ cwd: item.workDir, jobId: view.id, expectedHolder: item.lock.holder });
+    }
     recordJobRoute(view.id, hubInfo);
-    hubOrigins.set(view.id, item.origin);
-    hubDispatchMeta.set(view.id, {
+    lruSet(hubOrigins, view.id, item.origin, MAX_ROUTE_ENTRIES, true);
+    lruSet(hubDispatchMeta, view.id, {
       permission: item.perm.permission,
       effective_sandbox_mode: item.perm.effective_sandbox_mode,
       preset: item.effectivePreset,
       ...(item.perm.permission_warning ? { permission_warning: item.perm.permission_warning } : {}),
-    });
+    }, MAX_ROUTE_ENTRIES, true);
     return attachOrigin(view, view.id);
   }
 
@@ -212,27 +263,32 @@ export function createHubRouter({ getConfig }) {
    */
   async function runWithDrainingRetry({ initialHub = null, onRebind } = {}, fn) {
     // The first resolveTarget() answers with the hub already picked; the
-    // SECOND one (only reached after a draining 503) MUST re-discover so it
-    // does not hand back the same draining hub.
+    // SECOND one (only reached after a draining 503 or ECONNREFUSED from a
+    // just-exited hub, L-09) re-discovers so it never hands back the dead hub.
     let reused = false;
     let currentHub = initialHub;
-    return withDrainingRetry(
-      async () => {
-        if (currentHub && !reused) {
-          reused = true;
-          return { client: hub.forBase(currentHub.url), hub: currentHub };
-        }
-        const fresh = await resolveTarget(true);
-        if (!fresh) return null;
-        currentHub = fresh;
-        onRebind?.(fresh);
-        return { client: hub.forBase(fresh.url), hub: fresh };
-      },
-      async (target) => {
-        if (!target) throw new Error('no DSH hub is reachable');
-        return fn(target.client, target.hub);
-      },
-    );
+    const resolveNext = async () => {
+      if (currentHub && !reused) {
+        reused = true;
+        return { client: hub.forBase(currentHub.url), hub: currentHub };
+      }
+      const fresh = await resolveTarget(true);
+      if (!fresh) return null;
+      currentHub = fresh;
+      onRebind?.(fresh);
+      return { client: hub.forBase(fresh.url), hub: fresh };
+    };
+    const first = await resolveNext();
+    if (!first) throw new Error('no DSH hub is reachable');
+    try {
+      return await fn(first.client, first.hub);
+    } catch (err) {
+      if (!isHubShuttingDownError(err) && !isConnRefusedError(err)) throw err;
+      try { resetHubClientState(); } catch {}
+      const next = await resolveNext();
+      if (!next) throw err;
+      return fn(next.client, next.hub);
+    }
   }
 
   // ---------- 5 lock reconciliation / release paths ----------
@@ -338,7 +394,10 @@ export function createHubRouter({ getConfig }) {
       return;
     }
     const job = getJob(jobId);
-    if (!job || job.status !== 'running' || (job.pid && !procAlive(job.pid))) item.lock?.release();
+    // M-14: startLocalJob already released item.lock, so release by jobId.
+    if (!job || job.status !== 'running' || (job.pid && !procAlive(job.pid))) {
+      releaseCwdLockByJobId(jobId);
+    }
   }
 
   /**
@@ -354,6 +413,16 @@ export function createHubRouter({ getConfig }) {
     } catch (err) {
       if (isHubJobNotFound(err)) releaseCwdLockByJobId(jobId);
       return { errorPayload: isHubBusinessError(err) ? hubBusinessRefusal(err) : hubUnreachable(err, jobUrl) };
+    }
+    // H-01 / L-06: guard missing or malformed `.job` payload instead of throwing TypeError.
+    if (!view || typeof view !== 'object' || typeof view.id !== 'string' || view.id === '') {
+      return {
+        errorPayload: {
+          error: 'hub returned malformed job response',
+          code: 'MALFORMED_HUB_RESPONSE',
+          hub_url: redactHubUrl(jobUrl ?? getActiveHubUrl()),
+        },
+      };
     }
     attachOrigin(view, view.id);
     if (view.status !== 'running') releaseCwdLockByJobId(jobId);
@@ -374,6 +443,16 @@ export function createHubRouter({ getConfig }) {
       if (isHubJobNotFound(err)) releaseCwdLockByJobId(jobId);
       return { errorPayload: isHubBusinessError(err) ? hubBusinessRefusal(err) : hubUnreachable(err, jobUrl) };
     }
+    // H-01 / L-06: guard missing or malformed `.job` payload instead of throwing TypeError.
+    if (!view || typeof view !== 'object' || typeof view.id !== 'string' || view.id === '') {
+      return {
+        errorPayload: {
+          error: 'hub returned malformed job response',
+          code: 'MALFORMED_HUB_RESPONSE',
+          hub_url: redactHubUrl(jobUrl ?? getActiveHubUrl()),
+        },
+      };
+    }
     attachOrigin(view, view.id);
     releaseCwdLockByJobId(jobId);
     return { view };
@@ -393,22 +472,41 @@ export function createHubRouter({ getConfig }) {
 
     const respondedByUrl = new Map();
     const remoteJobsById = new Map();
+    const isShardRow = (job) => typeof job?.origin === 'string' && job.origin !== '' && job.originShardUpdatedAt !== undefined;
     for (const url of urlsToQuery) {
       const list = await hub.forBase(url).list().catch(() => null);
       respondedByUrl.set(url, list);
       for (const job of Array.isArray(list) ? list : []) {
-        if (job && typeof job.id === 'string') remoteJobsById.set(job.id, job);
+        if (!job || typeof job.id !== 'string') continue;
+        // M-10: do not let a stale shard row overwrite an authoritative live Hub entry.
+        const existing = remoteJobsById.get(job.id);
+        if (existing) {
+          const existingIsShard = isShardRow(existing);
+          const nextIsShard = isShardRow(job);
+          if (!existingIsShard && nextIsShard) continue;
+          if (existingIsShard && nextIsShard) {
+            const existingAlive = existing.originWriterAlive !== false;
+            const nextAlive = job.originWriterAlive !== false;
+            if (existingAlive && !nextAlive) continue;
+          }
+        }
+        remoteJobsById.set(job.id, job);
       }
     }
     const remoteJobs = [...remoteJobsById.values()];
 
     for (const l of getCwdLocks()) {
       if (l.holder.mode !== 'hub') continue;
+      const j = remoteJobsById.get(l.holder.jobId);
+      // M-10: immediately self-heal locks whose owning Hub writer process died.
+      if (j && j.originWriterAlive === false) {
+        releaseCwdLockByJobId(l.holder.jobId);
+        continue;
+      }
       const ownerUrl = getJobRouteUrl(l.holder.jobId) ?? resolved?.url ?? null;
       if (ownerUrl === null) continue;
       const answered = respondedByUrl.get(ownerUrl);
       if (answered === null || answered === undefined) continue;
-      const j = remoteJobsById.get(l.holder.jobId);
       if (j === undefined || j.status !== 'running') releaseCwdLockByJobId(l.holder.jobId);
     }
 
