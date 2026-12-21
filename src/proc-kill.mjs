@@ -47,8 +47,15 @@ export const PROC_KILL_GRACE_MS = 3_000;
 
 /** Positive-integer pid/pgid validation; returns the number or null. */
 export function parsePid(value) {
-  const n = Number(value);
-  if (!Number.isInteger(n) || n <= 0 || n > 0x7fffffff) return null;
+  let n;
+  if (typeof value === 'number') {
+    n = value;
+  } else if (typeof value === 'string' && /^\d+$/.test(value)) {
+    n = Number(value);
+  } else {
+    return null;
+  }
+  if (!Number.isSafeInteger(n) || n <= 0 || n > 0x7fffffff) return null;
   return n;
 }
 
@@ -106,49 +113,190 @@ export function procCommand(pid, run) {
 }
 
 /**
+ * Split a command line into tokens with start offsets so callers can inspect
+ * individual arguments and also slice the exact remainder after a script path.
+ * Supports double-quoted and single-quoted tokens.
+ */
+function tokenizeCommand(cmd) {
+  const tokens = [];
+  const re = /\s*(?:"([^"]*)"|'([^']*)'|([^\s]+))/g;
+  let m;
+  while ((m = re.exec(cmd)) !== null) {
+    tokens.push({
+      value: m[1] ?? m[2] ?? m[3] ?? '',
+      end: re.lastIndex,
+    });
+  }
+  return tokens;
+}
+
+function pathSegments(p) {
+  return String(p ?? '').split(/[\\/]+/).filter(Boolean).map((s) => s.toLowerCase());
+}
+
+/** True when a node entrypoint script path genuinely identifies agy or grok CLI. */
+function classifyNodeWorkerScript(scriptPath) {
+  const segs = pathSegments(scriptPath);
+  if (segs.length === 0) return null;
+  const base = segs[segs.length - 1];
+  const dir1 = segs.length >= 2 ? segs[segs.length - 2] : '';
+  const dir2 = segs.length >= 3 ? segs[segs.length - 3] : '';
+  for (const name of ['agy', 'grok']) {
+    if (base === name || base === `${name}.js` || base === `${name}.mjs` || base === `${name}.cjs`) {
+      return name;
+    }
+    const genericEntry = /^(?:bin|cli|index|main)\.(?:js|mjs|cjs)$/.test(base);
+    if (genericEntry && (dir1 === name || ((dir1 === 'bin' || dir1 === 'lib' || dir1 === 'dist') && dir2 === name))) {
+      return name;
+    }
+  }
+  return null;
+}
+
+function hasCliMarker(kind, rest) {
+  if (kind === 'agy') return /--output-format(?:=|\s+)stream-json\b/.test(rest);
+  if (kind === 'grok') return /streaming-messages-json\b|--include-partial-messages\b/.test(rest);
+  return false;
+}
+
+/** Node flags that consume the next argv token (not the entrypoint script). */
+const NODE_VALUE_FLAGS = new Set([
+  '-r', '--require', '--import', '--loader', '--experimental-loader',
+  '--conditions', '-c', '--input-type', '--cpu-prof-dir', '--cpu-prof-name',
+  '--heap-prof-dir', '--heap-prof-name', '--diagnostic-dir', '--report-dir',
+  '--report-filename', '--redirect-warnings', '--title', '--openssl-config',
+]);
+
+/** Node inline evaluation flags — never a CLI worker script invocation. */
+const NODE_INLINE_FLAGS = new Set(['-e', '--eval', '-p', '--print', '-pe', '-ep', '-i', '--interactive']);
+
+/** PowerShell parameter-less flags allowed before -File. */
+const PS_SWITCH_FLAGS = new Set([
+  'nologo', 'nol', 'noprofile', 'nop', 'noninteractive', 'noni', 'sta', 'mta', 'noexit', 'noe',
+]);
+
+/** PowerShell safe value-taking flags allowed before -File. */
+const PS_VALUE_FLAGS = new Set([
+  'ep', 'ex', 'exe', 'exec', 'execu', 'execut', 'executi', 'executio', 'execution',
+  'executionp', 'executionpo', 'executionpol', 'executionpoli', 'executionpolic', 'executionpolicy',
+  'w', 'windowstyle', 'if', 'inputformat', 'of', 'outputformat', 'v', 'version',
+]);
+
+/**
  * Whether a command line matches a process shape this plugin spawns.
  * The executable (first token's basename) AND a stable per-backend argument
  * marker must both match; the pid-recycling case (an unrelated process that
  * happens to share the binary name) then still refuses.
  */
-export function isWorkerCommand(command) {
-  if (typeof command !== 'string' || command.trim() === '') return false;
+export function isWorkerCommand(command, depth = 0) {
+  if (depth > 1 || typeof command !== 'string' || command.trim() === '') return false;
   const cmd = command.trim();
-  const executable = /^(?:"([^"]+)"|'([^']+)'|([^\s]+))/.exec(cmd);
-  const first = executable?.[1] ?? executable?.[2] ?? executable?.[3] ?? '';
+  const tokens = tokenizeCommand(cmd);
+  if (tokens.length === 0) return false;
+  const first = tokens[0].value;
   const base = (first.split('/').pop() ?? '').split('\\').pop().toLowerCase();
-  const cliMarkers = (text) => (/--output-format\s+stream-json/.test(text) && /\bagy\b/i.test(text))
-    || (/streaming-messages-json|--include-partial-messages/.test(text) && /\bgrok\b/i.test(text));
+  const restAfterFirst = cmd.slice(tokens[0].end);
+
   if (base === 'node' || base === 'node.exe') {
     // Unwrapped CLI entry script: node .../agy/bin.js --print x --output-format stream-json
-    return cliMarkers(cmd);
+    // Require the actual entrypoint argument (not a parent workspace directory)
+    // to be agy/grok CLI, and check CLI markers only in the script's arguments.
+    let i = 1;
+    while (i < tokens.length) {
+      const tok = tokens[i].value;
+      const lower = tok.toLowerCase();
+      if (tok === '--') { i += 1; break; }
+      if (!tok.startsWith('-')) break;
+      const eq = lower.indexOf('=');
+      const flagName = eq >= 0 ? lower.slice(0, eq) : lower;
+      if (NODE_INLINE_FLAGS.has(flagName)) return false;
+      if (eq < 0 && NODE_VALUE_FLAGS.has(flagName)) {
+        i += 2;
+      } else {
+        i += 1;
+      }
+    }
+    if (i >= tokens.length) return false;
+    const kind = classifyNodeWorkerScript(tokens[i].value);
+    if (!kind) return false;
+    return hasCliMarker(kind, cmd.slice(tokens[i].end));
   }
-  if (base === 'agy' || base === 'agy.exe') {
+  if (base === 'agy' || base === 'agy.exe' || (depth > 0 && (base === 'agy.cmd' || base === 'agy.bat'))) {
     // agy --print <task> --output-format stream-json --dangerously-skip-permissions ...
-    return /--output-format\s+stream-json/.test(cmd);
+    return hasCliMarker('agy', restAfterFirst);
   }
-  if (base === 'grok' || base === 'grok.exe') {
+  if (base === 'grok' || base === 'grok.exe' || (depth > 0 && (base === 'grok.cmd' || base === 'grok.bat'))) {
     // grok -p <task> --output-format streaming-messages-json --include-partial-messages ...
-    return /streaming-messages-json/.test(cmd) || /--include-partial-messages/.test(cmd);
+    return hasCliMarker('grok', restAfterFirst);
   }
   if (base === 'powershell' || base === 'powershell.exe' || base === 'pwsh' || base === 'pwsh.exe') {
     // Windows pnpm/npm .ps1 shim launching an external CLI:
-    // powershell.exe ... agy.ps1 ... --output-format stream-json
-    // powershell.exe ... grok.ps1 ... --output-format streaming-messages-json
+    // powershell.exe ... -File ...\agy.ps1 ... --output-format stream-json
+    // powershell.exe ... -File ...\grok.ps1 ... --output-format streaming-messages-json
     //
-    // Only the -File shape is a shim. An inline command (-Command/-c/
-    // -EncodedCommand) is arbitrary code the user typed: it is never a process
-    // shape this plugin spawns, even when its payload mentions the markers.
-    if (/(?:^|\s)-(?:command|encodedcommand|c)(?=[\s:]|$)/i.test(cmd)) return false;
-    const fileMatch = /(?:^|\s)-file\s+(?:"([^"]+)"|'([^']+)'|([^\s]+))/i.exec(cmd);
-    if (!fileMatch) return false;
-    const script = (fileMatch[1] ?? fileMatch[2] ?? fileMatch[3] ?? '').trim();
-    const scriptBase = (script.split('/').pop() ?? '').split('\\').pop().toLowerCase();
-    if (scriptBase === 'agy' || scriptBase === 'agy.ps1') {
-      return /--output-format\s+stream-json/.test(cmd);
+    // Only the -File shape is a shim. Inline flags (-c/-co/-command, -e/-ec/-enc/
+    // -encodedcommand, /c, /e, ...) and positional scripts before -File are all
+    // rejected as arbitrary code.
+    let i = 1;
+    while (i < tokens.length) {
+      const tok = tokens[i].value;
+      if (!tok.startsWith('-') && !tok.startsWith('/')) {
+        // Positional inline command before -File.
+        return false;
+      }
+      const rawFlag = tok.slice(1).toLowerCase();
+      const colonIdx = rawFlag.indexOf(':');
+      const flagName = colonIdx >= 0 ? rawFlag.slice(0, colonIdx) : rawFlag;
+      if (flagName === 'file') {
+        let scriptPath = '';
+        let argsRest = '';
+        if (colonIdx >= 0) {
+          scriptPath = tok.slice(1 + colonIdx + 1).trim();
+          argsRest = cmd.slice(tokens[i].end);
+        } else {
+          if (i + 1 >= tokens.length) return false;
+          scriptPath = tokens[i + 1].value.trim();
+          argsRest = cmd.slice(tokens[i + 1].end);
+        }
+        const scriptBase = (scriptPath.split('/').pop() ?? '').split('\\').pop().toLowerCase();
+        if (scriptBase === 'agy' || scriptBase === 'agy.ps1') return hasCliMarker('agy', argsRest);
+        if (scriptBase === 'grok' || scriptBase === 'grok.ps1') return hasCliMarker('grok', argsRest);
+        return false;
+      }
+      if (PS_SWITCH_FLAGS.has(flagName)) {
+        i += 1;
+        continue;
+      }
+      if (PS_VALUE_FLAGS.has(flagName)) {
+        i += colonIdx >= 0 ? 1 : 2;
+        continue;
+      }
+      // Reject -c/-co/.../-command, -e/-ec/-enc/.../-encodedcommand, and any
+      // other unknown flag before -File.
+      return false;
     }
-    if (scriptBase === 'grok' || scriptBase === 'grok.ps1') {
-      return /streaming-messages-json/.test(cmd) || /--include-partial-messages/.test(cmd);
+    return false;
+  }
+  if (depth === 0 && (base === 'cmd' || base === 'cmd.exe')) {
+    // Windows win-spawn .cmd/.bat fallback: cmd.exe /d /s /c ""...\agy.cmd" ..."
+    let i = 1;
+    while (i < tokens.length) {
+      const lower = tokens[i].value.toLowerCase();
+      if (lower === '/d' || lower === '/s' || lower === '/q' || lower === '/a' || lower === '/u'
+        || lower === '/v:on' || lower === '/v:off') {
+        i += 1;
+        continue;
+      }
+      if (lower === '/c') {
+        let inner = cmd.slice(tokens[i].end).trim();
+        // Strip one outer pair of quotes added by cmd.exe /s /c "<line>".
+        if (inner.length >= 2 && inner.startsWith('"') && inner.endsWith('"')) {
+          inner = inner.slice(1, -1).trim();
+        }
+        if (!inner) return false;
+        return isWorkerCommand(inner, depth + 1);
+      }
+      return false;
     }
     return false;
   }
@@ -172,13 +320,15 @@ const NOT_A_WORKER_EN = (pid, command) =>
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /**
- * Windows process-tree termination via taskkill (best effort). Returns true
- * when taskkill exited 0, false on any failure - the caller then falls back to
- * a plain SIGKILL. Never throws.
+ * Windows process-tree termination via taskkill (best effort).
+ * When force=false sends a graceful tree close (`taskkill /T /PID <pid>`).
+ * When force=true forcefully kills the tree (`taskkill /T /F /PID <pid>`).
+ * Returns true when taskkill exited 0, false on any failure. Never throws.
  */
-function runTaskkill(pid) {
+function runTaskkill(pid, force = false) {
   try {
-    execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
+    const args = ['/T', ...(force ? ['/F'] : []), '/PID', String(pid)];
+    execFileSync('taskkill', args, {
       stdio: 'ignore',
       windowsHide: true,
       timeout: 5_000,
@@ -269,43 +419,71 @@ export async function killWorkerProcess({
     });
   }
 
-  let signal = 'SIGTERM';
-  try {
-    killFn(target, 'SIGTERM');
-  } catch (err) {
-    if (err?.code === 'ESRCH') {
-      return result({ killed: false, alreadyGone: true, signal: 'none', command: info.command });
-    }
-    throw new ProcKillRefused(
-      'signal-failed',
-      '向 pid ' + pid + ' 发送 SIGTERM 失败：' + (err?.message ?? err),
-      'failed to signal pid ' + pid + ' with SIGTERM: ' + (err?.message ?? err),
-      { pid },
-    );
-  }
+  const useTaskkill = platform === 'win32' &&
+    (typeof taskkill === 'function' || (typeof kill !== 'function' && typeof alive !== 'function'));
+  const callTaskkill = (force) => (typeof taskkill === 'function' ? !!taskkill(pid, { force }) : runTaskkill(pid, force));
 
-  // Grace: poll the target's existence; SIGKILL whatever survives. For a
-  // group kill, kill(-pgid, 0) answers for the WHOLE group (ESRCH only when
-  // no member remains), so stragglers are caught too.
+  let signal = 'SIGTERM';
   const stillAlive = typeof alive === 'function'
     ? () => alive(target)
     : () => {
       try { killFn(target, 0); return true; } catch (err) { return err?.code === 'EPERM'; }
     };
+
+  if (useTaskkill) {
+    // Windows: NEVER call process.kill(pid, 'SIGTERM') first — Node maps it to
+    // TerminateProcess which kills only the root and leaks the child tree.
+    // Send graceful `taskkill /T /PID <pid>` first instead.
+    const gracefulOk = callTaskkill(false);
+    if (!gracefulOk && !stillAlive()) {
+      return result({ killed: false, alreadyGone: true, signal: 'none', command: info.command });
+    }
+  } else {
+    try {
+      killFn(target, 'SIGTERM');
+    } catch (err) {
+      if (err?.code === 'ESRCH') {
+        return result({ killed: false, alreadyGone: true, signal: 'none', command: info.command });
+      }
+      throw new ProcKillRefused(
+        'signal-failed',
+        '向 pid ' + pid + ' 发送 SIGTERM 失败：' + (err?.message ?? err),
+        'failed to signal pid ' + pid + ' with SIGTERM: ' + (err?.message ?? err),
+        { pid },
+      );
+    }
+  }
+
+  // Grace: poll the target's existence; escalate whatever survives. For a
+  // group kill, kill(-pgid, 0) answers for the WHOLE group (ESRCH only when
+  // no member remains), so stragglers are caught too.
   const deadline = Date.now() + graceMs;
   while (stillAlive() && Date.now() < deadline) await sleep(200);
   if (stillAlive()) {
+    // Re-verify the command line before escalating to SIGKILL / taskkill /F to
+    // guard against PID reuse during the grace window.
+    const recheck = procCommand(pid, ps);
+    if (!recheck.ok) {
+      if (recheck.reason === 'no-such-process') {
+        return result({ killed: true, signal, command: info.command });
+      }
+      throw new ProcKillRefused(
+        recheck.reason,
+        '升级强杀前无法重新读取进程 ' + pid + ' 的命令行（' + recheck.detail + '）— 拒绝升级以避免误杀复用 PID',
+        'could not re-verify the command line of pid ' + pid + ' before escalating (' + recheck.detail + ') — refusing to escalate',
+        { pid },
+      );
+    }
+    if (!isWorkerCommand(recheck.command)) {
+      throw new ProcKillRefused(
+        'not-a-worker',
+        NOT_A_WORKER_ZH(pid, recheck.command),
+        NOT_A_WORKER_EN(pid, recheck.command),
+        { pid, command: recheck.command },
+      );
+    }
     signal = 'SIGKILL';
-    // win32 escalation: the degraded path has no group to signal, so sweep the
-    // child tree with taskkill first and only then SIGKILL the pid. taskkill is
-    // reached only on a fully real call (no injected stub) or through an
-    // explicit `taskkill` stub, so a unit test driving mock pids through
-    // `kill`/`alive` never shells out to the host.
-    const useTaskkill = platform === 'win32' &&
-      (typeof taskkill === 'function' || (typeof kill !== 'function' && typeof alive !== 'function'));
-    const treeKilled = useTaskkill
-      ? (typeof taskkill === 'function' ? !!taskkill(pid) : runTaskkill(pid))
-      : false;
+    const treeKilled = useTaskkill ? callTaskkill(true) : false;
     if (!treeKilled) {
       try { killFn(target, 'SIGKILL'); } catch { /* raced with exit */ }
     }

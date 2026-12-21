@@ -107,20 +107,22 @@ export function resolveExecutable(cmd, { env = process.env, platform = process.p
 
   const win = isWin(platform);
   const exts = win ? pathExtList(env) : [];
-  const hasExt = extname(name) !== '';
+  const nameExt = extname(name).toLowerCase();
+  const hasExecExt = win && nameExt !== '' && exts.includes(nameExt);
 
-  /** Probe one candidate path, applying PATHEXT when the name has no extension. */
+  /** Probe one candidate path, applying PATHEXT when the name has no PATHEXT extension. */
   const probe = (base) => {
     if (!win) return isExecutableFile(base) ? base : null;
-    if (hasExt) return isFile(base) ? base : null;
-    // PATHEXT order decides which twin wins (agy.com before agy.cmd), but a
-    // directory named like the command is never a match.
+    if (hasExecExt) return isFile(base) ? base : null;
+    // PATHEXT order decides which twin wins (agy.com before agy.cmd), including
+    // dotted names like python3.12 whose suffix is not in PATHEXT. A directory
+    // named like the command is never a match.
     for (const ext of exts) {
       const candidate = base + ext;
       if (isFile(candidate)) return candidate;
     }
-    // Extension-less file: the POSIX shell twin of a .CMD shim. Only used when
-    // no PATHEXT entry matched.
+    // Extension-less (or non-PATHEXT dotted) file: the POSIX shell twin of a
+    // .CMD shim or literal script name. Only used when no PATHEXT entry matched.
     return isFile(base) ? base : null;
   };
 
@@ -165,6 +167,9 @@ export function unwrapCmdShim(cmdPath) {
     return null;
   }
   if (text.includes('\u0000')) return null; // binary, not a shim
+  // pnpm-style shims mutate NODE_PATH for dependency resolution; unwrapping to
+  // bare node.exe would silently drop it, so fall back to cmd.exe instead.
+  if (/^\s*@?\s*set\s+"?NODE_PATH=/im.test(text)) return null;
   const shimDir = dirname(resolve(file));
 
   /** Resolve one captured target; `%~dp0`/`%dp0%` means "next to the shim". */
@@ -196,39 +201,58 @@ export function unwrapCmdShim(cmdPath) {
     const hit = resolveTarget(m[1]);
     if (!hit) continue;
     if (!SCRIPT_EXTENSIONS.has(extname(hit).toLowerCase())) continue;
-    return { script: hit, extraArgs: [] };
+    // Preserve static extra args sitting between the script token and `%*`.
+    // If they contain batch variables or metacharacters, fall back to cmd.exe
+    // instead of silently discarding them.
+    const lineEnd = text.indexOf('\n', m.index);
+    const restOfLine = text.slice(m.index + m[0].length, lineEnd >= 0 ? lineEnd : text.length).replace(/\r$/, '');
+    const beforeStar = restOfLine.split('%*')[0].trim();
+    /** @type {string[]} */
+    const extraArgs = [];
+    if (beforeStar) {
+      if (/[%!<>&|^]/.test(beforeStar)) return null;
+      const argRe = /"([^"]*)"|'([^']*)'|([^\s]+)/g;
+      let am;
+      while ((am = argRe.exec(beforeStar)) !== null) {
+        extraArgs.push(am[1] ?? am[2] ?? am[3]);
+      }
+    }
+    return { script: hit, extraArgs };
   }
   return null;
 }
 
 /**
- * Quote and escape one argument for a cmd.exe command line.
+ * Quote one argument for a cmd.exe command line invoking a `.cmd`/`.bat` shim.
  *
- * Inside `cmd /d /s /c "<line>"` the parser still honours cmd's own metachar
- * rules for a batch invocation, so every one of them has to be caret-quoted:
+ * Inside double quotes cmd.exe treats `^` as a literal and lets an unescaped
+ * `"` close the string (enabling `&`/`|`/`>` command injection on batch `%*`
+ * re-parse). Instead we apply the double-escaped cross-spawn scheme:
  *
- *   - `^` doubles first, otherwise the carets added below would themselves be
- *     consumed.
- *   - `%` and `!` are expanded by the variable / delayed-expansion phases even
- *     inside double quotes; `^%NAME^%` reaches the child verbatim.
- *   - `&`, `|`, `<`, `>` would otherwise split the command line (a batch
- *     invocation re-tokenizes its arguments, quotes notwithstanding).
- *
- * Double quotes are the one character we refuse to guess at: cmd has no
- * in-quote escape for them (caret-quote, backslash-quote and tripled quotes
- * all behave differently and none round-trips), so an argument carrying one is
- * passed through best-effort — callers that need exact fidelity should use the
- * argv[] (unwrapped) path instead.
+ *   1. Escape backslashes before `"` and trailing backslashes for MSVC CRT
+ *      argv parsing (`CommandLineToArgvW`), then wrap in `"..."`.
+ *   2. Double-caret-escape cmd.exe metacharacters `()%!^"<>&|` so the first
+ *      pass (`cmd /d /s /c`) strips one caret layer and the batch `%*` re-parse
+ *      strips the second, leaving the child with the exact literal argument —
+ *      including embedded `"`, `&`, `|`, `<`, `>`, `^`, `%VAR%`, and `!x!`.
  */
 function quoteCmdArg(value) {
-  let s = String(value);
-  if (/[\r\n]/.test(s)) {
-    // A newline inside a cmd command line splits it into a second command:
-    // there is no escaping that keeps it as one argument.
-    s = s.replace(/[\r\n]+/g, ' ');
+  let a = String(value).replace(/[\r\n]+/g, ' ');
+  a = a.replace(/(\\*)"/g, '$1$1\\"');
+  a = a.replace(/(\\+)$/, '$1$1');
+  a = `"${a}"`;
+  a = a.replace(/([()%!^"<>&|])/g, '^$1');
+  a = a.replace(/([()%!^"<>&|])/g, '^$1');
+  return a;
+}
+
+/** Quote the `.cmd`/`.bat` executable path itself for `cmd.exe /d /s /c`. */
+function quoteCmdTarget(target) {
+  const s = String(target).replace(/[\r\n]+/g, '');
+  if (s.includes('"')) {
+    throw new Error(`refusing to run cmd.exe target containing double quote: ${s}`);
   }
-  s = s.replace(/\^/g, '^^').replace(/%/g, '^%').replace(/!/g, '^!');
-  return '"' + s.replace(/([&|<>])/g, '^$1') + '"';
+  return `"${s}"`;
 }
 
 /**
@@ -273,7 +297,7 @@ export function prepareSpawnSpec(cmd, args = [], options = {}, { platform = proc
   // whole line is one verbatim argument behind `/d /s /c`, so nothing is
   // re-parsed or re-quoted by Node on the way in.
   const comSpec = String(effEnv?.ComSpec ?? process.env.ComSpec ?? '').trim() || 'cmd.exe';
-  const line = [quoteCmdArg(target), ...list.map(quoteCmdArg)].join(' ');
+  const line = [quoteCmdTarget(target), ...list.map(quoteCmdArg)].join(' ');
   return {
     command: comSpec,
     args: ['/d', '/s', '/c', `"${line}"`],
@@ -353,6 +377,3 @@ export function findUsableBash({ env = process.env, platform = process.platform 
   }
   return null;
 }
-
-/** Exposed for tests and callers that need the same escaping outside a spawn. */
-export const __internals = { quoteCmdArg, pathExtList, DEFAULT_PATHEXT, SHELL_EXTENSIONS };

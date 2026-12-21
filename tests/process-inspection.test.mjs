@@ -6,7 +6,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, basename } from 'node:path';
 import { readProcessName, readProcessCommand, detectOrchestrator } from '../src/process-info.mjs';
-import { procCommand, isWorkerCommand, killWorkerProcess } from '../src/proc-kill.mjs';
+import { parsePid, procCommand, isWorkerCommand, killWorkerProcess } from '../src/proc-kill.mjs';
 
 const windowsRecord = (overrides = {}) => ({
   ProcessId: 42,
@@ -137,7 +137,7 @@ test('Windows group termination degrades after the command check instead of refu
     ps: () => 'powershell.exe -NoProfile -File C:\\repo\\node_modules\\.bin\\agy.ps1 --print x --output-format stream-json',
     kill: (target, signal) => { signals.push([target, signal]); calls.push(target); },
     alive: () => false,
-    taskkill: (pid) => { calls.push(`taskkill:${pid}`); return true; },
+    taskkill: (pid, opts) => { calls.push(`taskkill:${pid}:force=${!!opts?.force}`); return true; },
   });
   assert.equal(killed.ok, true);
   assert.equal(killed.killed, true);
@@ -145,8 +145,9 @@ test('Windows group termination degrades after the command check instead of refu
   assert.equal(killed.group, false, 'win32 cannot do a POSIX group kill');
   assert.equal(killed.degradedFromGroupKill, true);
   assert.equal(killed.pgid, null);
-  // The signal goes to the pid itself, never to -pgid on Windows.
-  assert.deepEqual(signals, [[42, 'SIGTERM']]);
+  // H-14: Windows uses graceful taskkill /T first (never SIGTERM via TerminateProcess).
+  assert.deepEqual(signals, []);
+  assert.deepEqual(calls, ['taskkill:42:force=false']);
   assert.equal(calls.includes(-42), false);
 });
 
@@ -160,12 +161,12 @@ test('Windows escalation sweeps the tree with the injected taskkill stub', async
     ps: () => 'pwsh.exe -NoProfile -File C:\\repo\\node_modules\\.bin\\agy.ps1 --print x --output-format stream-json',
     kill: (target, signal) => { signals.push([target, signal]); },
     alive: () => true,
-    taskkill: (pid) => { taskkills.push(pid); return true; },
+    taskkill: (pid, opts) => { taskkills.push([pid, !!opts?.force]); return true; },
   });
   assert.equal(killed.signal, 'SIGKILL');
-  assert.deepEqual(taskkills, [77]);
-  // taskkill succeeded, so no SIGKILL fallback was needed.
-  assert.deepEqual(signals, [[77, 'SIGTERM']]);
+  assert.deepEqual(taskkills, [[77, false], [77, true]]);
+  // taskkill handled both graceful and forced tree kill; no SIGTERM/SIGKILL fallback needed.
+  assert.deepEqual(signals, []);
   assert.equal(killed.degradedFromGroupKill, false, 'no pgid was requested');
 
   const fallbackSignals = [];
@@ -179,7 +180,73 @@ test('Windows escalation sweeps the tree with the injected taskkill stub', async
     taskkill: () => false,
   });
   assert.equal(failed.signal, 'SIGKILL');
-  assert.deepEqual(fallbackSignals, [[78, 'SIGTERM'], [78, 'SIGKILL']]);
+  assert.deepEqual(fallbackSignals, [[78, 'SIGKILL']]);
+});
+
+test('isWorkerCommand rejects workspace-path false positives, PowerShell abbreviations/positionals, and accepts cmd.exe workers (H-13)', () => {
+  // 1. Workspace path containing "AGY" must NOT make Claude Code / arbitrary node look like agy worker.
+  assert.equal(isWorkerCommand('node d:\\AI_workspace\\AGY\\crew\\claude-code.js --output-format stream-json'), false);
+  assert.equal(isWorkerCommand('node d:\\AI_workspace\\AGY\\crew\\node_modules\\@anthropic-ai\\claude-code\\cli.js --output-format stream-json'), false);
+  // 2. Arbitrary node script mentioning grok in an arg must NOT match.
+  assert.equal(isWorkerCommand('node my-app.js --include-partial-messages --note grok'), false);
+  // 3. Abbreviated PowerShell inline flags (-ec/-enc/-co/-e/-c and slash forms) must be rejected.
+  assert.equal(isWorkerCommand('powershell.exe -ec ZQBjAGgAbwA= -File C:\\repo\\agy.ps1 --output-format stream-json'), false);
+  assert.equal(isWorkerCommand('powershell.exe -enc ZQBjAGgAbwA= -File C:\\repo\\agy.ps1 --output-format stream-json'), false);
+  assert.equal(isWorkerCommand('powershell.exe -co "agy.ps1 --output-format stream-json"'), false);
+  assert.equal(isWorkerCommand('powershell.exe /e ZQBjAGgAbwA= -File C:\\repo\\agy.ps1 --output-format stream-json'), false);
+  assert.equal(isWorkerCommand('powershell.exe /c "grok.ps1 --output-format streaming-messages-json"'), false);
+  // 4. Positional inline script before -File must be rejected.
+  assert.equal(isWorkerCommand('powershell.exe "user-task -File agy.ps1 --output-format stream-json"'), false);
+  // 5. Genuine win-spawn cmd.exe /d /s /c fallback workers are accepted; non-workers rejected.
+  assert.equal(isWorkerCommand('cmd.exe /d /s /c ""C:\\bin\\agy.cmd" --print hi --output-format stream-json"'), true);
+  assert.equal(isWorkerCommand('cmd.exe /d /s /c ""C:\\bin\\grok.cmd" -p hi --output-format streaming-messages-json"'), true);
+  assert.equal(isWorkerCommand('cmd.exe /d /s /c "echo agy.cmd --output-format stream-json"'), false);
+  assert.equal(isWorkerCommand('cmd.exe /k ""C:\\bin\\agy.cmd" --print hi --output-format stream-json"'), false);
+});
+
+test('killWorkerProcess re-verifies command line before escalating to SIGKILL/taskkill /F (H-14 TOCTOU)', async () => {
+  let reads = 0;
+  const escalated = [];
+  await assert.rejects(
+    killWorkerProcess({
+      pid: 99,
+      platform: 'linux',
+      graceMs: 0,
+      ps: () => (++reads === 1
+        ? '/usr/local/bin/agy --print hi --output-format stream-json'
+        : '/usr/sbin/sshd -D'),
+      kill: (target, sig) => { escalated.push([target, sig]); },
+      alive: () => true,
+    }),
+    (err) => err.code === 'not-a-worker',
+  );
+  assert.deepEqual(escalated, [[99, 'SIGTERM']], 'SIGKILL must NOT be sent if PID was reused');
+
+  let winReads = 0;
+  const winCalls = [];
+  await assert.rejects(
+    killWorkerProcess({
+      pid: 100,
+      platform: 'win32',
+      graceMs: 0,
+      ps: () => (++winReads === 1
+        ? 'powershell.exe -NoProfile -File C:\\repo\\agy.ps1 --output-format stream-json'
+        : 'notepad.exe C:\\secret.txt'),
+      alive: () => true,
+      taskkill: (pid, opts) => { winCalls.push([pid, !!opts?.force]); return true; },
+    }),
+    (err) => err.code === 'not-a-worker',
+  );
+  assert.deepEqual(winCalls, [[100, false]], 'taskkill /F must NOT run if PID was reused');
+});
+
+test('parsePid accepts only positive safe integers or digit-only base-10 strings (L-15)', () => {
+  assert.equal(parsePid(1), 1);
+  assert.equal(parsePid(4242), 4242);
+  assert.equal(parsePid('4242'), 4242);
+  for (const bad of [true, false, [42], '1e2', '0x10', '+42', ' 42 ', 1.5, 0, -1, 0x80000000, '', null, undefined, {}, Number.MAX_SAFE_INTEGER]) {
+    assert.equal(parsePid(bad), null, `expected parsePid(${JSON.stringify(bad)}) to be null`);
+  }
 });
 
 test('native process inspection refuses an unrelated child and kills only the verified fixture', async () => {

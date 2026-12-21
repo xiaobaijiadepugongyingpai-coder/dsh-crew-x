@@ -31,13 +31,24 @@ export function resolveWorkerCwd(cwd, base = process.cwd()) {
 }
 
 /**
+ * True when p is a native Windows absolute path (drive letter or UNC/extended-length).
+ * Single leading-slash POSIX paths like "/tmp/foo" return false.
+ */
+function isWinDriveOrUnc(p) {
+  return /^[a-zA-Z]:[\\/]/.test(p) || /^\\\\[^\\/]/.test(p) || /^\/\/[^\\/]+[\\/][^\\/]/.test(p);
+}
+
+/**
  * Canonical form of an absolute cwd. A path that is absolute on this host
  * goes through resolve(); a foreign-platform absolute path (a Windows path
- * reaching a POSIX hub, or the reverse) is only normalized in its own
- * flavour — never re-rooted under process.cwd(), which is what a bare
- * resolve() would silently do.
+ * reaching a POSIX hub, or a POSIX leading-slash path reaching a Windows hub)
+ * is only normalized in its own flavour — never re-rooted under process.cwd()
+ * or the current Windows drive, which is what a bare resolve() would silently do.
  */
 export function canonicalCwd(cwd) {
+  if (typeof cwd === 'string' && cwd.startsWith('/') && !isWinDriveOrUnc(cwd)) {
+    return process.platform === 'win32' ? posix.normalize(cwd) : resolve(cwd);
+  }
   if (isAbsolute(cwd)) return resolve(cwd);
   if (win32.isAbsolute(cwd)) return win32.normalize(cwd);
   return posix.normalize(cwd);
