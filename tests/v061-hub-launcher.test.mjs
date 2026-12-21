@@ -1374,3 +1374,135 @@ test('withLogTail prefers current-boot log bytes on post-spawn failures', async 
     sb.cleanup();
   }
 });
+
+test('R7-1: dsh web: URL split across the 256 KiB log slice boundary is not latched early', async () => {
+  const sb = makeSandbox();
+  const realOrigin = 'http://127.0.0.1:54321';
+  const truncatedOrigin = 'http://127.0.0.1:54';
+  const probed = [];
+  const terminateCalls = [];
+  let clock = 1_000_000;
+  // Place `dsh web: http://127.0.0.1:54` right up against byte 256 KiB (262144).
+  const prefixLine = 'p'.repeat(255) + '\n';
+  const targetPrefix = `dsh web: ${truncatedOrigin}`;
+  const fullLinesNeeded = Math.floor((262144 - targetPrefix.length) / prefixLine.length);
+  const fullPadding = prefixLine.repeat(fullLinesNeeded);
+  const remainder = 262144 - fullPadding.length - targetPrefix.length;
+  const fillerLine = remainder > 0 ? 'f'.repeat(remainder - 1) + '\n' : '';
+  const banner = `dsh web: ${realOrigin}/?token=split-boundary-secret\n`;
+  try {
+    await assert.rejects(
+      () => ensureManagedWebHub(baseOptions(sb, {
+        bootTimeoutSec: 5,
+        now: () => clock,
+        sleep: async () => { clock += 500; },
+        spawnImpl: () => {
+          writeFileSync(sb.logFile, fullPadding + fillerLine + banner);
+          return makeFakeChild(DEAD_PID);
+        },
+        probePingStatus: async (target) => {
+          probed.push(target);
+          return target === realOrigin ? 404 : 503;
+        },
+        terminateChild: async (c) => { terminateCalls.push(c); },
+      })),
+      (err) => {
+        assert.ok(err.message.includes(realOrigin), err.message);
+        assert.equal(err.message.includes('split-boundary-secret'), false);
+        return true;
+      },
+    );
+    assert.deepEqual(probed, [realOrigin]);
+    assert.equal(probed.includes(truncatedOrigin), false);
+    assert.equal(terminateCalls.length, 1);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test('R7-2: log rotation where rotated file size exceeds old cursor still resets and scans from offset 0', async () => {
+  const sb = makeSandbox();
+  const rotatedOrigin = 'http://127.0.0.1:54019';
+  const probed = [];
+  const terminateCalls = [];
+  let clock = 1_000_000;
+  let polls = 0;
+  writeFileSync(sb.logFile, `OLD_BOOT_NOISE_${'a'.repeat(400)}\n`);
+  try {
+    await assert.rejects(
+      () => ensureManagedWebHub(baseOptions(sb, {
+        bootTimeoutSec: 5,
+        now: () => clock,
+        sleep: async () => {
+          polls += 1;
+          clock += 200;
+          if (polls === 1) {
+            // Simulate copytruncate rotation where the new file is already larger than old cursor.
+            writeFileSync(sb.logFile, `dsh web: ${rotatedOrigin}/?token=rot-secret\n${'b'.repeat(2000)}\n`);
+          }
+        },
+        spawnImpl: () => makeFakeChild(DEAD_PID),
+        probePingStatus: async (target) => {
+          probed.push(target);
+          return 404;
+        },
+        terminateChild: async (c) => { terminateCalls.push(c); },
+      })),
+      (err) => {
+        assert.ok(err.message.includes(rotatedOrigin), err.message);
+        assert.equal(err.message.includes('rot-secret'), false);
+        return true;
+      },
+    );
+    assert.deepEqual(probed, [rotatedOrigin]);
+    assert.equal(terminateCalls.length, 1);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test('R7-3: non-dsh-web loopback URL returning 404 does not kill a booting hub', async () => {
+  const sb = makeSandbox();
+  const noiseOrigin = 'http://127.0.0.1:54021';
+  const realOrigin = 'http://127.0.0.1:54022';
+  const probed = [];
+  const terminateCalls = [];
+  let clock = 1_000_000;
+  let polls = 0;
+  try {
+    await assert.rejects(
+      () => ensureManagedWebHub(baseOptions(sb, {
+        bootTimeoutSec: 5,
+        now: () => clock,
+        sleep: async () => {
+          polls += 1;
+          clock += 200;
+          if (polls === 1) {
+            appendFileSync(sb.logFile, `dsh web: ${realOrigin}/?token=real-404-secret\n`);
+          }
+        },
+        spawnImpl: () => {
+          writeFileSync(sb.logFile, `helper status endpoint ${noiseOrigin}/status\n`);
+          return makeFakeChild(DEAD_PID);
+        },
+        probePingStatus: async (target) => {
+          probed.push(target);
+          return 404;
+        },
+        terminateChild: async (c) => { terminateCalls.push(c); },
+      })),
+      (err) => {
+        const headline = err.message.split('\n')[0];
+        assert.ok(headline.includes(realOrigin), headline);
+        assert.equal(headline.includes(noiseOrigin), false, headline);
+        assert.equal(err.message.includes('real-404-secret'), false);
+        return true;
+      },
+    );
+    assert.ok(probed.includes(noiseOrigin));
+    assert.ok(probed.includes(realOrigin));
+    assert.equal(terminateCalls.length, 1);
+  } finally {
+    sb.cleanup();
+  }
+});

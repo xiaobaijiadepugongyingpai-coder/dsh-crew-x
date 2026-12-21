@@ -115,24 +115,21 @@ export function resolvePersistedApprovalPolicy(session) {
 /**
  * Synchronize DSH's durable `approval/policy` with `onApproval` idempotently.
  *
+ * Always writes explicitly when the persisted override differs from the
+ * desired policy (including `null -> 'ask'`), so crew semantics never inherit
+ * a host-wide `approval.policy = "never"` default.
+ *
  * @param {any} session
  * @param {unknown} onApproval
- * @returns {Promise<import('../types.d.ts').DshApprovalPolicy | null>}
+ * @returns {Promise<import('../types.d.ts').DshApprovalPolicy>}
  */
 export async function syncApprovalPolicy(session, onApproval) {
   const current = resolvePersistedApprovalPolicy(session);
   const desired = dshApprovalPolicyFor(onApproval);
-  if (desired === 'never') {
-    if (current !== 'never') {
-      await session.append('approval/policy', { policy: 'never' });
-    }
-    return 'never';
+  if (current !== desired) {
+    await session.append('approval/policy', { policy: desired });
   }
-  if (current === 'never') {
-    await session.append('approval/policy', { policy: 'ask' });
-    return 'ask';
-  }
-  return current;
+  return desired;
 }
 
 /**

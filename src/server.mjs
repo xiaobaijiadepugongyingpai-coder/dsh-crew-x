@@ -11,7 +11,7 @@ import { listProfiles } from './worker-profiles.mjs';
 import { DEFAULT_ORIGIN_DEPTH_LIMIT } from './origin-guard.mjs';
 import { getCwdLocks } from './cwd-lock.mjs';
 import { PERMISSIONS, readMaxPermission } from './permission-policy.mjs';
-import { HUB_PROFILE_ERROR, isValidHubProfile, readGlobalConfig } from './config-store.mjs';
+import { HUB_PROFILE_ERROR, HUB_PROFILE_RE, isValidHubProfile, readGlobalConfig } from './config-store.mjs';
 import {
   TIERS,
   configuredBindings,
@@ -51,7 +51,7 @@ const inlineLimitSchema = z.number().int().positive().optional().describe('Overr
 const fullReplySchema = z.boolean().optional().describe('When true, keep the full result text inline even when offloaded to report_path or when the job failed.');
 
 // ---------- execution primitives shared by the dispatch tools ----------
-const stallTimeoutSecSchema = z.number().int().min(0).max(7200).optional().describe('Seconds without session/event before aborting a stalled worker (default 180; 0 disables).');
+const stallTimeoutSecSchema = z.number().int().min(0).max(7200).optional().describe('Seconds without session/event or meaningful agent/assistant-stream progress before aborting a stalled worker (default 180; 0 disables; MCP max 7200s, internal hub clamp 86400s).');
 const onApprovalSchema = z.enum(['abort', 'wait', 'deny']).optional().describe('Policy when DSH emits approval/asked: "abort" (default) fails fast with stopReason="approval_required"; "deny" pins DSH approval/policy="never" so escalations auto-reject in-band and the worker continues with allowed tools; "wait" keeps waiting.');
 const maxStepsSchema = z.number().int().positive().nullable().optional().describe('Hard cap on agent steps (null = unlimited, default null). Exceeding stops cleanly with stopReason="budget_exceeded".');
 const maxOutputTokensSchema = z.number().int().positive().nullable().optional().describe('Hard cap on cumulative output tokens (null = unlimited, default null). Exceeding stops cleanly with stopReason="budget_exceeded".');
@@ -239,7 +239,7 @@ server.registerTool('dsh_worker_config', {
     hub_target: z.enum(['auto', 'desktop', 'web']).optional().describe('Preferred DSH hub target: "auto" (desktop first, then managed web), "desktop" (non-managed only, never auto-starts), or "web" (managed/manual web hub).'),
     hub_auto_start: z.boolean().optional().describe('Auto-start a managed headless web hub on demand when no hub is reachable (default true).'),
     hub_idle_shutdown_sec: z.number().int().min(0).max(86400).optional().describe('Idle self-shutdown timeout in seconds for an auto-started managed web hub (default 300; 0 disables).'),
-    hub_profile: z.string().min(1).refine(isValidHubProfile, HUB_PROFILE_ERROR).optional().describe('DSH profile passed to `dsh --profile <name> --no-open --port 0` when auto-starting a managed web hub (default "web").'),
+    hub_profile: z.string().min(1).max(64).regex(HUB_PROFILE_RE, HUB_PROFILE_ERROR).refine(isValidHubProfile, HUB_PROFILE_ERROR).optional().describe('DSH profile passed to `dsh --profile <name> --no-open --port 0` when auto-starting a managed web hub (default "web"; 1..64 chars matching [A-Za-z0-9_][A-Za-z0-9._-]*, no "..").'),
     hub_boot_timeout_sec: z.number().int().min(1).max(120).optional().describe('Boot timeout in seconds when waiting for an auto-started managed web hub (default 60).'),
     reset: z.boolean().optional().describe('true = restore all global defaults first; the draft is validated before committing'),
   },

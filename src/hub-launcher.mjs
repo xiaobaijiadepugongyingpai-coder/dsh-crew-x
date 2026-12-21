@@ -67,25 +67,97 @@ export function redactLogText(text) {
 
 /**
  * @param {string} logFile
+ * @param {number} size
+ * @returns {{ dev: number, ino: number, head: Buffer, tailOffset: number, tail: Buffer | null } | null}
+ */
+function captureLogAnchor(logFile, size) {
+  let fd = null;
+  try {
+    fd = openSync(logFile, 'r');
+    const st = fstatSync(fd);
+    const actualSize = Math.min(st.size, Math.max(0, size));
+    const headLen = Math.min(SCAN_OVERLAP_BYTES, actualSize);
+    const head = Buffer.alloc(headLen);
+    const headRead = headLen > 0 ? readSync(fd, head, 0, headLen, 0) : 0;
+    let tailOffset = 0;
+    /** @type {Buffer | null} */
+    let tail = null;
+    if (actualSize > SCAN_OVERLAP_BYTES) {
+      tailOffset = actualSize - SCAN_OVERLAP_BYTES;
+      const tailBuf = Buffer.alloc(SCAN_OVERLAP_BYTES);
+      const tailRead = readSync(fd, tailBuf, 0, SCAN_OVERLAP_BYTES, tailOffset);
+      tail = tailBuf.subarray(0, tailRead);
+    }
+    return {
+      dev: Number(st.dev ?? 0),
+      ino: Number(st.ino ?? 0),
+      head: head.subarray(0, headRead),
+      tailOffset,
+      tail,
+    };
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) try { closeSync(fd); } catch {}
+  }
+}
+
+/**
+ * @param {string} logFile
+ * @param {{ dev: number, ino: number, head: Buffer, tailOffset: number, tail: Buffer | null } | null} anchor
+ * @returns {boolean}
+ */
+function logAnchorMatches(logFile, anchor) {
+  if (!anchor) return true;
+  let fd = null;
+  try {
+    fd = openSync(logFile, 'r');
+    const st = fstatSync(fd);
+    if (anchor.ino !== 0 && Number(st.ino ?? 0) !== 0) {
+      if (Number(st.ino) !== anchor.ino || Number(st.dev ?? 0) !== anchor.dev) return false;
+    }
+    if (anchor.head.length > 0) {
+      if (st.size < anchor.head.length) return false;
+      const buf = Buffer.alloc(anchor.head.length);
+      const n = readSync(fd, buf, 0, anchor.head.length, 0);
+      if (n !== anchor.head.length || !buf.equals(anchor.head)) return false;
+    }
+    if (anchor.tail !== null && anchor.tail.length > 0) {
+      if (st.size < anchor.tailOffset + anchor.tail.length) return false;
+      const buf = Buffer.alloc(anchor.tail.length);
+      const n = readSync(fd, buf, 0, anchor.tail.length, anchor.tailOffset);
+      if (n !== anchor.tail.length || !buf.equals(anchor.tail)) return false;
+    }
+    return true;
+  } catch {
+    return true;
+  } finally {
+    if (fd !== null) try { closeSync(fd); } catch {}
+  }
+}
+
+/**
+ * @param {string} logFile
  * @param {number} start
  * @param {number} maxBytes
  * @param {boolean} [fromEnd]
- * @returns {{ text: string, size: number, bytesRead: number } | null}
+ * @returns {{ text: string, bytes: Buffer, size: number, bytesRead: number } | null}
  */
 function readLogSlice(logFile, start, maxBytes, fromEnd = false) {
   let fd = null;
   try {
     fd = openSync(logFile, 'r');
     const size = fstatSync(fd).size;
-    if (!Number.isFinite(size) || size <= 0) return { text: '', size: 0, bytesRead: 0 };
+    if (!Number.isFinite(size) || size <= 0) return { text: '', bytes: Buffer.alloc(0), size: 0, bytesRead: 0 };
     const limit = Number.isFinite(maxBytes) && maxBytes > 0 ? Math.floor(maxBytes) : 0;
     const floor = fromEnd ? (start > 0 && size >= start ? Math.floor(start) : 0) : Math.max(0, Math.floor(start));
     const pos = fromEnd ? Math.max(floor, size - limit) : floor;
     const readLen = Math.min(limit, Math.max(0, size - pos));
-    if (readLen <= 0) return { text: '', size, bytesRead: 0 };
+    if (readLen <= 0) return { text: '', bytes: Buffer.alloc(0), size, bytesRead: 0 };
     const buffer = Buffer.alloc(readLen);
     const bytesRead = readSync(fd, buffer, 0, readLen, pos);
-    return { text: bytesRead > 0 ? buffer.subarray(0, bytesRead).toString('utf8') : '', size, bytesRead };
+    const bytes = bytesRead > 0 ? buffer.subarray(0, bytesRead) : Buffer.alloc(0);
+    return { text: bytesRead > 0 ? bytes.toString('utf8') : '', bytes, size, bytesRead };
   } catch {
     return null;
   } finally {
@@ -453,6 +525,7 @@ export function ensureManagedWebHub(options = {}) {
       } catch {}
       logFd = openSync(logFile, 'a', 0o600);
       let logStartOffset = fstatSync(logFd).size;
+      let logAnchor = logStartOffset > 0 ? captureLogAnchor(logFile, logStartOffset) : null;
 
       // Every variable this launcher adds is DSHPLUGIN_-prefixed: the host's
       // DSH_* namespace is reserved and must never be touched here.
@@ -527,18 +600,33 @@ export function ensureManagedWebHub(options = {}) {
         if (!latchedOrigin?.fromDshWebLine) {
           let start = Math.max(logStartOffset, logCursor - SCAN_OVERLAP_BYTES);
           let slice = readLogSlice(logFile, start, MAX_LOG_BYTES);
-          if (slice && slice.size < logCursor) {
+          const rotated = Boolean(slice) && (slice.size < logCursor || (logAnchor !== null && !logAnchorMatches(logFile, logAnchor)));
+          if (rotated && slice) {
             logStartOffset = 0;
             logCursor = 0;
             latchedOrigin = null;
+            authReject = null;
+            logAnchor = null;
             start = 0;
             slice = slice.size > 0 ? readLogSlice(logFile, 0, MAX_LOG_BYTES) : slice;
           }
           if (slice && slice.size > logCursor && slice.bytesRead > 0) {
-            logCursor = Math.min(slice.size, start + slice.bytesRead);
-            const candidate = extractLogOrigin(slice.text);
-            if (candidate && (candidate.fromDshWebLine || !latchedOrigin?.fromDshWebLine)) {
-              latchedOrigin = candidate;
+            if (logAnchor === null && slice.size > 0) {
+              logAnchor = captureLogAnchor(logFile, Math.min(slice.size, SCAN_OVERLAP_BYTES));
+            }
+            const lastNewline = slice.bytes.lastIndexOf(0x0a);
+            if (lastNewline >= 0) {
+              const completeBytes = slice.bytes.subarray(0, lastNewline + 1);
+              logCursor = Math.min(slice.size, start + lastNewline + 1);
+              const candidate = extractLogOrigin(completeBytes.toString('utf8'));
+              if (candidate && (candidate.fromDshWebLine || !latchedOrigin?.fromDshWebLine)) {
+                latchedOrigin = candidate;
+              }
+            } else if (slice.bytesRead === MAX_LOG_BYTES) {
+              // Single oversized line without a newline in the entire window:
+              // advance past it so polling makes progress, without latching a
+              // truncated `dsh web:` URL.
+              logCursor = Math.min(slice.size, start + slice.bytesRead);
             }
           }
         }
@@ -555,7 +643,7 @@ export function ensureManagedWebHub(options = {}) {
             const info = await effectivePing(logOrigin);
             status = isPlainObject(info) ? info.status : null;
           }
-          if (status === 404) {
+          if (status === 404 && fromDshWebLine) {
             throw new Error(
               withLogTail(
                 `Managed web hub at ${logOrigin} returned HTTP 404 on ${PING_PATH}; profile "${profile}" does not appear to include dsh-crew-x`,

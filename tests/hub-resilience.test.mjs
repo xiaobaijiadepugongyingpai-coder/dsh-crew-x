@@ -1826,7 +1826,10 @@ test("approval/decided clears blockedAction in 'wait' (matching id only) while '
   assert.deepEqual(observedMidTurn, { id: 'req-w1', toolName: 'edit', callId: 'w1', reason: 'confirm edit' });
   assert.equal(waitJob.blockedAction, null);
   assert.equal(waitRegistry.view(waitJob, true).blockedAction, undefined);
-  assert.equal(waitFake.log.appends.some((a) => a.type === 'approval/policy'), false);
+  assert.deepEqual(
+    waitFake.log.appends.filter((a) => a.type === 'approval/policy').map((a) => a.policy),
+    ['ask'],
+  );
 
   const abortFake = makeCtx({
     onFollowup: async ({ emit }) => {
@@ -1844,7 +1847,10 @@ test("approval/decided clears blockedAction in 'wait' (matching id only) while '
   assert.deepEqual(abortRegistry.view(abortJob, true).blockedAction, {
     id: 'req-a1', toolName: 'bash', callId: 'a1', reason: 'needs root',
   });
-  assert.equal(abortFake.log.appends.some((a) => a.type === 'approval/policy'), false);
+  assert.deepEqual(
+    abortFake.log.appends.filter((a) => a.type === 'approval/policy').map((a) => a.policy),
+    ['ask'],
+  );
 });
 
 test('approval/decided with falsy or null id never clears a tracked blockedAction with a non-null id', async () => {
@@ -2537,4 +2543,145 @@ test('hardened active-tool tracking, stream-frame validation, post-turn/end gati
   disableJob.stallTimeoutSec = 0;
   watchdogs.armStallWatchdog({ fireStallWatchdog: async () => {} }, disableJob);
   assert.equal(disableJob.stallTimer, null, 'armStallWatchdog with disabled budget must clear stale timer');
+});
+
+test('R7-7: one-shot createWorktree rejecting after cancel preserves cancelled status and stopReason', async () => {
+  let rejectWorktree;
+  let worktreeStarted = false;
+  const fake = makeCtx({
+    onFollowup: async ({ emit }) => {
+      emit('turn/end', { reason: { kind: 'error', message: 'SetNamedSecurityInfoW failed: Win32 5' } });
+    },
+  });
+  const registry = makeRegistry(fake);
+
+  const job = await registry.spawn({
+    task: 'oneshot wt reject after cancel',
+    cwd: WORKSPACE,
+    permission: 'auto',
+    createWorktree: () => {
+      worktreeStarted = true;
+      return new Promise((_, reject) => { rejectWorktree = reject; });
+    },
+  });
+
+  assert.equal(await until(() => worktreeStarted, 4000), true);
+  await registry.cancel(job.id);
+  rejectWorktree(new Error('git worktree add failed late'));
+  await job.promise;
+
+  assert.equal(job.settled, true);
+  assert.equal(job.status, 'cancelled');
+  assert.equal(job.stopReason, 'cancelled');
+  assert.equal(job.error, 'cancelled by request');
+  assert.equal(job.worktree_path, null);
+});
+
+test('R10-1: turn/start clears prior stopReason so a second turn within the same job feeds stream liveness', () => {
+  const listeners = {};
+  let touches = 0;
+  const job = {
+    id: 'multi-turn-stream',
+    status: 'running',
+    settled: false,
+    _aborting: false,
+    _aclDegrading: false,
+    turn: 1,
+    step: 0,
+    tokens: { input: 0, output: 0, reasoning: 0 },
+    texts: [],
+    stopReason: null,
+    reasonDetail: undefined,
+    streamState: 'idle',
+    currentTool: null,
+    lastTool: null,
+    _activeTools: new Map(),
+    _pendingWriteCalls: new Map(),
+    _modifiedFilesSet: new Set(),
+  };
+  watchdogs.installAgentEventListeners(
+    { touchStallWatchdog() { touches += 1; }, publish() {} },
+    { on(name, fn) { (listeners[name] ??= []).push(fn); } },
+    { getJob: () => job },
+  );
+
+  // Turn 1 ends -> late chunk with no turn/start must NOT feed watchdog
+  listeners['session/event'][0]({}, { type: 'turn/end', data: { reason: { kind: 'completed' } } });
+  const touchesAfterTurn1End = touches;
+  listeners['agent/assistant-stream'][0]({ frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'late-1' } } });
+  assert.equal(touches, touchesAfterTurn1End);
+  assert.equal(job.streamState, 'idle');
+
+  // Turn 2 starts -> clears stopReason/streamState/currentTool/_activeTools, allows streaming liveness
+  job.currentTool = 'stale_tool';
+  job._activeTools.set('stale-id', 'stale_tool');
+  job.reasonDetail = { kind: 'completed' };
+  listeners['session/event'][0]({}, { type: 'turn/start', data: { turn: 2 } });
+  assert.equal(job.turn, 2);
+  assert.equal(job.stopReason, null);
+  assert.equal(job.reasonDetail, undefined);
+  assert.equal(job.currentTool, null);
+  assert.equal(job._activeTools.size, 0);
+  assert.equal(job.streamState, 'idle');
+
+  const touchesAfterTurn2Start = touches;
+  listeners['agent/assistant-stream'][0]({ frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'turn2-live' } } });
+  assert.equal(job.streamState, 'streaming');
+  assert.equal(touches, touchesAfterTurn2Start + 1);
+});
+
+test('R10-2: applyStreamFrame rejects empty deltas and error finish chunks without touching streamState or watchdog', () => {
+  const rejectedChunks = [
+    { type: 'text-delta', text: '' },
+    { type: 'text-delta' },
+    { type: 'reasoning-delta', text: '' },
+    { type: 'reasoning-delta', text: null },
+    { type: 'tool-call-delta', argumentsDelta: '' },
+    { type: 'tool-call-delta', name: '', argumentsDelta: '' },
+    { type: 'finish', reason: { kind: 'error', message: 'boom' } },
+  ];
+
+  const listeners = {};
+  let touches = 0;
+  const job = {
+    id: 'strict-stream-chunks',
+    status: 'running',
+    settled: false,
+    _aborting: false,
+    _aclDegrading: false,
+    turn: 1,
+    step: 1,
+    tokens: { input: 0, output: 0, reasoning: 0 },
+    texts: [],
+    stopReason: null,
+    streamState: 'waiting',
+    _activeTools: new Map(),
+    _pendingWriteCalls: new Map(),
+    _modifiedFilesSet: new Set(),
+  };
+  watchdogs.installAgentEventListeners(
+    { touchStallWatchdog() { touches += 1; }, publish() {} },
+    { on(name, fn) { (listeners[name] ??= []).push(fn); } },
+    { getJob: () => job },
+  );
+
+  for (const chunk of rejectedChunks) {
+    assert.equal(watchdogs.applyStreamFrame(job, { type: 'chunk', chunk }), 'ignored', JSON.stringify(chunk));
+    assert.equal(job.streamState, 'waiting', `rejected chunk must not enter streaming: ${JSON.stringify(chunk)}`);
+    listeners['agent/assistant-stream'][0]({ frame: { type: 'chunk', chunk } });
+  }
+  assert.equal(touches, 0, 'rejected chunks must never touch the stall watchdog');
+
+  // Meaningful chunks still pass and feed liveness
+  for (const chunk of [
+    { type: 'text-delta', text: 'a' },
+    { type: 'reasoning-delta', text: 'think' },
+    { type: 'tool-call-delta', name: 'read_file', argumentsDelta: '' },
+    { type: 'tool-call-delta', argumentsDelta: '{"path":' },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ]) {
+    job.streamState = 'waiting';
+    assert.equal(watchdogs.applyStreamFrame(job, { type: 'chunk', chunk }), 'chunk', JSON.stringify(chunk));
+    assert.equal(job.streamState, 'streaming');
+  }
 });

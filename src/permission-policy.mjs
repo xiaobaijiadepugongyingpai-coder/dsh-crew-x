@@ -301,8 +301,13 @@ export function buildWorktreePath(jobId, baseDir = join(tmpdir(), 'dsh-crew-work
   return candidate;
 }
 
-async function defaultRunGit(args) {
-  const { stdout } = await execFileAsync('git', args, { windowsHide: true });
+const DEFAULT_GIT_CLEANUP_TIMEOUT_MS = 15_000;
+
+async function defaultRunGit(args, options = {}) {
+  const execOpts = options.timeout !== undefined
+    ? { windowsHide: true, timeout: options.timeout }
+    : { windowsHide: true };
+  const { stdout } = await execFileAsync('git', args, execOpts);
   return stdout;
 }
 
@@ -445,12 +450,18 @@ export async function createTempWorktree({ cwd, jobId, baseDir, runGit = default
  */
 export async function removeTempWorktree({ worktreePath, repoRoot, runGit = defaultRunGit } = {}) {
   if (typeof worktreePath !== 'string' || worktreePath.trim() === '') return false;
+  const runCleanupGit = runGit === defaultRunGit
+    ? (args) => defaultRunGit(args, { timeout: DEFAULT_GIT_CLEANUP_TIMEOUT_MS })
+    : runGit;
   let removed = false;
+  let worktreeRemoveFailed = false;
   if (typeof repoRoot === 'string' && repoRoot.trim() !== '') {
     try {
-      await runGit(['-C', repoRoot, 'worktree', 'remove', '--force', worktreePath]);
+      await runCleanupGit(['-C', repoRoot, 'worktree', 'remove', '--force', worktreePath]);
       removed = true;
-    } catch {}
+    } catch {
+      worktreeRemoveFailed = true;
+    }
   }
   try {
     if (existsSync(worktreePath)) {
@@ -458,6 +469,11 @@ export async function removeTempWorktree({ worktreePath, repoRoot, runGit = defa
       removed = true;
     }
   } catch {}
+  if (worktreeRemoveFailed && typeof repoRoot === 'string' && repoRoot.trim() !== '') {
+    try {
+      await runCleanupGit(['-C', repoRoot, 'worktree', 'prune']);
+    } catch {}
+  }
   try {
     const markerPath = worktreeMarkerPath(worktreePath);
     if (existsSync(markerPath)) rmSync(markerPath, { force: true });

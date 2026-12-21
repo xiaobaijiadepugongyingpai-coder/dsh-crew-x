@@ -86,15 +86,51 @@ const STREAM_STATE_BY_FRAME = new Map([
 ]);
 
 /**
+ * Return true only for stream chunks that represent meaningful model progress.
+ * Excludes empty text/reasoning deltas, empty tool-call deltas (neither a
+ * non-empty name nor a non-empty argumentsDelta), and `finish` chunks whose
+ * reason is `'error'`.
+ *
+ * @param {any} chunk
+ * @returns {boolean}
+ */
+function isMeaningfulStreamChunk(chunk) {
+  if (chunk === null || typeof chunk !== 'object') return false;
+  if (typeof chunk.type !== 'string' || chunk.type === '') return false;
+  switch (chunk.type) {
+    case 'text-delta':
+    case 'reasoning-delta':
+      return typeof chunk.text === 'string' && chunk.text.length > 0;
+    case 'tool-call-delta': {
+      const hasName = typeof chunk.name === 'string' && chunk.name.length > 0;
+      const hasArgs = typeof chunk.argumentsDelta === 'string' && chunk.argumentsDelta.length > 0;
+      return hasName || hasArgs;
+    }
+    case 'finish':
+      return chunk.reason?.kind !== 'error';
+    default:
+      return true;
+  }
+}
+
+/**
+ * Apply one `agent/assistant-stream` frame to `job.streamState`.
+ *
+ * Non-progress and error chunks return `'ignored'` without setting
+ * `streamState = 'streaming'` or feeding the stall watchdog.
+ *
  * @param {import('../types.d.ts').JobRecord | null | undefined} job
  * @param {any} frame
- * @returns {'start' | 'chunk' | 'end' | null}
+ * @returns {'start' | 'chunk' | 'end' | 'ignored' | null}
  */
 export function applyStreamFrame(job, frame) {
   if (!job || frame === null || typeof frame !== 'object') return null;
   const nextState = STREAM_STATE_BY_FRAME.get(frame.type);
   if (nextState === undefined) return null;
-  if (frame.type === 'chunk' && (typeof frame.chunk?.type !== 'string' || frame.chunk.type === '')) return null;
+  if (frame.type === 'chunk') {
+    if (typeof frame.chunk?.type !== 'string' || frame.chunk.type === '') return null;
+    if (!isMeaningfulStreamChunk(frame.chunk)) return 'ignored';
+  }
   job.streamState = nextState;
   return frame.type;
 }
@@ -130,6 +166,14 @@ function retireActiveTool(activeTools, callId) {
  */
 export function applyJobEvent(job, event, markAcl) {
   switch (event?.type) {
+    case 'turn/start':
+      job.turn = event.data?.turn ?? job.turn;
+      job.stopReason = null;
+      job.reasonDetail = undefined;
+      job.streamState = 'idle';
+      job.currentTool = null;
+      job._activeTools?.clear?.();
+      break;
     case 'step/start':
       job.turn = event.data?.turn ?? job.turn;
       job.step = event.data?.step ?? job.step;

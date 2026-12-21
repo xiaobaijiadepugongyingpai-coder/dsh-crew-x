@@ -338,6 +338,11 @@ test('all four host config docs document every hub_* key and the routing guards'
     assert.match(text, /allowAutoStart:\s*false/, `${label} must state that read-only tools never auto-start a hub`);
     // The model-facing tool must still be named (grok uses a namespaced dialect).
     assert.ok(text.includes('dsh_worker_config'), `${label} must name the dsh_worker_config tool`);
+    // R7-5 & R8-2: on_approval deny, preset_readonly, and hub_profile whitelist rule.
+    assert.ok(text.includes('on_approval=abort|deny|wait'), `${label} must document on_approval=abort|deny|wait`);
+    assert.ok(text.includes('preset_readonly'), `${label} must document preset_readonly`);
+    assert.ok(text.includes('[A-Za-z0-9_][A-Za-z0-9._-]*'), `${label} must document the hub_profile character whitelist`);
+    assert.ok(text.includes('..'), `${label} must state hub_profile forbids ".."`);
   }
 
   // grok's namespaced dialect: the tool keeps its dsh-crew__ prefix.

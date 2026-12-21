@@ -32,6 +32,8 @@ const {
   detectWindowsAclFailure,
   buildWorktreePath,
   createTempWorktree,
+  removeTempWorktree,
+  worktreeMarkerPath,
 } = await import('../src/permission-policy.mjs');
 const { WorkerRegistry } = await import('../src/hub/index.mjs');
 const { createHubClient } = await import('../src/hub-client.mjs');
@@ -256,8 +258,8 @@ test('hub spawn appends sandbox/mode after whenIdle and before followup, passes 
         const agent = {
           session: {
             async append(type, data) {
-              timeline.push(`append:${type}:${data.mode}`);
-              appendedModes.push({ type, data, sessionId: options.sessionId });
+              timeline.push(`append:${type}:${data.mode ?? data.policy}`);
+              if (type === 'sandbox/mode') appendedModes.push({ type, data, sessionId: options.sessionId });
             },
           },
           async whenIdle() {
@@ -295,7 +297,7 @@ test('hub spawn appends sandbox/mode after whenIdle and before followup, passes 
   await roJob.promise;
 
   assert.equal(roJob.status, 'done');
-  assert.deepEqual(timeline.slice(0, 4), ['whenIdle', 'append:sandbox/mode:read-only', 'followup', 'whenIdle']);
+  assert.deepEqual(timeline.slice(0, 5), ['whenIdle', 'append:sandbox/mode:read-only', 'append:approval/policy:ask', 'followup', 'whenIdle']);
   assert.deepEqual(resolvedPresets, ['audit-preset']);
   const roView = registry.view(roJob, true);
   assert.equal(roView.permission, 'read-only');
@@ -996,5 +998,53 @@ test('MCP swarm-dispatch forwards preset_readonly for read-only tasks and compil
     });
   } finally {
     await new Promise((resolveClose) => hubServer.close(resolveClose));
+  }
+});
+
+test('R7-6: removeTempWorktree cleans up real git worktree and prunes metadata on fallback rmSync', async () => {
+  const repoDir = mkdtempSync(join(tmpdir(), 'dsh-crew-wt-real-'));
+  const baseDir = mkdtempSync(join(tmpdir(), 'dsh-crew-wt-base-'));
+  try {
+    await execFileAsync('git', ['init'], { cwd: repoDir, windowsHide: true });
+    await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir, windowsHide: true });
+    await execFileAsync('git', ['config', 'user.name', 'Test'], { cwd: repoDir, windowsHide: true });
+    writeFileSync(join(repoDir, 'README.md'), 'init\n');
+    await execFileAsync('git', ['add', 'README.md'], { cwd: repoDir, windowsHide: true });
+    await execFileAsync('git', ['commit', '-m', 'init'], { cwd: repoDir, windowsHide: true });
+
+    // 1. Normal removal path via real git worktree remove --force
+    const wt1 = await createTempWorktree({ cwd: repoDir, jobId: 'wt-normal-1', baseDir });
+    writeFileSync(worktreeMarkerPath(wt1.worktreePath), '{}\n');
+    assert.equal(existsSync(wt1.worktreePath), true);
+    const removed1 = await removeTempWorktree(wt1);
+    assert.equal(removed1, true);
+    assert.equal(existsSync(wt1.worktreePath), false);
+    assert.equal(existsSync(worktreeMarkerPath(wt1.worktreePath)), false);
+    const { stdout: list1 } = await execFileAsync('git', ['-C', repoDir, 'worktree', 'list'], { windowsHide: true });
+    assert.equal(list1.includes('wt-normal-1'), false);
+
+    // 2. Fallback path: worktree remove fails, rmSync deletes directory, git worktree prune clears metadata
+    const wt2 = await createTempWorktree({ cwd: repoDir, jobId: 'wt-fallback-2', baseDir });
+    writeFileSync(worktreeMarkerPath(wt2.worktreePath), '{}\n');
+    const calls = [];
+    const removed2 = await removeTempWorktree({
+      ...wt2,
+      runGit: async (args) => {
+        calls.push(args);
+        if (args.includes('remove')) throw new Error('simulated remove lock');
+        const { stdout } = await execFileAsync('git', args, { windowsHide: true, timeout: 15_000 });
+        return stdout;
+      },
+    });
+    assert.equal(removed2, true);
+    assert.equal(existsSync(wt2.worktreePath), false);
+    assert.equal(existsSync(worktreeMarkerPath(wt2.worktreePath)), false);
+    assert.ok(calls.some((a) => a.includes('prune')), 'fallback must invoke git worktree prune');
+    const { stdout: list2 } = await execFileAsync('git', ['-C', repoDir, 'worktree', 'list'], { windowsHide: true });
+    assert.equal(list2.includes('wt-fallback-2'), false);
+    assert.equal(list2.includes('prunable'), false);
+  } finally {
+    rmSync(baseDir, { recursive: true, force: true });
+    rmSync(repoDir, { recursive: true, force: true });
   }
 });

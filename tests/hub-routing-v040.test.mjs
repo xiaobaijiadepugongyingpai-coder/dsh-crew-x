@@ -881,6 +881,9 @@ test('tools/list advertises the five hub routing knobs on dsh_worker_config', as
     assert.equal(props.hub_auto_start?.type, 'boolean');
     assert.ok(JSON.stringify(props.hub_idle_shutdown_sec).includes('integer'));
     assert.equal(props.hub_profile?.type, 'string');
+    assert.equal(props.hub_profile?.minLength, 1);
+    assert.equal(props.hub_profile?.maxLength, 64);
+    assert.equal(props.hub_profile?.pattern, '^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$');
     assert.ok(JSON.stringify(props.hub_boot_timeout_sec).includes('integer'));
 
     const cfg = await mcp.callTool('dsh_worker_config', {});
