@@ -460,6 +460,7 @@ export function createSwarmDispatcher({
           bindingRefusal,
           finalizeWorkerResult,
           text,
+          errorText,
         });
       }
       const done = finalizeWorkerResult(job, resultOptionsFor(item, sessionConfig));

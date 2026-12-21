@@ -205,7 +205,7 @@ server.registerTool('dsh_worker_probe', {
       });
     }
     const result = await hubRouter.runWithDrainingRetry(
-      { initialHub: activeHub, onRebind: (fresh) => { activeHub = fresh; } },
+      { initialHub: activeHub, onRebind: (fresh) => { activeHub = fresh; }, allowAutoStart: false },
       (client) => client.probe(target),
     );
     return text({ ...result, hub_target: activeHub?.kind ?? null, hub_url: activeHub ? redactHubUrl(activeHub.url) : null });

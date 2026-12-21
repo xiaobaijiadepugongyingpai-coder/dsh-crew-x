@@ -343,6 +343,7 @@ export async function escalateFlashFailureToPro({
   bindingRefusal,
   finalizeWorkerResult,
   text,
+  errorText,
 }) {
   const sessionConfig = syncSessionConfig();
   const latestGlobal = readGlobalConfig();
@@ -375,7 +376,7 @@ export async function escalateFlashFailureToPro({
       allowConcurrent: item.allowConcurrent,
     });
   } catch (err) {
-    if (err instanceof CwdLockError) return text({ error: err.message, rejected_by: 'cwd-lock', holder: err.holder });
+    if (err instanceof CwdLockError) return errorText({ error: err.message, rejected_by: 'cwd-lock', holder: err.holder });
     throw err;
   }
   const res = await runOnce(proItem);

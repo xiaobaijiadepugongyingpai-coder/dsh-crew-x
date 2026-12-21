@@ -205,6 +205,26 @@ function isIdempotentMethod(method) {
 }
 
 /**
+ * M-26: Normalize an explicit client-configured hub URL (`DSHPLUGIN_CREW_HUB`
+ * or `config.hub_url`). Rejects credentials, non-loopback hosts, AND wildcard
+ * bind addresses (`0.0.0.0`, `::`) which are only valid as server bind hosts
+ * in discovery files.
+ */
+function normalizeClientHubUrl(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (trimmed === '') return null;
+  try {
+    const parsed = new URL(trimmed);
+    const bare = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (bare === '0.0.0.0' || bare === '::') return null;
+  } catch {
+    return null;
+  }
+  return normalizeLoopbackHubUrl(trimmed);
+}
+
+/**
  * Resolve ordered candidate hub base URLs for the current lookup.
  * - Explicit `DSHPLUGIN_CREW_HUB` (or legacy `DSH_CREW_HUB`) wins exclusively.
  * - Custom `config.hub_url` (anything other than default `:3080`) is tried
@@ -219,8 +239,8 @@ function isIdempotentMethod(method) {
 export function resolveHubCandidates({ env, config, discovery } = {}) {
   const envRaw = pluginEnv('CREW_HUB', env ? { env } : undefined);
   if (typeof envRaw === 'string' && envRaw.trim() !== '') {
-    // M-26: enforce loopback-only (no credentials, no non-loopback hosts).
-    const cleaned = normalizeLoopbackHubUrl(envRaw);
+    // M-26: enforce loopback-only (no credentials, no non-loopback or wildcard bind hosts).
+    const cleaned = normalizeClientHubUrl(envRaw);
     return cleaned ? [cleaned] : [];
   }
 
@@ -228,7 +248,7 @@ export function resolveHubCandidates({ env, config, discovery } = {}) {
   if (cfg === undefined) {
     try { cfg = readGlobalConfig(); } catch { cfg = null; }
   }
-  const configUrl = normalizeLoopbackHubUrl(cfg?.hub_url ?? '') ?? '';
+  const configUrl = normalizeClientHubUrl(cfg?.hub_url ?? '') ?? '';
 
   let disc = discovery;
   if (disc === undefined) {
@@ -959,7 +979,7 @@ export function createHubClient({
 
     const envRaw = pluginEnv('CREW_HUB', effectiveEnv ? { env: effectiveEnv } : undefined);
     const hasEnvOverride = typeof envRaw === 'string' && stripTrailingSlash(envRaw) !== '';
-    const explicitEnvUrl = hasEnvOverride ? normalizeLoopbackHubUrl(envRaw) : null;
+    const explicitEnvUrl = hasEnvOverride ? normalizeClientHubUrl(envRaw) : null;
 
     const candidates = resolveHubCandidates({ env: effectiveEnv, config: cfg, discovery: disc });
     // Diagnostics describe THIS resolution round only (L-19: isolated per round

@@ -342,13 +342,18 @@ export async function runWatch(options = {}) {
     }
 
     let snap;
+    const sliceStart = now();
+    const inCoalesceWindow = coalesceUntil !== null;
+    const sliceBudgetMs = inCoalesceWindow
+      ? Math.min(remainingMs(), Math.max(0, coalesceUntil - sliceStart))
+      : remainingMs();
+    const sliceSec = sliceSeconds(sliceBudgetMs);
     try {
-      const waitCoalesceMs = coalesceUntil !== null
-        ? Math.max(0, coalesceUntil - now())
-        : coalesceMs;
+      const waitCoalesceMs = inCoalesceWindow ? 0 : coalesceMs;
+      const waitMode = inCoalesceWindow ? 'all' : mode;
       snap = legacyFallback
         ? await pollLegacy(client, pending)
-        : await waitSlice(client, { ids: pending, mode, coalesceMs: waitCoalesceMs, waitSec: sliceSeconds(remainingMs()) });
+        : await waitSlice(client, { ids: pending, mode: waitMode, coalesceMs: waitCoalesceMs, waitSec: sliceSec });
     } catch (err) {
       if (!legacyFallback && statusOf(err) === 404) {
         // An old hub has no `/jobs/wait` route: its `GET /jobs/:id` wildcard
@@ -387,12 +392,23 @@ export async function runWatch(options = {}) {
 
     // Coalescing window (legacy fallback has no hub-side coalescing; on the
     // waitJobs path, preserve the fixed window across 60s slice boundaries when
-    // the hub reported a partial `coalescing` slice or returned early while
-    // still running jobs remain).
+    // the hub reported a partial `coalescing` slice or the slice hit its
+    // `waitSec` ceiling while still-running jobs remain).
     if (mode === 'any' && coalesceMs > 0 && coalesceUntil === null) {
       const stillRunning = ids.some((id) => !settledIds.has(id) && !missingIds.has(id));
-      const needsClientWindow = legacyFallback || snap?.coalescing === true;
-      if (needsClientWindow && settledIds.size > before && stillRunning) coalesceUntil = now() + coalesceMs;
+      if (settledIds.size > before && stillRunning) {
+        const nowMs = now();
+        const hitSliceCeiling = !legacyFallback && (nowMs - sliceStart) >= (sliceSec * 1000 - 250);
+        if (legacyFallback || snap?.coalescing === true) {
+          coalesceUntil = nowMs + coalesceMs;
+        } else if (hitSliceCeiling) {
+          const earliestSettledMs = earliestEndedAtMs(snap?.settled);
+          const remainingCoalesce = Number.isFinite(earliestSettledMs) && earliestSettledMs >= sliceStart && earliestSettledMs <= nowMs
+            ? Math.min(coalesceMs, Math.max(0, earliestSettledMs + coalesceMs - nowMs))
+            : coalesceMs;
+          if (remainingCoalesce > 0) coalesceUntil = nowMs + remainingCoalesce;
+        }
+      }
     }
     if (legacyFallback) {
       const nextPending = ids.filter((id) => !settledIds.has(id) && !missingIds.has(id));
@@ -470,9 +486,9 @@ async function pollLegacy(client, pending) {
     if (outcome.kind === 'error') {
       errorCount += 1;
       lastError = outcome.error;
-      // M-12: persistent 5xx/503/403 must NOT reset unreachableStreak forever.
+      // M-12: persistent 5xx/503/403/401 must NOT reset unreachableStreak forever.
       const st = statusOf(outcome.error);
-      if (st !== 403 && st !== 503 && !(st >= 500)) okCount += 1;
+      if (st !== 401 && st !== 403 && st !== 503 && !(st >= 500)) okCount += 1;
       running.push(outcome.key);
       continue;
     }
@@ -694,16 +710,32 @@ async function main() {
 /** Write one line and resolve once the stream accepted it (no truncated pipe). */
 function writeLine(line) {
   return new Promise((done) => {
-    const onError = (err) => {
-      // L-08: tolerate EPIPE cleanly when caller closed stdout early.
-      if (err?.code === 'EPIPE') done();
-    };
-    process.stdout.once('error', onError);
-    process.stdout.write(line + '\n', () => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
       process.stdout.off('error', onError);
       done();
-    });
+    };
+    const onError = (err) => {
+      // L-08: tolerate EPIPE (and closed stdout) cleanly when caller closed pipe early.
+      if (err?.code === 'EPIPE' || err) finish();
+    };
+    process.stdout.once('error', onError);
+    process.stdout.write(line + '\n', () => finish());
   });
+}
+
+function earliestEndedAtMs(settledViews) {
+  if (!Array.isArray(settledViews)) return NaN;
+  let earliest = Infinity;
+  for (const view of settledViews) {
+    const raw = view?.endedAt;
+    if (typeof raw !== 'string' && typeof raw !== 'number') continue;
+    const ms = typeof raw === 'number' ? raw : Date.parse(raw);
+    if (Number.isFinite(ms) && ms < earliest) earliest = ms;
+  }
+  return Number.isFinite(earliest) ? earliest : NaN;
 }
 
 function clipText(value, max) {

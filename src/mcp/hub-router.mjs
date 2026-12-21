@@ -258,13 +258,15 @@ export function createHubRouter({ getConfig }) {
   }
 
   /**
-   * @param {{ initialHub?: HubRouteInfo | null, onRebind?: (hubInfo: HubRouteInfo) => void }} options
+   * @param {{ initialHub?: HubRouteInfo | null, onRebind?: (hubInfo: HubRouteInfo) => void, allowAutoStart?: boolean }} options
    * @param {(client: any, hubInfo: HubRouteInfo) => Promise<any>} fn
    */
-  async function runWithDrainingRetry({ initialHub = null, onRebind } = {}, fn) {
+  async function runWithDrainingRetry({ initialHub = null, onRebind, allowAutoStart = true } = {}, fn) {
     // The first resolveTarget() answers with the hub already picked; the
     // SECOND one (only reached after a draining 503 or ECONNREFUSED from a
     // just-exited hub, L-09) re-discovers so it never hands back the dead hub.
+    // Callers that must never cold-start a hub (e.g. dsh_worker_probe, H-02)
+    // pass allowAutoStart: false.
     let reused = false;
     let currentHub = initialHub;
     const resolveNext = async () => {
@@ -272,7 +274,7 @@ export function createHubRouter({ getConfig }) {
         reused = true;
         return { client: hub.forBase(currentHub.url), hub: currentHub };
       }
-      const fresh = await resolveTarget(true);
+      const fresh = await resolveTarget(allowAutoStart);
       if (!fresh) return null;
       currentHub = fresh;
       onRebind?.(fresh);

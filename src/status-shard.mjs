@@ -112,8 +112,13 @@ export async function writeShardAtomically(file, tmpFile, json, fsOps = {}) {
   const unlinkOp = fsOps.unlink ?? unlink;
   const sleepOp = fsOps.sleep ?? sleep;
   const delays = fsOps.retryDelaysMs ?? RENAME_RETRY_DELAYS_MS;
+  const shouldAbort = typeof fsOps.shouldAbort === 'function' ? fsOps.shouldAbort : null;
 
   for (let attempt = 0; attempt <= delays.length; attempt += 1) {
+    if (shouldAbort?.()) {
+      try { await unlinkOp(tmpFile); } catch {}
+      return false;
+    }
     try {
       await renameOp(tmpFile, file);
       return true;
@@ -122,6 +127,10 @@ export async function writeShardAtomically(file, tmpFile, json, fsOps = {}) {
       if (attempt === delays.length) break;
       await sleepOp(delays[attempt]);
     }
+  }
+  if (shouldAbort?.()) {
+    try { await unlinkOp(tmpFile); } catch {}
+    return false;
   }
   // Last resort: write the real file in place (not atomic, but the shard keeps
   // updating) and make a best effort at clearing the stray temp file.
@@ -202,7 +211,9 @@ export function createShardWriter(kind, { debounceMs } = {}) {
           try { await unlink(targetTmp); } catch {}
           return;
         }
-        await writeShardAtomically(targetFile, targetTmp, json);
+        await writeShardAtomically(targetFile, targetTmp, json, {
+          shouldAbort: () => disposed || myGen !== writeGeneration,
+        });
         if (disposed) {
           try { await unlink(targetTmp); } catch {}
           try { await unlink(targetFile); } catch {}
@@ -356,9 +367,9 @@ export function readMergedStatus({ excludeWriter } = {}) {
       const shard = JSON.parse(raw);
       if (!shard || typeof shard !== 'object') return;
       if (shard.writer === excludeWriter) return;
-      const updatedMs = typeof shard.updatedAt === 'string' || typeof shard.updatedAt === 'number'
-        ? Date.parse(String(shard.updatedAt))
-        : NaN;
+      const updatedMs = typeof shard.updatedAt === 'number'
+        ? shard.updatedAt
+        : (typeof shard.updatedAt === 'string' ? Date.parse(shard.updatedAt) : NaN);
       // L-04: treat missing/non-finite updatedAt as stale so corrupt shards never linger.
       if (!Number.isFinite(updatedMs) || now - updatedMs > SHARD_FRESH_MS) {
         // A writer killed hard (SIGKILL, crash) never ran its exit cleanup, so

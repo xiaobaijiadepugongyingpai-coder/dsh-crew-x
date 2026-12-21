@@ -42,7 +42,7 @@ const {
   validateReportDir,
 } = await import('../src/mcp/dispatch-helpers.mjs');
 const { createHubClient, resolveHubCandidates } = await import('../src/hub-client.mjs');
-const { createShardWriter, readMergedStatus } = await import('../src/status-shard.mjs');
+const { createShardWriter, readMergedStatus, writeShardAtomically } = await import('../src/status-shard.mjs');
 const { resolveProfile } = await import('../src/worker-profiles.mjs');
 const { parseWorkerSummary } = await import('../src/summary-parser.mjs');
 const { buildReportIndex, ensureGitignoreHasReports, offloadWorkerResult } = await import('../src/result-offload.mjs');
@@ -600,4 +600,198 @@ test('M-04, M-26, L-01, L-02: reportDir validation, loopback-only candidates, bo
     },
   );
   assert.ok(out.report_path.startsWith(fbRoot));
+});
+
+// ---------- Wave 2 Audit Additional Regression Tests ----------
+
+test('Audit H-02: runWithDrainingRetry with allowAutoStart=false never cold-starts a hub on 503 draining', async () => {
+  const { url } = await startServer((req, res) => {
+    if (req.url === '/_dsh/dsh-crew/worker-probe') {
+      return sendJson(res, 503, { ok: false, error: 'hub shutting down', code: 'HUB_SHUTTING_DOWN' });
+    }
+    return sendJson(res, 404, { ok: false });
+  });
+  const router = createHubRouter({
+    getConfig: () => ({
+      hub_target: 'web',
+      hub_auto_start: true,
+      hub_profile: 'web',
+      hub_boot_timeout_sec: 1,
+      hub_idle_shutdown_sec: 60,
+    }),
+  });
+  // Point env at dead port so resolveTarget(false) finds nothing without trying to cold-start.
+  const origEnv = process.env.DSHPLUGIN_CREW_HUB;
+  process.env.DSHPLUGIN_CREW_HUB = 'http://127.0.0.1:1';
+  try {
+    await assert.rejects(
+      () => router.runWithDrainingRetry(
+        { initialHub: { url, kind: 'web-managed', managed: true }, allowAutoStart: false },
+        (client) => client.probe({ provider: 'p', model: 'm' }),
+      ),
+      (err) => err?.code === 'HUB_SHUTTING_DOWN',
+    );
+  } finally {
+    if (origEnv === undefined) delete process.env.DSHPLUGIN_CREW_HUB;
+    else process.env.DSHPLUGIN_CREW_HUB = origEnv;
+  }
+});
+
+test('Audit H-01, H-03, M-04, M-09, M-26, L-01: extra adversarial inputs', async () => {
+  // H-01: encoded slash & dot-dot IDs rejected
+  assert.equal(isValidHubJobId('hub-1%2f..'), false);
+  assert.equal(isValidHubJobId('hub-..'), false);
+
+  // M-04: extra Windows absolute/drive-relative/UNC report_dir inputs rejected
+  for (const bad of ['\\foo', '\\\\server\\share', 'C:rel', 'sub\\..\\escape']) {
+    assert.equal(validateReportDir(bad).ok, false, `should reject report_dir=${bad}`);
+  }
+
+  // M-26: reject credentials, non-loopback, AND wildcard bind hosts 0.0.0.0 / ::
+  for (const badUrl of [
+    'http://user:pass@127.0.0.1:3080',
+    'http://evil.example:3080',
+    'http://0.0.0.0:3080',
+    'http://[::]:3080',
+  ]) {
+    assert.deepEqual(resolveHubCandidates({ env: { DSHPLUGIN_CREW_HUB: badUrl } }), [], `should reject env ${badUrl}`);
+    assert.deepEqual(
+      resolveHubCandidates({ env: {}, config: { hub_url: badUrl }, discovery: null }),
+      ['http://127.0.0.1:3080'],
+      `should ignore config.hub_url=${badUrl}`,
+    );
+  }
+
+  // L-01: heading + bold-colon variants
+  const h3 = parseWorkerSummary('### VERDICT: FAIL\n### FINDINGS:\n- [high] a.mjs:1 | bug | fix', { permission: 'read-only' });
+  assert.equal(h3.summary_missing, false);
+  assert.equal(h3.summary.verdict, 'FAIL');
+  assert.equal(h3.summary.findings.length, 1);
+
+  // M-09: Windows normalizeCwd drive root, UNC, and multi-level non-existent paths
+  if (process.platform === 'win32') {
+    assert.equal(normalizeCwd('C:\\'), 'C:\\');
+    assert.equal(
+      normalizeCwd('\\\\server\\share\\Sub\\Dir'),
+      normalizeCwd('\\\\SERVER\\SHARE\\sub\\DIR'),
+    );
+    const nonExistA = join(TMP_BASE, 'NonExistLevel1', 'SubDir');
+    const nonExistB = join(TMP_BASE, 'nonexistlevel1', 'SUBDIR');
+    assert.equal(normalizeCwd(nonExistA), normalizeCwd(nonExistB));
+  }
+
+  // H-03: batch tasks[] with worker: "agy" and "grok" blocked under read-only & workspace-write
+  // both when permission is omitted and when explicitly passed.
+  writeGlobalConfig({
+    default_tier: 'flash',
+    default_effort: 'off',
+    mode: 'hub',
+    default_timeout_seconds: 10,
+    tier_policy: 'auto',
+    flash_provider: 'p1',
+    flash_model: 'm1',
+    pro_provider: 'p2',
+    pro_model: 'm2',
+  });
+  const cfg = {
+    enabled: true,
+    default_tier: 'flash',
+    default_effort: 'off',
+    mode: 'hub',
+    default_timeout_seconds: 10,
+    tier_policy: 'auto',
+    escalate_on_failure: false,
+    flash_provider: 'p1',
+    flash_model: 'm1',
+    pro_provider: 'p2',
+    pro_model: 'm2',
+    origin_depth_limit: 3,
+    hub_target: 'auto',
+    hub_auto_start: false,
+    hub_profile: 'web',
+    hub_boot_timeout_sec: 5,
+    hub_idle_shutdown_sec: 60,
+    persistent_sessions: false,
+    report_dir: '',
+    inline_max_chars: 50000,
+    custom_tiers: [],
+  };
+  const dispatch = createSwarmDispatcher({
+    getSessionConfig: () => cfg,
+    syncSessionConfig: () => cfg,
+    hubRouter: { holderIsStale: async () => false, hasSessionRoute: () => false, resolveDispatchHub: async () => null },
+    sharedKeys: ['tier', 'effort', 'worker', 'cwd', 'timeout_seconds', 'allow_concurrent_cwd', 'permission', 'preset', 'inline_limit', 'inline_max_chars', 'full_reply', 'stall_timeout_sec', 'on_approval', 'max_steps', 'max_output_tokens'],
+  });
+  const cwd = makeDir('h03-batch');
+  try {
+    for (const cap of ['read-only', 'workspace-write']) {
+      process.env.DSH_CREW_MAX_PERMISSION = cap;
+      for (const w of ['agy', 'grok']) {
+        const omitRes = await dispatch({ tasks: [{ task: 'x', worker: w, cwd }], wait: false });
+        assert.equal(omitRes.isError, true, `${w} under ${cap} (omitted perm) must be refused`);
+        assert.equal(JSON.parse(omitRes.content[0].text).code, 'PERMISSION_CEILING_EXCEEDED');
+
+        const explicitRes = await dispatch({ tasks: [{ task: 'x', worker: w, cwd, permission: 'read-only' }], wait: false });
+        assert.equal(explicitRes.isError, true, `${w} under ${cap} (explicit perm) must be refused`);
+      }
+    }
+  } finally {
+    delete process.env.DSH_CREW_MAX_PERMISSION;
+  }
+});
+
+test('Audit L-08 & M-11: dsh-watch preserves --mode any --coalesce across 60s slice boundary; writeShardAtomically honors shouldAbort', async () => {
+  // L-08: simulate Hub 60s slice expiring at t=60s while job-1 settled at t=58s with coalesce=10s.
+  let clock = 1_700_000_000_000;
+  const calls = [];
+  const res = await runWatch({
+    jobs: ['hub-1', 'hub-2'],
+    mode: 'any',
+    coalesceMs: 10_000,
+    deadlineMs: 0,
+    now: () => clock,
+    sleep: async (ms) => { clock += ms; },
+    hub: {
+      waitJobs: async (params) => {
+        calls.push(params);
+        if (calls.length === 1) {
+          const endedAt = new Date(clock + 58_000).toISOString();
+          clock += 60_000; // slice hits 60s ceiling
+          return { ok: true, settled: [{ id: 'hub-1', status: 'done', endedAt }], running: ['hub-2'], missing: [] };
+        }
+        // Slice 2 must be bounded to remaining 8s and mode 'all' to collect job-2!
+        clock += 2_000;
+        return { ok: true, settled: [{ id: 'hub-2', status: 'done' }], running: [], missing: [] };
+      },
+    },
+  });
+  assert.equal(res.ok, true);
+  assert.equal(calls.length, 2, 'must continue coalesce window across 60s slice boundary');
+  assert.equal(calls[1].mode, 'all');
+  assert.equal(calls[1].wait, 8);
+  assert.deepEqual(res.settled.map((r) => r.id), ['hub-1', 'hub-2']);
+
+  // M-11: writeShardAtomically aborts during retry backoff when shouldAbort() becomes true.
+  let aborted = false;
+  let renameAttempts = 0;
+  let wroteFallback = false;
+  let unlinkedTmp = false;
+  const landed = await writeShardAtomically('target.json', 'target.json.tmp', '{"a":1}', {
+    retryDelaysMs: [1, 1],
+    shouldAbort: () => aborted,
+    rename: async () => {
+      renameAttempts += 1;
+      aborted = true;
+      const e = new Error('busy');
+      e.code = 'EPERM';
+      throw e;
+    },
+    sleep: async () => {},
+    writeFile: async () => { wroteFallback = true; },
+    unlink: async () => { unlinkedTmp = true; },
+  });
+  assert.equal(landed, false);
+  assert.equal(renameAttempts, 1);
+  assert.equal(wroteFallback, false);
+  assert.equal(unlinkedTmp, true);
 });

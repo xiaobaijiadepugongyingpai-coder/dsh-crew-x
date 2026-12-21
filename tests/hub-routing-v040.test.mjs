@@ -1190,11 +1190,12 @@ test('read-only tools pass allowAutoStart: false and dispatch paths pass true', 
     readFileSync(join(ROOT, 'src', 'mcp', 'hub-router.mjs'), 'utf8'),
     readFileSync(join(ROOT, 'src', 'mcp', 'swarm-dispatch.mjs'), 'utf8'),
   ].join('\n');
-  // Every read/control site must resolve without launch permission.
+  // Every read/control site (including dsh_worker_probe, H-02) must resolve without launch permission.
   const falseCount = (source.match(/resolve(?:HubOptions|Target)\(false\)/g) ?? []).length;
   const trueCount = (source.match(/resolve(?:HubOptions|Target)\(true\)/g) ?? []).length;
-  assert.ok(falseCount >= 4, `expected at least 4 read-only resolutions, saw ${falseCount}`);
-  assert.ok(trueCount >= 2, `expected the dispatch/probe paths to allow launch, saw ${trueCount}`);
+  assert.ok(falseCount >= 5, `expected at least 5 read-only resolutions (including probe), saw ${falseCount}`);
+  assert.ok(trueCount >= 1, `expected dispatch path to allow launch, saw ${trueCount}`);
+  assert.match(source, /runWithDrainingRetry\([\s\S]*?allowAutoStart:\s*false/);
 });
 
 test('the MCP server keeps every v0.3 tool and gains no new one', async () => {
