@@ -60,48 +60,50 @@ test('L-25: dead exports __internals and describeFile are removed', () => {
 });
 
 test('H-15: describeViaClaude omits --model for empty or "default" vision_model and passes it otherwise', async () => {
-  const work = mkdtempSync(join(tmpdir(), 't2a-claude-model-'));
-  const binDir = join(work, 'bin');
-  mkdirSync(binDir, { recursive: true });
-  const img = join(work, 'pic.png');
-  writeFileSync(img, 'png');
-  const argvFile = join(work, 'argv.json');
-  writeFakeCli(binDir, 'claude', `
-    import { writeFileSync } from 'node:fs';
-    writeFileSync(${JSON.stringify(argvFile)}, JSON.stringify(process.argv.slice(2)));
-    console.log('claude-answer');
-  `);
-  const prevPath = process.env.PATH;
-  const prevKey = process.env.DEEPSEEK_API_KEY;
-  process.env.PATH = `${binDir}${delimiter}${prevPath ?? ''}`;
-  delete process.env.DEEPSEEK_API_KEY;
-  try {
-    for (const model of ['', 'default']) {
-      const r = await multimodal.describeFileWithProvenance(
-        () => ({ vision_provider: 'claude-code', vision_model: model }),
+  await withTestHome(async () => {
+    const work = mkdtempSync(join(tmpdir(), 't2a-claude-model-'));
+    const binDir = join(work, 'bin');
+    mkdirSync(binDir, { recursive: true });
+    const img = join(work, 'pic.png');
+    writeFileSync(img, 'png');
+    const argvFile = join(work, 'argv.json');
+    writeFakeCli(binDir, 'claude', `
+      import { writeFileSync } from 'node:fs';
+      writeFileSync(${JSON.stringify(argvFile)}, JSON.stringify(process.argv.slice(2)));
+      console.log('claude-answer');
+    `);
+    const prevPath = process.env.PATH;
+    const prevKey = process.env.DEEPSEEK_API_KEY;
+    process.env.PATH = `${binDir}${delimiter}${prevPath ?? ''}`;
+    delete process.env.DEEPSEEK_API_KEY;
+    try {
+      for (const model of ['', 'default']) {
+        const r = await multimodal.describeFileWithProvenance(
+          () => ({ vision_provider: 'claude-code', vision_model: model }),
+          img,
+          `q-${model || 'empty'}`,
+        );
+        assert.equal(r.text, 'claude-answer');
+        const args = JSON.parse(readFileSync(argvFile, 'utf8'));
+        assert.equal(args.includes('--model'), false, `model=${JSON.stringify(model)} should omit --model: ${JSON.stringify(args)}`);
+      }
+      const r2 = await multimodal.describeFileWithProvenance(
+        () => ({ vision_provider: 'claude-code', vision_model: 'sonnet' }),
         img,
-        `q-${model || 'empty'}`,
+        'q-sonnet',
       );
-      assert.equal(r.text, 'claude-answer');
-      const args = JSON.parse(readFileSync(argvFile, 'utf8'));
-      assert.equal(args.includes('--model'), false, `model=${JSON.stringify(model)} should omit --model: ${JSON.stringify(args)}`);
+      assert.equal(r2.text, 'claude-answer');
+      const args2 = JSON.parse(readFileSync(argvFile, 'utf8'));
+      const idx = args2.indexOf('--model');
+      assert.ok(idx >= 0 && args2[idx + 1] === 'sonnet', `expected --model sonnet, got ${JSON.stringify(args2)}`);
+    } finally {
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
+      if (prevKey === undefined) delete process.env.DEEPSEEK_API_KEY;
+      else process.env.DEEPSEEK_API_KEY = prevKey;
+      rmSync(work, { recursive: true, force: true });
     }
-    const r2 = await multimodal.describeFileWithProvenance(
-      () => ({ vision_provider: 'claude-code', vision_model: 'sonnet' }),
-      img,
-      'q-sonnet',
-    );
-    assert.equal(r2.text, 'claude-answer');
-    const args2 = JSON.parse(readFileSync(argvFile, 'utf8'));
-    const idx = args2.indexOf('--model');
-    assert.ok(idx >= 0 && args2[idx + 1] === 'sonnet', `expected --model sonnet, got ${JSON.stringify(args2)}`);
-  } finally {
-    if (prevPath === undefined) delete process.env.PATH;
-    else process.env.PATH = prevPath;
-    if (prevKey === undefined) delete process.env.DEEPSEEK_API_KEY;
-    else process.env.DEEPSEEK_API_KEY = prevKey;
-    rmSync(work, { recursive: true, force: true });
-  }
+  });
 });
 
 test('M-31: tomlBasicString escapes quotes, backslashes, and control characters', () => {
@@ -277,66 +279,70 @@ test('M-31: loadDotEnv refreshes when .env mtime changes and respects runtime US
 });
 
 test('M-30: jobs Map is bounded by MAX_LOCAL_JOBS and waitJob cleans up waiters on timeout', async () => {
-  const mkJob = (id, status) => ({
-    id, tier: 't', model: 'm', provider: 'p', effort: null, status, source: 'test',
-    task: 'task', cwd: TEST_HOME, turn: 0, step: 0, toolCalls: 0, currentTool: null,
-    tokens: { input: 0, output: 0, reasoning: 0 }, waiters: [], startedAt: new Date().toISOString(), endedAt: null,
-  });
-  const running = mkJob('t2a-running-keep', 'running');
-  registerJob(running);
-  for (let i = 0; i < MAX_LOCAL_JOBS + 25; i++) {
-    registerJob(mkJob(`t2a-done-${i}`, 'done'));
-  }
-  assert.ok(listJobs().length <= MAX_LOCAL_JOBS, `expected <= ${MAX_LOCAL_JOBS} jobs, got ${listJobs().length}`);
-  assert.ok(getJob('t2a-running-keep'), 'running job must never be evicted');
+  await withTestHome(async () => {
+    const mkJob = (id, status) => ({
+      id, tier: 't', model: 'm', provider: 'p', effort: null, status, source: 'test',
+      task: 'task', cwd: TEST_HOME, turn: 0, step: 0, toolCalls: 0, currentTool: null,
+      tokens: { input: 0, output: 0, reasoning: 0 }, waiters: [], startedAt: new Date().toISOString(), endedAt: null,
+    });
+    const running = mkJob('t2a-running-keep', 'running');
+    registerJob(running);
+    for (let i = 0; i < MAX_LOCAL_JOBS + 25; i++) {
+      registerJob(mkJob(`t2a-done-${i}`, 'done'));
+    }
+    assert.ok(listJobs().length <= MAX_LOCAL_JOBS, `expected <= ${MAX_LOCAL_JOBS} jobs, got ${listJobs().length}`);
+    assert.ok(getJob('t2a-running-keep'), 'running job must never be evicted');
 
-  // waitJob timeout must not leave dangling waiter closures.
-  await waitJob('t2a-running-keep', 25);
-  assert.equal(running.waiters.length, 0);
-  running.status = 'done';
+    // waitJob timeout must not leave dangling waiter closures.
+    await waitJob('t2a-running-keep', 25);
+    assert.equal(running.waiters.length, 0);
+    running.status = 'done';
+  });
 });
 
 test('M-30 & L-24: cancelJob settles cleanly even when grandchild inherits stdio; handleGrokLine guards non-string delta text', async () => {
-  const work = mkdtempSync(join(tmpdir(), 't2a-cli-'));
-  try {
-    const cli = writeFakeCli(work, 'grok-text-guard', `
-      import { writeSync } from 'node:fs';
-      const emit = (ev) => writeSync(1, JSON.stringify(ev) + '\\n');
-      emit({ type: 'stream_event', event: { type: 'message_start' } });
-      emit({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'hello' } } });
-      emit({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta' } } });
-      emit({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 123 } } });
-      emit({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: '!' } } });
-    `);
-    const job = await startCliJob({
-      worker: { name: 'grok', backend: 'grok', cli, model: 'grok-4.5', effort: null, effortMap: null },
-      task: 'text guard',
-      cwd: work,
-      timeoutMs: 10_000,
-    });
-    assert.ok(job._stallTimer, '_stallTimer must be armed immediately at spawn');
-    await waitJob(job.id, 10_000);
-    assert.equal(job.status, 'done');
-    assert.equal(job.result, 'hello!');
+  await withTestHome(async () => {
+    const work = mkdtempSync(join(tmpdir(), 't2a-cli-'));
+    try {
+      const cli = writeFakeCli(work, 'grok-text-guard', `
+        import { writeSync } from 'node:fs';
+        const emit = (ev) => writeSync(1, JSON.stringify(ev) + '\\n');
+        emit({ type: 'stream_event', event: { type: 'message_start' } });
+        emit({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'hello' } } });
+        emit({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta' } } });
+        emit({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 123 } } });
+        emit({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: '!' } } });
+      `);
+      const job = await startCliJob({
+        worker: { name: 'grok', backend: 'grok', cli, model: 'grok-4.5', effort: null, effortMap: null },
+        task: 'text guard',
+        cwd: work,
+        timeoutMs: 10_000,
+      });
+      assert.ok(job._stallTimer, '_stallTimer must be armed immediately at spawn');
+      await waitJob(job.id, 10_000);
+      assert.equal(job.status, 'done');
+      assert.equal(job.result, 'hello!');
 
-    // Hanging child that spawns a grandchild holding stdout open.
-    const hangCli = writeFakeCli(work, 'grok-hang', `
-      import { spawn } from 'node:child_process';
-      spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'inherit' });
-      setTimeout(() => process.exit(0), 50);
-    `);
-    const job2 = await startCliJob({
-      worker: { name: 'grok', backend: 'grok', cli: hangCli, model: 'grok-4.5', effort: null, effortMap: null },
-      task: 'hang grandchild',
-      cwd: work,
-      timeoutMs: 15_000,
-    });
-    const t0 = Date.now();
-    await cancelJob(job2.id);
-    assert.equal(job2.status, 'cancelled');
-    assert.equal(job2._settled, true, 'cancelJob must settle so cwd-lock releases');
-    assert.ok(Date.now() - t0 < 8_000, 'cancelJob must not hang waiting for inherited pipe');
-  } finally {
-    rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-  }
+      // Hanging child that spawns a grandchild holding stdout open.
+      const hangCli = writeFakeCli(work, 'grok-hang', `
+        import { spawn } from 'node:child_process';
+        spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'inherit' });
+        setTimeout(() => process.exit(0), 50);
+      `);
+      const job2 = await startCliJob({
+        worker: { name: 'grok', backend: 'grok', cli: hangCli, model: 'grok-4.5', effort: null, effortMap: null },
+        task: 'hang grandchild',
+        cwd: work,
+        timeoutMs: 15_000,
+      });
+      const t0 = Date.now();
+      await cancelJob(job2.id);
+      assert.equal(job2.status, 'cancelled');
+      assert.equal(job2._settled, true, 'cancelJob must settle so cwd-lock releases');
+      assert.ok(Date.now() - t0 < 8_000, 'cancelJob must not hang waiting for inherited pipe');
+    } finally {
+      rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  });
 });
