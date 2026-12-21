@@ -13,11 +13,11 @@ const source = await readFile(join(root, '.client-build', 'index.cjs'), 'utf8');
 const wrapped = [
   `window.__ModuleLoader__.load({ id: ${JSON.stringify(pluginId)}, factory: (require) => {`,
   'var module = { exports: {} }; var exports = module.exports;',
-  source.replace(/\n?\/\/# sourceMappingURL=.*$/u, ''),
+  source.replace(/\r?\n?\/\/# sourceMappingURL=[^\r\n]*\r?\n?$/u, ''),
   'return module.exports; } });',
   '',
 ].join('\n');
 await mkdir(join(root, 'lib'), { recursive: true });
 await writeFile(join(root, 'lib', 'client.js'), wrapped);
 await rm(join(root, '.client-build'), { recursive: true, force: true });
-console.log(`built lib/client.js (${wrapped.length} bytes) as module "${pluginId}"`);
+console.log(`built lib/client.js (${Buffer.byteLength(wrapped, 'utf8')} bytes) as module "${pluginId}"`);

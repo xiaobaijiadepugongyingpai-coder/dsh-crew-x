@@ -695,6 +695,55 @@ export function deleteCustomTierDraft(
  * target row's normalized values while keeping every other saved row at its
  * persisted snapshot (uncommitted edits or other unsaved drafts stay local).
  */
+/**
+ * Merge a single row save onto the latest committed `custom_tiers[]` snapshot.
+ * Used inside the serialized save chain (H-19) so concurrent row saves never
+ * overwrite or resurrect each other from stale render-time draft snapshots.
+ */
+export function applyCustomTierUpsert(
+  committed: readonly CustomTierConfig[],
+  entry: CustomTierConfig,
+  previousId?: string | null,
+  copy: CustomTierValidationCopy = DEFAULT_VALIDATION_COPY,
+): { ok: true; payload: CustomTierConfig[] } | { ok: false; error: string } {
+  const norm = normalizeCustomTierSnapshot(entry);
+  const normLower = norm.id.toLowerCase();
+  const prevId = previousId ? clean(previousId) : null;
+  const list = (committed ?? []).map(normalizeCustomTierSnapshot);
+  const next: CustomTierConfig[] = [];
+  let replaced = false;
+
+  for (const existing of list) {
+    if (prevId !== null && existing.id === prevId) {
+      next.push(norm);
+      replaced = true;
+      continue;
+    }
+    if (existing.id.toLowerCase() === normLower) {
+      return { ok: false, error: copy.customTierIdDuplicate(norm.id) };
+    }
+    next.push(existing);
+  }
+
+  if (!replaced) next.push(norm);
+  if (next.length > MAX_CUSTOM_TIERS) {
+    return { ok: false, error: copy.customTierMaxExceeded(MAX_CUSTOM_TIERS) };
+  }
+  return { ok: true, payload: next };
+}
+
+/**
+ * Remove a single saved tier by id from the latest committed `custom_tiers[]`
+ * snapshot inside the serialized save chain (H-19).
+ */
+export function applyCustomTierDelete(
+  committed: readonly CustomTierConfig[],
+  targetId: string,
+): CustomTierConfig[] {
+  const id = clean(targetId);
+  return (committed ?? []).map(normalizeCustomTierSnapshot).filter((entry) => entry.id !== id);
+}
+
 export function buildCustomTiersSavePayload(
   rows: readonly CustomTierRowDraft[],
   targetRowKey: string,
@@ -721,26 +770,37 @@ export function markCustomTierDraftSaved(
   savedEntry: CustomTierConfig,
 ): CustomTierRowDraft[] {
   const snap = normalizeCustomTierSnapshot(savedEntry);
-  return rows.map((row) => (
-    row.rowKey === rowKey
-      ? {
-          ...row,
-          id: snap.id,
-          provider: snap.provider,
-          model: snap.model,
-          preset: snap.preset,
-          idLocked: true,
-          isNew: false,
-          savedSnapshot: snap,
-        }
-      : row
-  ));
+  const snapLower = snap.id.toLowerCase();
+  const out: CustomTierRowDraft[] = [];
+  for (const row of rows) {
+    if (row.rowKey === rowKey) {
+      out.push({
+        ...row,
+        id: snap.id,
+        provider: snap.provider,
+        model: snap.model,
+        preset: snap.preset,
+        idLocked: true,
+        isNew: false,
+        savedSnapshot: snap,
+      });
+      continue;
+    }
+    // Defense-in-depth against React scheduling where syncCustomTierDraftsWithConfig
+    // ran before markCustomTierDraftSaved and synthesized a second saved row for snap.id.
+    if (!row.isNew && row.savedSnapshot !== null && row.savedSnapshot.id.toLowerCase() === snapLower) {
+      continue;
+    }
+    out.push(row);
+  }
+  return out;
 }
 
 export function syncCustomTierDraftsWithConfig(
   currentDrafts: readonly CustomTierRowDraft[],
   savedCustomTiers: readonly CustomTierConfig[] | null | undefined,
   makeRowKey: () => string = createCustomTierRowKey,
+  pendingSavedByRowKey?: ReadonlyMap<string, string>,
 ): CustomTierRowDraft[] {
   const saved = (savedCustomTiers ?? []).map(normalizeCustomTierSnapshot);
   const savedById = new Map<string, CustomTierConfig>();
@@ -752,6 +812,24 @@ export function syncCustomTierDraftsWithConfig(
   const unsavedNewDrafts: CustomTierRowDraft[] = [];
 
   for (const draft of currentDrafts) {
+    const pendingTargetId = pendingSavedByRowKey?.get(draft.rowKey);
+    if (pendingTargetId !== undefined) {
+      const pendingMatch = savedById.get(pendingTargetId);
+      if (pendingMatch && !matchedSavedIds.has(pendingMatch.id)) {
+        matchedSavedIds.add(pendingMatch.id);
+        keptSavedDrafts.push({
+          ...draft,
+          id: pendingMatch.id,
+          provider: pendingMatch.provider,
+          model: pendingMatch.model,
+          preset: pendingMatch.preset,
+          idLocked: true,
+          isNew: false,
+          savedSnapshot: pendingMatch,
+        });
+        continue;
+      }
+    }
     if (draft.isNew || draft.savedSnapshot === null) {
       unsavedNewDrafts.push(draft);
       continue;
@@ -792,5 +870,34 @@ export function syncCustomTierDraftsWithConfig(
     });
   }
 
-  return [...keptSavedDrafts, ...unsavedNewDrafts];
+  const merged = [...keptSavedDrafts, ...unsavedNewDrafts];
+  // L-32: avoid replacing drafts state when every row is structurally unchanged.
+  if (merged.length === currentDrafts.length) {
+    let same = true;
+    for (let i = 0; i < merged.length; i += 1) {
+      const a = merged[i];
+      const b = currentDrafts[i];
+      const snapSame = (a.savedSnapshot === null && b.savedSnapshot === null)
+        || (a.savedSnapshot !== null && b.savedSnapshot !== null
+          && a.savedSnapshot.id === b.savedSnapshot.id
+          && a.savedSnapshot.provider === b.savedSnapshot.provider
+          && a.savedSnapshot.model === b.savedSnapshot.model
+          && a.savedSnapshot.preset === b.savedSnapshot.preset);
+      if (
+        a.rowKey !== b.rowKey
+        || a.id !== b.id
+        || a.provider !== b.provider
+        || a.model !== b.model
+        || a.preset !== b.preset
+        || a.idLocked !== b.idLocked
+        || a.isNew !== b.isNew
+        || !snapSame
+      ) {
+        same = false;
+        break;
+      }
+    }
+    if (same) return currentDrafts as CustomTierRowDraft[];
+  }
+  return merged;
 }

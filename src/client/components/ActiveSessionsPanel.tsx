@@ -7,6 +7,7 @@ export function ActiveSessionsPanel({
   copy,
   sessions,
   sessionsLoaded,
+  sessionsLoading = false,
   sessionsError,
   sessionCloseError,
   setSessionCloseError,
@@ -17,6 +18,7 @@ export function ActiveSessionsPanel({
   copy: Copy;
   sessions: PersistentSession[];
   sessionsLoaded: boolean;
+  sessionsLoading?: boolean;
   sessionsError: string;
   sessionCloseError: string;
   setSessionCloseError: (msg: string) => void;
@@ -30,8 +32,13 @@ export function ActiveSessionsPanel({
         <span style={{ fontWeight: 600, fontSize: 13 }}>{copy.sessionsTitle}</span>
         <span style={{ ...S.chip(sessions.length > 0) }}>{sessions.length}</span>
         <span style={{ flex: 1 }} />
-        <button type="button" style={{ ...S.btn, padding: '2px 9px', fontSize: 11.5 }} title={copy.sessionsRefresh}
-          onClick={() => { void refreshSessions(); }}>↻</button>
+        <button
+          type="button"
+          disabled={sessionsLoading}
+          style={{ ...S.btn, padding: '2px 9px', fontSize: 11.5, opacity: sessionsLoading ? 0.5 : 1, cursor: sessionsLoading ? 'not-allowed' : 'pointer' }}
+          title={copy.sessionsRefresh}
+          onClick={() => { void refreshSessions(); }}
+        >↻</button>
       </div>
       {sessionsError !== '' && (
         <div style={{ fontSize: 11.5, color: '#f85149' }}>{copy.sessionsLoadFailed(sessionsError)}</div>
@@ -49,6 +56,15 @@ export function ActiveSessionsPanel({
       ) : (
         <div style={{ overflowX: 'auto' }}>
           <table style={{ borderCollapse: 'collapse', width: '100%', tableLayout: 'fixed', minWidth: 720 }}>
+            <colgroup>
+              <col style={{ width: 92 }} />
+              <col style={{ width: 190 }} />
+              <col style={{ width: 170 }} />
+              <col style={{ width: 64 }} />
+              <col style={{ width: 82 }} />
+              <col style={{ width: 76 }} />
+              <col style={{ width: 126 }} />
+            </colgroup>
             <thead>
               <tr>
                 {[copy.sessionCol.id, copy.sessionCol.cwd, copy.sessionCol.tier, copy.sessionCol.turns,

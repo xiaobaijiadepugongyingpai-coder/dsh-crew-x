@@ -76,6 +76,7 @@ function rankOf(j: JobRecord | null | undefined): number {
  * A non-OK fetch must never reach this function.
  */
 export function reconcileGhosts(live: JobRecord[], ghosts: Record<string, GhostEntry>, now: number): Record<string, GhostEntry> {
+  const prev = ghosts ?? {};
   const next: Record<string, GhostEntry> = {};
   const terminal = new Set<string>();
   for (const j of live ?? []) {
@@ -83,11 +84,23 @@ export function reconcileGhosts(live: JobRecord[], ghosts: Record<string, GhostE
     if (j.status === 'running') next[j.id] = { job: j, lastSeenAt: now, misses: 0 };
     else terminal.add(j.id); // settled in the feed: the ghost (if any) is done
   }
-  for (const [id, g] of Object.entries(ghosts ?? {})) {
+  for (const [id, g] of Object.entries(prev)) {
     if (!g || !g.job) continue;
     if (next[id] || terminal.has(id)) continue; // still alive, or finished normally
     const lastSeenAt = Number.isFinite(g.lastSeenAt) ? g.lastSeenAt : now;
-    const misses = (Number.isFinite(g.misses) ? g.misses : 0) + 1;
+    const prevMisses = Number.isFinite(g.misses) ? g.misses : 0;
+    const misses = prevMisses + 1;
+    // M-42: once already marked orphaned with the same orphan metadata, preserve
+    // the exact entry reference so repeated polls with no real change do not churn
+    // state or rewrite localStorage.
+    if (
+      prevMisses >= ORPHAN_MISSES
+      && g.job.status === 'orphaned'
+      && g.job.orphan?.lastSeenAt === lastSeenAt
+    ) {
+      next[id] = g;
+      continue;
+    }
     const job = misses >= ORPHAN_MISSES
       ? {
           ...g.job,
@@ -103,6 +116,20 @@ export function reconcileGhosts(live: JobRecord[], ghosts: Record<string, GhostE
   }
   const ids = Object.keys(next).sort((a, b) => next[b].lastSeenAt - next[a].lastSeenAt);
   for (const id of ids.slice(GHOST_CAP)) delete next[id];
+
+  // Return prior object reference when the key set and every entry are identical.
+  const prevKeys = Object.keys(prev);
+  const nextKeys = Object.keys(next);
+  if (prevKeys.length === nextKeys.length) {
+    let identical = true;
+    for (const k of nextKeys) {
+      if (!(k in prev) || prev[k] !== next[k]) {
+        identical = false;
+        break;
+      }
+    }
+    if (identical) return prev;
+  }
   return next;
 }
 

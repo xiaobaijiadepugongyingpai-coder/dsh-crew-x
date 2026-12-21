@@ -7,6 +7,8 @@ export type TierPolicy = 'auto' | 'flash-only' | 'pro-only';
 export type HubTarget = 'auto' | 'desktop' | 'web';
 export type OnApprovalPolicy = 'abort' | 'wait' | 'deny';
 
+export type CommandSpec = string | string[];
+
 export interface CustomProvider {
   id: string;
   name?: string;
@@ -15,8 +17,8 @@ export interface CustomProvider {
   base_url?: string;
   api_key?: string;
   imagegen_model?: string;
-  vision_command?: string;
-  imagegen_command?: string;
+  vision_command?: CommandSpec;
+  imagegen_command?: CommandSpec;
 }
 
 export interface CustomTierConfig {
@@ -83,7 +85,7 @@ export interface WorkspaceLockHolder {
   jobId?: string;
   backend?: string;
   mode?: string;
-  startedAt?: string | number;
+  startedAt?: string | number | null;
   cwd?: string;
 }
 
@@ -91,8 +93,8 @@ export interface JobRecord {
   id: string;
   kind?: string;
   status: string;
-  startedAt?: string | number;
-  endedAt?: string | null;
+  startedAt?: string | number | null;
+  endedAt?: string | number | null;
   cwd?: string | null;
   tier?: string;
   effort?: string;
@@ -103,16 +105,16 @@ export interface JobRecord {
   profile?: string;
   origin?: string | null;
   originWriterAlive?: boolean;
-  originShardUpdatedAt?: string | number;
+  originShardUpdatedAt?: string | number | null;
   liveness?: string;
-  activityLastEventAt?: string | number;
-  currentTool?: string;
-  turn?: number;
-  step?: number;
-  toolCalls?: number;
+  activityLastEventAt?: string | number | null;
+  currentTool?: string | null;
+  turn?: number | null;
+  step?: number | null;
+  toolCalls?: number | null;
   tokens?: { input: number; output: number } | null;
   questions?: JobQuestion[];
-  pid?: number;
+  pid?: number | null;
   pgid?: number | null;
   persistent?: boolean;
   sessionId?: string | null;
@@ -123,16 +125,16 @@ export interface JobRecord {
 
 export interface PersistentSession {
   session_id: string;
-  cwd?: string;
-  provider?: string;
-  preset?: string;
-  tier?: string;
-  model?: string;
-  turns?: number;
-  status?: string;
-  last_active_iso?: string;
-  isolation?: string;
-  worktree_path?: string;
+  cwd?: string | null;
+  provider?: string | null;
+  preset?: string | null;
+  tier?: string | null;
+  model?: string | null;
+  turns?: number | null;
+  status?: string | null;
+  last_active_iso?: string | null;
+  isolation?: string | null;
+  worktree_path?: string | null;
   degraded_from?: string | null;
 }
 
@@ -140,6 +142,9 @@ export interface AgyPermissionsStatus {
   mode?: string;
   allowSafe?: boolean;
   allowDispatch?: boolean;
+  rules?: string[];
+  legacyRules?: string[];
+  migrationPending?: boolean;
 }
 
 export interface AgyStatus {

@@ -13,8 +13,10 @@ import {
   type TierProbeState,
 } from '../tier-binding-view';
 import { CustomSelect, type SelectOption } from './CustomSelect';
-import { CustomTiersSection } from './CustomTiersSection';
+import { CustomTiersSection, type CustomTiersPayloadBuilder } from './CustomTiersSection';
 import { CardBlock } from './SettingsPrimitives';
+
+const EMPTY_CUSTOM_TIERS: CustomTierConfig[] = [];
 
 export function DispatchCard({
   copy,
@@ -56,7 +58,7 @@ export function DispatchCard({
   cancelTierCustomModel: (id?: number) => void;
   runTierProbe: (tier: TierName) => void;
   saveCustomTiers: (
-    nextCustomTiers: CustomTierConfig[],
+    buildPayload: CustomTiersPayloadBuilder,
   ) => Promise<{ ok: true; config?: CrewConfig } | { ok: false; error: string }>;
   runCustomTierProbe: (rowKey: string, binding: { provider: string; model: string }) => void;
   clearCustomTierProbe: (rowKey: string) => void;
@@ -193,12 +195,13 @@ export function DispatchCard({
                       <span style={S.fieldLabel}>{copy.providerLabel}</span>
                       <CustomSelect value={rawProvider} onChange={(v) => onTierProviderChange(tier, v)} options={provOpts} />
                     </label>
-                    <label style={S.field}>
-                      <span style={S.fieldLabel}>{copy.modelLabel}</span>
+                    <div style={S.field}>
+                      <label htmlFor={`tier-model-${tier}`} style={S.fieldLabel}>{copy.modelLabel}</label>
                       <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
                         {editingModel && tierModelInput ? (
                           <>
                             <input
+                              id={`tier-model-${tier}`}
                               autoFocus
                               style={{ ...S.input, width: '100%', boxSizing: 'border-box' as const, ...S.mono }}
                               value={tierModelInput.value}
@@ -219,8 +222,10 @@ export function DispatchCard({
                               onMouseDown={(e) => e.preventDefault()}
                               onClick={() => cancelTierCustomModel(tierModelInput.id)}>×</button>
                           </>
+                        ) : modelOpts.length === 0 ? (
+                          <div style={{ ...S.input, flex: 1, opacity: 0.55 }}>{copy.noModelsOption}</div>
                         ) : (
-                          <CustomSelect value={rawModel} onChange={(v) => onTierModelChange(tier, v)} options={modelOpts} />
+                          <CustomSelect id={`tier-model-${tier}`} value={rawModel} onChange={(v) => onTierModelChange(tier, v)} options={modelOpts} />
                         )}
                         {!editingModel && (
                           <button type="button" title={copy.customModelTip}
@@ -232,7 +237,7 @@ export function DispatchCard({
                             }}>✎</button>
                         )}
                       </div>
-                    </label>
+                    </div>
                   </div>
                   {matchedProv && (!matchedProv.models || matchedProv.models.length === 0) && (
                     <div style={{ fontSize: 11.5, opacity: 0.55 }}>
@@ -259,7 +264,7 @@ export function DispatchCard({
           </div>
           <CustomTiersSection
             copy={copy}
-            customTiers={config.custom_tiers ?? []}
+            customTiers={config.custom_tiers ?? EMPTY_CUSTOM_TIERS}
             presetOptions={presetOptions}
             providerCatalog={providerCatalog}
             tierProbe={tierProbe}

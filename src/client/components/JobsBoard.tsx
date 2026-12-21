@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { Copy } from '../copy';
 import {
@@ -35,10 +35,36 @@ export function JobsBoard({
   killGhostProc: (id: string) => Promise<void>;
 }) {
   const [hoverTask, setHoverTask] = useState<{ id: string; text: string; right: number; top: number; bottom: number; flip: boolean } | null>(null);
+  const hoverCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const cancelHoverClose = useCallback(() => {
+    if (hoverCloseTimerRef.current !== null) {
+      clearTimeout(hoverCloseTimerRef.current);
+      hoverCloseTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleHoverClose = useCallback(() => {
+    cancelHoverClose();
+    hoverCloseTimerRef.current = setTimeout(() => {
+      hoverCloseTimerRef.current = null;
+      setHoverTask(null);
+    }, 120);
+  }, [cancelHoverClose]);
+
+  useEffect(() => () => { cancelHoverClose(); }, [cancelHoverClose]);
 
   const rows = jobsLoaded ? displayJobs(jobs, ghosts) : [];
   const groups = groupJobs(rows);
   const locks = workspaceLocks(rows);
+
+  // L-31: clear hover tooltip if the hovered row disappears on a poll refresh.
+  useEffect(() => {
+    if (hoverTask && !rows.some((r) => r.id === hoverTask.id)) {
+      cancelHoverClose();
+      setHoverTask(null);
+    }
+  }, [hoverTask, rows, cancelHoverClose]);
 
   /** One job row: status (with orphan/stall labeling), progress, tokens and a
    * single-line task cell (WPC13). A persistent turn also carries its
@@ -67,22 +93,28 @@ export function JobsBoard({
             )}
           </div>
         </td>
-        <td style={{ ...S.tight, ...S.mono }} title={copy.progressTip(elapsed(job.startedAt, job.endedAt), job.turn, job.step, job.toolCalls ?? '-')}>{elapsed(job.startedAt, job.endedAt)} {job.turn}.{job.step} {job.toolCalls ?? '-'}t</td>
+        <td style={{ ...S.tight, ...S.mono }} title={copy.progressTip(elapsed(job.startedAt, job.endedAt), job.turn ?? '-', job.step ?? '-', job.toolCalls ?? '-')}>{elapsed(job.startedAt, job.endedAt)} {job.turn ?? '-'}.{job.step ?? '-'} {job.toolCalls ?? '-'}t</td>
         <td style={{ ...S.tight, ...S.mono }}>{job.tokens ? `${ktok(job.tokens.input)}/${ktok(job.tokens.output)}` : '-'}</td>
         <td
           style={{ ...S.cell, position: 'relative' }}
           onMouseEnter={(e) => {
+            cancelHoverClose();
+            const text = job.task ?? '';
+            if (text.trim() === '') {
+              setHoverTask(null);
+              return;
+            }
             const rect = e.currentTarget.getBoundingClientRect();
             setHoverTask({
               id: job.id,
-              text: job.task ?? '',
+              text,
               right: Math.max(8, window.innerWidth - rect.right),
               top: rect.bottom + 4,
               bottom: window.innerHeight - rect.top + 4,
               flip: rect.top < 240,
             });
           }}
-          onMouseLeave={() => setHoverTask(null)}
+          onMouseLeave={scheduleHoverClose}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
             {sessionTag !== '' && (
@@ -143,16 +175,21 @@ export function JobsBoard({
         </div>
       )}
       {hoverTask && createPortal(
-        <div style={{
-          position: 'fixed', right: hoverTask.right, zIndex: 9999,
-          ...(hoverTask.flip ? { top: hoverTask.top } : { bottom: hoverTask.bottom }),
-          minWidth: 260, maxWidth: 420, maxHeight: 180, overflowY: 'auto',
-          padding: '8px 12px', borderRadius: 8,
-          border: '1px solid rgba(128,128,128,0.35)',
-          background: 'Canvas', color: 'CanvasText',
-          boxShadow: '0 8px 28px rgba(0,0,0,0.22)',
-          whiteSpace: 'pre-wrap', fontSize: 12, lineHeight: 1.5,
-        }}>{hoverTask.text}</div>,
+        <div
+          onMouseEnter={cancelHoverClose}
+          onMouseLeave={scheduleHoverClose}
+          style={{
+            position: 'fixed', right: hoverTask.right, zIndex: 9999,
+            ...(hoverTask.flip ? { top: hoverTask.top } : { bottom: hoverTask.bottom }),
+            minWidth: 260, maxWidth: 'min(420px, calc(100vw - 16px))', maxHeight: 180, overflowY: 'auto',
+            overflowWrap: 'anywhere',
+            padding: '8px 12px', borderRadius: 8,
+            border: '1px solid rgba(128,128,128,0.35)',
+            background: 'Canvas', color: 'CanvasText',
+            boxShadow: '0 8px 28px rgba(0,0,0,0.22)',
+            whiteSpace: 'pre-wrap', fontSize: 12, lineHeight: 1.5,
+          }}
+        >{hoverTask.text}</div>,
         document.body,
       )}
     </>

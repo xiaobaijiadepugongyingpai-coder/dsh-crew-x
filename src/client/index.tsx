@@ -1,11 +1,13 @@
 // Browser half of dsh-crew: integrations (install/update/restore),
 // global worker configuration, and the live jobs table.
-// Talks only to the plugin's own loopback routes.
+// Talks only to the plugin's own loopback routes via relative API paths.
 
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 
 import { agyInitialPermissionSelection } from './agy-permissions-view';
+import { extractErrorStatus, isAuthStatus, readJsonResponse } from './client-helpers';
 import { ActiveSessionsPanel } from './components/ActiveSessionsPanel';
+import type { CustomTiersPayloadBuilder } from './components/CustomTiersSection';
 import { DispatchCard } from './components/DispatchCard';
 import { IntegrationsSection } from './components/IntegrationsSection';
 import { JobsBoard } from './components/JobsBoard';
@@ -35,7 +37,6 @@ import {
 import {
   errorMessage,
   type CrewConfig,
-  type CustomTierConfig,
   type DshClientContext,
   type InstallStatus,
   type JobRecord,
@@ -44,7 +45,29 @@ import {
 
 export const inject = ['slots', 'locale'];
 
-function WorkersPanel({ ctx }: { ctx: DshClientContext }) {
+interface BadgeBridge {
+  onPanelMount: () => () => void;
+  reportRunningCount: (n: number) => void;
+}
+
+function isBindingInCommittedConfig(
+  probeKey: string,
+  binding: { provider: string; model: string },
+  committed: CrewConfig | null,
+): boolean {
+  if (!committed) return false;
+  if (probeKey === 'flash' || probeKey === 'pro') {
+    const eff = resolveEffectiveBinding(probeKey, committed);
+    return eff.provider === binding.provider && eff.model === binding.model;
+  }
+  const targetProvider = binding.provider.trim();
+  const targetModel = binding.model.trim();
+  return (committed.custom_tiers ?? []).some(
+    (t) => t.provider.trim() === targetProvider && t.model.trim() === targetModel,
+  );
+}
+
+function WorkersPanel({ ctx, badgeBridge }: { ctx: DshClientContext; badgeBridge?: BadgeBridge }) {
   const locale = useSyncExternalStore(
     (notify: () => void) => ctx.on('locale/change', notify),
     () => ctx.locale.getLocale().active,
@@ -52,8 +75,20 @@ function WorkersPanel({ ctx }: { ctx: DshClientContext }) {
   );
   const copy = COPY[locale === 'zh' ? 'zh' : 'en'];
 
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    const detachBadge = badgeBridge?.onPanelMount();
+    return () => {
+      mountedRef.current = false;
+      detachBadge?.();
+    };
+  }, [badgeBridge]);
+
   const [jobs, setJobs] = useState<JobRecord[]>([]); // live snapshot from /jobs
   const [ghosts, setGhosts] = useState<Record<string, GhostEntry>>(() => readGhosts());
+  const ghostsRef = useRef<Record<string, GhostEntry>>(ghosts);
+  const lastWrittenGhostsRef = useRef<Record<string, GhostEntry>>(ghosts);
 
   // WPC14: proc-alive probe results for pid-carrying ghost tombstones, keyed
   // by job id. alive: null = probe failed / hub unreachable - it must never
@@ -66,16 +101,39 @@ function WorkersPanel({ ctx }: { ctx: DshClientContext }) {
   // (GET /sessions) rides the existing 3s jobs tick instead of a second timer.
   const [sessions, setSessions] = useState<PersistentSession[]>([]);
   const [sessionsLoaded, setSessionsLoaded] = useState(false);
+  const [sessionsLoading, setSessionsLoading] = useState(false);
   const [sessionsError, setSessionsError] = useState('');
   // Close failures live apart from sessionsError: the 3s poll clears that one on
   // every OK snapshot, which would silently erase a refused close.
   const [sessionCloseError, setSessionCloseError] = useState('');
   const sessionsSeqRef = useRef(0); // monotonic guard against out-of-order GETs
+  const sessionsAbortRef = useRef<AbortController | null>(null);
   const [closingSessions, setClosingSessions] = useState<Record<string, boolean>>({});
 
   const [jobsLoaded, setJobsLoaded] = useState(false); // first OK snapshot arrived
+  const jobsSeqRef = useRef(0);
+  const jobsAbortRef = useRef<AbortController | null>(null);
+
   const [status, setStatus] = useState<InstallStatus | null>(null);
+  const statusRef = useRef<InstallStatus | null>(null);
+  const [presetsLoaded, setPresetsLoaded] = useState(false);
+  const presetsLoadedRef = useRef(false);
   const [presetRoster, setPresetRoster] = useState<{ defaultId?: string; presets: Array<{ id: string; name?: string; trust?: string }> }>({ presets: [] });
+  const [loadAuthError, setLoadAuthError] = useState(false);
+  const [loadErrors, setLoadErrors] = useState<string[]>([]);
+  const loadErrorMapRef = useRef<Record<string, { message: string; auth: boolean }>>({});
+
+  const syncLoadErrors = useCallback(() => {
+    if (!mountedRef.current) return;
+    const entries = Object.entries(loadErrorMapRef.current);
+    setLoadAuthError(entries.some(([, info]) => info.auth));
+    setLoadErrors(entries.map(([name, info]) => `${name} (${info.message})`));
+  }, []);
+
+  useEffect(() => { statusRef.current = status; }, [status]);
+  useEffect(() => { presetsLoadedRef.current = presetsLoaded; }, [presetsLoaded]);
+  useEffect(() => { ghostsRef.current = ghosts; }, [ghosts]);
+
   // Labels are built at render, not at fetch, so they follow a locale switch.
   // A shipped preset's file carries its Chinese name only; the host localizes
   // it by id, and only for trust "system" so a user preset that happens to
@@ -87,7 +145,30 @@ function WorkersPanel({ ctx }: { ctx: DshClientContext }) {
       label: (x.trust === 'system' && copy.builtInPresetNames[x.id]) || x.name || x.id,
     })),
   ], [presetRoster, copy]);
-  const [notice, setNotice] = useState('');
+
+  const [notice, setNoticeRaw] = useState('');
+  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clearNoticeTimer = useCallback(() => {
+    if (noticeTimerRef.current !== null) {
+      clearTimeout(noticeTimerRef.current);
+      noticeTimerRef.current = null;
+    }
+  }, []);
+  const setNotice = useCallback((msg: string) => {
+    clearNoticeTimer();
+    setNoticeRaw(msg);
+  }, [clearNoticeTimer]);
+  const showNotice = useCallback((msg: string, autoClearMs?: number) => {
+    clearNoticeTimer();
+    setNoticeRaw(msg);
+    if (autoClearMs && autoClearMs > 0) {
+      noticeTimerRef.current = setTimeout(() => {
+        noticeTimerRef.current = null;
+        setNoticeRaw('');
+      }, autoClearMs);
+    }
+  }, [clearNoticeTimer]);
+
   const [busy, setBusy] = useState(false);
   const [providerCatalog, setProviderCatalog] = useState<ProviderCatalogEntry[]>([]);
   const [providersLoading, setProvidersLoading] = useState(false);
@@ -108,25 +189,19 @@ function WorkersPanel({ ctx }: { ctx: DshClientContext }) {
   const agyPermInitRef = useRef(false);
   const [agyCopyState, setAgyCopyState] = useState<string | null>(null);
   const agyCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  // Deliberately no default dispatch-target select here: CLI backends stay
-  // opt-in per call via the worker argument. Re-adding a default would
-  // silently re-route every unqualified dispatch to a CLI backend.
 
   /**
-   * The panel is served from disk on every load, but the hub's routes are
-   * registered at instance boot — after an upgrade the new UI can call a route
-   * the running instance does not have yet, which answers 404/405 with an empty
-   * body. Report that as "restart DSH" instead of a JSON parse error.
+   * Security Contract (I-07): ALL browser requests MUST stay on relative
+   * `/_dsh/dsh-crew/*` paths with `credentials: 'same-origin'` (never call
+   * `hubUrl` directly). In DSH Desktop 0.3, the `dsh-app://app` protocol bridge
+   * (`forwardWebRequest`) strips `Origin`/`Host`/`Cookie` and forwards to the
+   * loopback host with the Desktop session cookie, so the hub's loopback guard
+   * succeeds without whitelisting `dsh-app://app`.
    */
-  const readJson = useCallback(async <T,>(res: Response, path: string): Promise<T> => {
-    const text = await res.text();
-    if (text === '') {
-      throw new Error(res.status === 404 || res.status === 405
-        ? `${copy.staleHub}（${path} → HTTP ${res.status}）`
-        : copy.emptyResponse(path, res.status));
-    }
-    try { return JSON.parse(text) as T; } catch { throw new Error(copy.badJson(path, text.slice(0, 160))); }
-  }, [copy]);
+  const readJson = useCallback(
+    async <T,>(res: Response, path: string): Promise<T> => (await readJsonResponse<T>(res, path, copy)).data,
+    [copy],
+  );
 
   /** Every request carries the active locale: the panel is the authority on it
    * (DSH's setting may be unset), and the hub localizes its own strings from it. */
@@ -147,21 +222,65 @@ function WorkersPanel({ ctx }: { ctx: DshClientContext }) {
     ...(signal ? { signal } : {}),
   }), path), [readJson, withLang, locale]);
 
-  const cfg = useCrewConfig({ copy, post, setNotice });
-  const { config, setConfig, setHubUrl, configSaveChainRef, applyPatch } = cfg;
+  const cfg = useCrewConfig({ copy, post, setNotice, showNotice });
+  const {
+    config,
+    setConfig,
+    setCommittedConfig,
+    committedConfigRef,
+    patchSeqRef,
+    fieldSeqRef,
+    inFlightSeqsRef,
+    failedFieldErrorsRef,
+    getFieldSaveError,
+    getPendingFieldSeqs,
+    getFailedFieldErrorForSeqs,
+    rollbackFields,
+    setHubUrl,
+    configSaveChainRef,
+    applyPatch,
+  } = cfg;
+  const configRef = useRef<CrewConfig | null>(config);
+  useEffect(() => { configRef.current = config; }, [config]);
 
-  // Orphan-ghost lifecycle (WPC10): every OK /jobs snapshot reconciles with
-  // the persistent ghost registry, so a running job that disappears without
-  // reaching a terminal state is rendered as orphaned instead of vanishing.
-  useEffect(() => { writeGhosts(ghosts); }, [ghosts]);
+  // Orphan-ghost lifecycle (WPC10): persist only when ghosts actually changed.
+  useEffect(() => {
+    if (ghosts === lastWrittenGhostsRef.current) return;
+    lastWrittenGhostsRef.current = ghosts;
+    writeGhosts(ghosts);
+  }, [ghosts]);
+
   const mergeJobs = useCallback((fresh: JobRecord[]) => {
     setJobs(fresh);
     setJobsLoaded(true);
     setGhosts((g) => reconcileGhosts(fresh, g, Date.now()));
-  }, []);
+    const running = fresh.filter((j) => j.status === 'running' && j.originWriterAlive !== false).length;
+    badgeBridge?.reportRunningCount(running);
+  }, [badgeBridge]);
+
   const dismissGhost = useCallback((id: string) => {
-    setGhosts((g) => { const n = { ...g }; delete n[id]; return n; });
+    setGhosts((g) => {
+      if (!(id in g)) return g;
+      const n = { ...g };
+      delete n[id];
+      return n;
+    });
+    // L-29: clean up stale probe and throttle entries when dismissing a ghost.
+    delete procProbeAt.current[id];
+    setProcProbe((s) => {
+      if (!(id in s)) return s;
+      const n = { ...s };
+      delete n[id];
+      return n;
+    });
+    setKilling((s) => {
+      if (!(id in s)) return s;
+      const n = { ...s };
+      delete n[id];
+      return n;
+    });
   }, []);
+
   const probeOne = useCallback(async (id: string, pid: number) => {
     let alive: boolean | null = null;
     try {
@@ -169,24 +288,25 @@ function WorkersPanel({ ctx }: { ctx: DshClientContext }) {
       const body = await res.json().catch(() => null) as { ok?: boolean; alive?: boolean } | null;
       alive = res.ok && body?.ok !== false && typeof body?.alive === 'boolean' ? body.alive : null;
     } catch { alive = null; } // hub unreachable / restarting: hide the badge
+    if (!mountedRef.current || !(id in ghostsRef.current)) return;
     setProcProbe((s) => ({ ...s, [id]: { at: Date.now(), alive } }));
   }, [withLang]);
 
   // Batch probe of pid-carrying ghost tombstones, throttled per ghost id
-  // (dueProcProbes) so the 3s refresh loop never turns into a probe storm.
+  // (dueProcProbes). Reads ghostsRef so the 5s interval is not reset every 3s (M-42).
   useEffect(() => {
     const run = () => {
-      const targets = dueProcProbes(ghosts, procProbeAt.current, Date.now());
+      const targets = dueProcProbes(ghostsRef.current, procProbeAt.current, Date.now());
       for (const t of targets) procProbeAt.current[t.id] = Date.now();
       if (targets.length > 0) void Promise.all(targets.map((t) => probeOne(t.id, t.pid)));
     };
     run();
     const timer = setInterval(run, 5000);
     return () => clearInterval(timer);
-  }, [ghosts, probeOne]);
+  }, [probeOne]);
 
   const killGhostProc = useCallback(async (id: string) => {
-    const g = ghosts[id];
+    const g = ghostsRef.current[id];
     const p = g?.job ? ghostPidOf(g.job) : null;
     if (!p) return;
     setKilling((s) => ({ ...s, [id]: true }));
@@ -197,52 +317,175 @@ function WorkersPanel({ ctx }: { ctx: DshClientContext }) {
         body: JSON.stringify({ pid: p.pid, ...(p.pgid === null ? {} : { pgid: p.pgid }), lang: locale === 'zh' ? 'zh' : 'en' }),
         credentials: 'same-origin',
       });
-      const body = await res.json().catch(() => null) as { ok?: boolean; signal?: string; alreadyGone?: boolean; error?: string } | null;
+      const body = await res.json().catch(() => null) as {
+        ok?: boolean;
+        signal?: string;
+        alreadyGone?: boolean;
+        code?: string;
+        error?: string;
+        message?: string;
+      } | null;
+      if (!mountedRef.current) return;
+      const stillTracked = id in ghostsRef.current;
       if (res.ok && body?.ok !== false && typeof body?.signal === 'string') {
-        setNotice(body.alreadyGone ? copy.procKillAlreadyGone : copy.procKillDone);
-        // Server confirmed the kill: drop the badge immediately, then re-probe
-        // so the row shows the real state (refusal paths keep the badge).
-        setProcProbe((s) => ({ ...s, [id]: { at: Date.now(), alive: false } }));
-        void probeOne(id, p.pid);
+        showNotice(body.alreadyGone ? copy.procKillAlreadyGone : copy.procKillDone);
+        if (stillTracked) {
+          setProcProbe((s) => ({ ...s, [id]: { at: Date.now(), alive: false } }));
+          void probeOne(id, p.pid);
+        }
+      } else if (res.status === 403 && body?.code === 'no-such-process') {
+        // L-29: target already exited before kill verification.
+        showNotice(copy.procKillAlreadyGone);
+        if (stillTracked) {
+          setProcProbe((s) => ({ ...s, [id]: { at: Date.now(), alive: false } }));
+        }
       } else {
-        setNotice(String(body?.error ?? `HTTP ${res.status}`));
-        setProcProbe((s) => ({ ...s, [id]: { at: Date.now(), alive: true } }));
-      }
-    } catch (e) {
-      setNotice(errorMessage(e));
-    } finally {
-      setKilling((s) => ({ ...s, [id]: false }));
-    }
-  }, [ghosts, withLang, probeOne, copy, locale]);
-
-  const refreshAll = useCallback(async () => {
-    try {
-      const [j, s, c, pr] = await Promise.all([
-        get<{ ok?: boolean; jobs?: JobRecord[] }>('/jobs'),
-        get<{ ok?: boolean; status?: InstallStatus }>('/install/status'),
-        get<{ ok?: boolean; config?: CrewConfig; hubUrl?: string }>('/config'),
-        get<{ ok?: boolean; defaultId?: string; presets?: Array<{ id: string; name?: string; trust?: string }> }>('/presets'),
-      ]);
-      if (j.ok) mergeJobs(j.jobs ?? []);
-      if (s.ok && s.status) {
-        setStatus(s.status);
-        if (!agyPermInitRef.current && s.status.agy) {
-          agyPermInitRef.current = true;
-          const init = agyInitialPermissionSelection(s.status.agy);
-          setAgyAllowSafe(init.allowSafe);
-          setAgyAllowDispatch(init.allowDispatch);
+        // L-29: on 401/500/other errors, report error instead of falsely asserting alive: true.
+        const detail = body?.error ?? body?.message ?? `HTTP ${res.status}`;
+        showNotice(String(detail));
+        if (stillTracked) {
+          setProcProbe((s) => ({ ...s, [id]: { at: Date.now(), alive: null } }));
         }
       }
-      if (c.ok) {
-        const loadedConfig = c.config;
-        if (loadedConfig) setConfig((prev) => prev ?? loadedConfig);
-        // Hub GET /config returns { ok, config, hubUrl }; use it instead of
-        // the browser origin so DSH Desktop never shows dsh-app://app.
-        setHubUrl(typeof c.hubUrl === 'string' && c.hubUrl.trim() !== '' ? c.hubUrl.trim() : null);
+    } catch (e) {
+      if (!mountedRef.current) return;
+      showNotice(errorMessage(e));
+      if (id in ghostsRef.current) {
+        setProcProbe((s) => ({ ...s, [id]: { at: Date.now(), alive: null } }));
       }
-      if (pr.ok) setPresetRoster({ defaultId: pr.defaultId, presets: pr.presets ?? [] });
-    } catch { /* instance restarting */ }
-  }, [get, mergeJobs, setConfig, setHubUrl]);
+    } finally {
+      if (mountedRef.current) {
+        setKilling((s) => {
+          if (!(id in ghostsRef.current)) {
+            if (!(id in s)) return s;
+            const n = { ...s };
+            delete n[id];
+            return n;
+          }
+          return { ...s, [id]: false };
+        });
+      }
+    }
+  }, [withLang, probeOne, copy, locale, showNotice]);
+
+  // M-42: monotonic sequence + AbortController for /jobs polling.
+  const pollJobs = useCallback(async () => {
+    const seq = ++jobsSeqRef.current;
+    jobsAbortRef.current?.abort();
+    const controller = new AbortController();
+    jobsAbortRef.current = controller;
+    try {
+      const j = await get<{ ok?: boolean; jobs?: JobRecord[]; error?: string }>('/jobs', controller.signal);
+      if (jobsSeqRef.current !== seq || controller.signal.aborted) return { ok: true as const };
+      if (j.ok) {
+        mergeJobs(j.jobs ?? []);
+        if ('/jobs' in loadErrorMapRef.current) {
+          delete loadErrorMapRef.current['/jobs'];
+          syncLoadErrors();
+        }
+        return { ok: true as const };
+      }
+      return { ok: false as const, error: String(j.error ?? 'jobs failed') };
+    } catch (e) {
+      if (jobsSeqRef.current !== seq || controller.signal.aborted) return { ok: true as const };
+      return { ok: false as const, error: errorMessage(e), status: extractErrorStatus(e) };
+    } finally {
+      if (jobsAbortRef.current === controller) {
+        jobsAbortRef.current = null;
+      }
+    }
+  }, [get, mergeJobs, syncLoadErrors]);
+
+  // H-18: independent per-endpoint fetches via Promise.allSettled with explicit
+  // error/auth reporting and automatic retry on subsequent polls when null.
+  const refreshAll = useCallback(async (onlyMissing = false) => {
+    const needStatus = !onlyMissing || statusRef.current === null;
+    const needConfig = !onlyMissing || committedConfigRef.current === null;
+    const needPresets = !onlyMissing || !presetsLoadedRef.current;
+
+    const tasks: Array<{ name: string; run: Promise<void> }> = [];
+    if (!onlyMissing) {
+      tasks.push({
+        name: '/jobs',
+        run: pollJobs().then((r) => {
+          if (!r.ok) {
+            const err = new Error(r.error);
+            if ('status' in r && r.status !== undefined) {
+              throw Object.assign(err, { status: r.status });
+            }
+            throw err;
+          }
+        }),
+      });
+    }
+    if (needStatus) {
+      tasks.push({
+        name: '/install/status',
+        run: get<{ ok?: boolean; status?: InstallStatus; error?: string }>('/install/status').then((s) => {
+          if (s.ok && s.status) {
+            setStatus(s.status);
+            statusRef.current = s.status;
+            if (!agyPermInitRef.current && s.status.agy) {
+              agyPermInitRef.current = true;
+              const init = agyInitialPermissionSelection(s.status.agy);
+              setAgyAllowSafe(init.allowSafe);
+              setAgyAllowDispatch(init.allowDispatch);
+            }
+          } else if (!s.ok) {
+            throw new Error(String(s.error ?? 'status failed'));
+          }
+        }),
+      });
+    }
+    if (needConfig) {
+      tasks.push({
+        name: '/config',
+        run: get<{ ok?: boolean; config?: CrewConfig; hubUrl?: string; error?: string }>('/config').then((c) => {
+          if (c.ok) {
+            if (c.config && (!committedConfigRef.current || inFlightSeqsRef.current.size === 0)) {
+              setCommittedConfig(c.config);
+            }
+            // Hub GET /config returns { ok, config, hubUrl }; use it instead of
+            // the browser origin so DSH Desktop never shows dsh-app://app.
+            setHubUrl(typeof c.hubUrl === 'string' && c.hubUrl.trim() !== '' ? c.hubUrl.trim() : null);
+          } else {
+            throw new Error(String(c.error ?? 'config failed'));
+          }
+        }),
+      });
+    }
+    if (needPresets) {
+      tasks.push({
+        name: '/presets',
+        run: get<{ ok?: boolean; defaultId?: string; presets?: Array<{ id: string; name?: string; trust?: string }>; error?: string }>('/presets').then((pr) => {
+          if (pr.ok) {
+            setPresetRoster({ defaultId: pr.defaultId, presets: pr.presets ?? [] });
+            setPresetsLoaded(true);
+            presetsLoadedRef.current = true;
+          } else {
+            throw new Error(String(pr.error ?? 'presets failed'));
+          }
+        }),
+      });
+    }
+    if (tasks.length === 0) return;
+
+    const results = await Promise.allSettled(tasks.map((t) => t.run));
+    if (!mountedRef.current) return;
+    results.forEach((res, i) => {
+      const name = tasks[i].name;
+      if (res.status === 'rejected') {
+        const st = extractErrorStatus(res.reason);
+        loadErrorMapRef.current[name] = {
+          message: errorMessage(res.reason),
+          auth: isAuthStatus(st),
+        };
+      } else {
+        delete loadErrorMapRef.current[name];
+      }
+    });
+    syncLoadErrors();
+  }, [get, pollJobs, committedConfigRef, inFlightSeqsRef, setCommittedConfig, setHubUrl, syncLoadErrors]);
 
   /**
    * Persistent-session pool (Batch 4). Never throws: an instance running an
@@ -251,9 +494,13 @@ function WorkersPanel({ ctx }: { ctx: DshClientContext }) {
    */
   const refreshSessions = useCallback(async () => {
     const seq = ++sessionsSeqRef.current;
+    sessionsAbortRef.current?.abort();
+    const controller = new AbortController();
+    sessionsAbortRef.current = controller;
+    setSessionsLoading(true);
     try {
-      const r = await get<{ ok?: boolean; sessions?: PersistentSession[]; error?: string }>('/sessions');
-      if (sessionsSeqRef.current !== seq) return; // a newer request already won
+      const r = await get<{ ok?: boolean; sessions?: PersistentSession[]; error?: string }>('/sessions', controller.signal);
+      if (sessionsSeqRef.current !== seq || controller.signal.aborted) return;
       if (r?.ok) {
         setSessions(Array.isArray(r.sessions) ? r.sessions : []);
         setSessionsError('');
@@ -261,10 +508,16 @@ function WorkersPanel({ ctx }: { ctx: DshClientContext }) {
         setSessionsError(String(r?.error ?? 'unknown error'));
       }
     } catch (e) {
-      if (sessionsSeqRef.current !== seq) return;
+      if (sessionsSeqRef.current !== seq || controller.signal.aborted) return;
       setSessionsError(errorMessage(e));
     } finally {
-      if (sessionsSeqRef.current === seq) setSessionsLoaded(true);
+      if (sessionsAbortRef.current === controller) {
+        sessionsAbortRef.current = null;
+      }
+      if (sessionsSeqRef.current === seq) {
+        setSessionsLoaded(true);
+        setSessionsLoading(false);
+      }
     }
   }, [get]);
 
@@ -281,8 +534,7 @@ function WorkersPanel({ ctx }: { ctx: DshClientContext }) {
       const r = await post<{ ok?: boolean; closed?: boolean; error?: string }>(`/sessions/${encodeURIComponent(sessionId)}/close`, { reason: 'panel-close' });
       const outcome = closeOutcomeOf(r, 'unknown error');
       if (outcome.closed) {
-        setNotice(copy.sessionCloseDone(sessionId));
-        setTimeout(() => setNotice(''), 1800);
+        showNotice(copy.sessionCloseDone(sessionId), 1800);
         await refreshSessions();
       } else {
         fail(outcome.error);
@@ -292,7 +544,7 @@ function WorkersPanel({ ctx }: { ctx: DshClientContext }) {
     } finally {
       setClosingSessions((s) => ({ ...s, [sessionId]: false }));
     }
-  }, [post, refreshSessions, copy]);
+  }, [post, refreshSessions, copy, showNotice]);
 
   const refreshProviders = useCallback(async () => {
     const seq = ++providersSeqRef.current;
@@ -303,14 +555,14 @@ function WorkersPanel({ ctx }: { ctx: DshClientContext }) {
     setProvidersError('');
     try {
       const r = await get<{ ok?: boolean; providers?: ProviderCatalogEntry[]; error?: string }>('/providers', controller.signal);
-      if (providersSeqRef.current !== seq) return;
+      if (providersSeqRef.current !== seq || controller.signal.aborted) return;
       if (r.ok) {
         setProviderCatalog(Array.isArray(r.providers) ? r.providers : []);
       } else {
         setProvidersError(String(r.error ?? 'unknown error'));
       }
     } catch (e) {
-      if (providersSeqRef.current !== seq) return;
+      if (providersSeqRef.current !== seq || controller.signal.aborted) return;
       setProvidersError(errorMessage(e));
     } finally {
       if (providersAbortRef.current === controller) {
@@ -323,21 +575,43 @@ function WorkersPanel({ ctx }: { ctx: DshClientContext }) {
   }, [get]);
 
   useEffect(() => {
-    void refreshAll();
+    void refreshAll(false);
     void refreshProviders();
     void refreshSessions();
-    // One shared tick: the jobs feed and the persistent-session pool refresh
-    // together, so the panel never runs two independent polling timers.
-    const timer = setInterval(() => {
-      void get<{ ok?: boolean; jobs?: JobRecord[] }>('/jobs').then((j) => { if (j.ok) mergeJobs(j.jobs ?? []); }).catch(() => {});
+    const tick = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      void pollJobs();
       void refreshSessions();
-    }, 3000);
+      if (committedConfigRef.current === null || statusRef.current === null || !presetsLoadedRef.current) {
+        void refreshAll(true);
+      }
+    };
+    const onVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        tick();
+      }
+    };
+    // One shared tick: jobs + sessions refresh together, and if config/status/
+    // presets failed on initial load (H-18) retry them automatically.
+    const timer = setInterval(tick, 3000);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
     return () => {
       clearInterval(timer);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
     };
-  }, [refreshAll, refreshProviders, refreshSessions, get, mergeJobs]);
+  }, [refreshAll, refreshProviders, refreshSessions, pollJobs, committedConfigRef]);
 
   useEffect(() => () => {
+    jobsSeqRef.current += 1;
+    jobsAbortRef.current?.abort();
+    jobsAbortRef.current = null;
+    sessionsSeqRef.current += 1;
+    sessionsAbortRef.current?.abort();
+    sessionsAbortRef.current = null;
     providersSeqRef.current += 1;
     providersAbortRef.current?.abort();
     providersAbortRef.current = null;
@@ -347,7 +621,8 @@ function WorkersPanel({ ctx }: { ctx: DshClientContext }) {
       tierProbeAbortRef.current[key] = null;
     }
     if (agyCopyTimerRef.current !== null) clearTimeout(agyCopyTimerRef.current);
-  }, []);
+    clearNoticeTimer();
+  }, [clearNoticeTimer]);
 
   const copyAgyRules = useCallback(async (key: string, value: string) => {
     if (!value) return;
@@ -374,30 +649,39 @@ function WorkersPanel({ ctx }: { ctx: DshClientContext }) {
     if (ok) {
       setAgyCopyState(key);
       if (agyCopyTimerRef.current !== null) clearTimeout(agyCopyTimerRef.current);
-      agyCopyTimerRef.current = setTimeout(() => setAgyCopyState(null), 1800);
+      agyCopyTimerRef.current = setTimeout(() => {
+        agyCopyTimerRef.current = null;
+        setAgyCopyState(null);
+      }, 1800);
     } else {
-      setNotice(copy.copyFailed);
+      showNotice(copy.copyFailed);
     }
-  }, [copy]);
+  }, [copy, showNotice]);
 
   const act = useCallback(async (target: string, confirmName?: string, extraBody?: Record<string, unknown>) => {
     if (confirmName && !window.confirm(copy.confirmRestore(confirmName))) return;
-    setBusy(true); setNotice(copy.working);
+    setBusy(true);
+    showNotice(copy.working);
     try {
-      const r = await post<{ ok?: boolean; actions?: string[]; error?: string }>('/install', { target, ...(extraBody ?? {}) });
-      if (r.ok === false) throw new Error(r.error);
-      setNotice((r.actions ?? []).join('；'));
+      const r = await post<{ ok?: boolean; actions?: string[]; error?: string; message?: string }>('/install', { target, ...(extraBody ?? {}) });
+      if (r.ok !== true) throw new Error(r.error ?? r.message ?? 'install failed');
+      showNotice((r.actions ?? []).join(copy.actionJoiner));
       const s = await get<{ ok?: boolean; status?: InstallStatus }>('/install/status');
       if (s.ok && s.status) {
         setStatus(s.status);
+        statusRef.current = s.status;
         if (target === 'agy' || target === 'agy-uninstall') {
           const nextSel = agyInitialPermissionSelection(s.status.agy);
           setAgyAllowSafe(nextSel.allowSafe);
           setAgyAllowDispatch(nextSel.allowDispatch);
         }
       }
-    } catch (e) { setNotice(errorMessage(e)); } finally { setBusy(false); }
-  }, [post, get, copy]);
+    } catch (e) {
+      showNotice(errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  }, [post, get, copy, showNotice]);
 
   const clearTierProbe = useCallback((probeKey: string) => {
     tierProbeSeq.current[probeKey] = (tierProbeSeq.current[probeKey] ?? 0) + 1;
@@ -445,7 +729,11 @@ function WorkersPanel({ ctx }: { ctx: DshClientContext }) {
       onTierModelChange(tier, trimmed);
     }
   };
-  const probeBinding = useCallback((probeKey: string, binding: { provider: string; model: string }) => {
+  const probeBinding = useCallback((
+    probeKey: string,
+    binding: { provider: string; model: string },
+    bindingKeys: ReadonlyArray<keyof CrewConfig>,
+  ) => {
     const seq = (tierProbeSeq.current[probeKey] ?? 0) + 1;
     tierProbeSeq.current[probeKey] = seq;
     tierProbeAbortRef.current[probeKey]?.abort();
@@ -455,13 +743,36 @@ function WorkersPanel({ ctx }: { ctx: DshClientContext }) {
       ...prev,
       [probeKey]: { busy: true, provider: binding.provider, model: binding.model },
     }));
+    const pendingSeqs = getPendingFieldSeqs(bindingKeys);
     const superseded = () => tierProbeSeq.current[probeKey] !== seq;
 
     void (async () => {
       // Wait for every queued save before probing so /worker-probe checks the
       // newly persisted provider/model instead of an older on-disk binding.
-      try { await configSaveChainRef.current; } catch { /* keep probing */ }
+      try { await configSaveChainRef.current; } catch { /* handled below */ }
       if (superseded() || controller.signal.aborted) return;
+
+      // H-17: abort cleanly if an in-flight save for this binding failed, OR if
+      // the requested binding is absent from committedConfig after a prior failure.
+      // Never block probing a valid already-committed binding after an unrelated failure.
+      const pendingSaveErr = getFailedFieldErrorForSeqs(pendingSeqs);
+      const committedMatch = isBindingInCommittedConfig(probeKey, binding, committedConfigRef.current);
+      const saveErr = pendingSaveErr ?? (!committedMatch ? getFieldSaveError(bindingKeys) : null);
+      if (saveErr) {
+        setTierProbe((prev) => ({
+          ...prev,
+          [probeKey]: {
+            busy: false,
+            provider: binding.provider,
+            model: binding.model,
+            error: copy.probeSaveFailed(saveErr),
+          },
+        }));
+        if (tierProbeAbortRef.current[probeKey] === controller) {
+          tierProbeAbortRef.current[probeKey] = null;
+        }
+        return;
+      }
 
       const timeoutId = setTimeout(() => controller.abort(), 25_000);
       try {
@@ -491,41 +802,107 @@ function WorkersPanel({ ctx }: { ctx: DshClientContext }) {
         }
       }
     })();
-  }, [configSaveChainRef, post, copy.probeTimeout]);
+  }, [configSaveChainRef, committedConfigRef, getPendingFieldSeqs, getFailedFieldErrorForSeqs, getFieldSaveError, post, copy]);
+
   const runTierProbe = (tier: TierName) => {
     if (!config) return;
-    probeBinding(tier, resolveEffectiveBinding(tier, config));
+    const keys: ReadonlyArray<keyof CrewConfig> = tier === 'flash'
+      ? ['flash_provider', 'flash_model']
+      : ['pro_provider', 'pro_model'];
+    probeBinding(tier, resolveEffectiveBinding(tier, config), keys);
   };
   const runCustomTierProbe = useCallback((rowKey: string, binding: { provider: string; model: string }) => {
-    if (!config) return;
-    probeBinding(rowKey, binding);
-  }, [config, probeBinding]);
+    if (!configRef.current) return;
+    probeBinding(rowKey, binding, ['custom_tiers']);
+  }, [probeBinding]);
+
+  // H-19: build custom_tiers[] inside the serialized save chain from the latest
+  // committed server snapshot so concurrent saves/deletes never overwrite each other.
   const saveCustomTiers = useCallback(async (
-    nextCustomTiers: CustomTierConfig[],
+    buildPayload: CustomTiersPayloadBuilder,
   ): Promise<{ ok: true; config?: CrewConfig } | { ok: false; error: string }> => {
+    const seq = ++patchSeqRef.current;
+    fieldSeqRef.current.custom_tiers = seq;
+    inFlightSeqsRef.current.add(seq);
     let result: { ok: true; config?: CrewConfig } | { ok: false; error: string } = { ok: false, error: 'save failed' };
     const run = configSaveChainRef.current.then(async () => {
-      const r = await post<{ ok?: boolean; config?: CrewConfig; error?: string }>('/config', { custom_tiers: nextCustomTiers });
-      if (r.ok && r.config) {
-        setConfig(r.config);
-        setNotice(copy.saved);
-        setTimeout(() => setNotice(''), 1500);
-        result = { ok: true, config: r.config };
-      } else {
-        result = { ok: false, error: String(r.error ?? 'save failed') };
+      try {
+        const latestCommitted = committedConfigRef.current?.custom_tiers ?? [];
+        const built = buildPayload(latestCommitted);
+        if (!built.ok) {
+          if (fieldSeqRef.current.custom_tiers === seq) {
+            failedFieldErrorsRef.current.custom_tiers = { seq, error: built.error };
+          }
+          rollbackFields({ custom_tiers: [] }, seq);
+          result = { ok: false, error: built.error };
+          return;
+        }
+        const r = await post<{ ok?: boolean; config?: CrewConfig; error?: string }>('/config', { custom_tiers: built.payload });
+        if (r.ok && r.config) {
+          if (fieldSeqRef.current.custom_tiers === seq) {
+            delete failedFieldErrorsRef.current.custom_tiers;
+          }
+          setCommittedConfig(r.config, seq);
+          showNotice(copy.saved, 1500);
+          result = { ok: true, config: r.config };
+        } else {
+          const msg = String(r.error ?? 'save failed');
+          if (fieldSeqRef.current.custom_tiers === seq) {
+            failedFieldErrorsRef.current.custom_tiers = { seq, error: msg };
+          }
+          rollbackFields({ custom_tiers: [] }, seq);
+          showNotice(copy.saveFailed(msg));
+          result = { ok: false, error: msg };
+        }
+      } catch (e) {
+        const msg = errorMessage(e);
+        if (fieldSeqRef.current.custom_tiers === seq) {
+          failedFieldErrorsRef.current.custom_tiers = { seq, error: msg };
+        }
+        rollbackFields({ custom_tiers: [] }, seq);
+        showNotice(copy.saveFailed(msg));
+        result = { ok: false, error: msg };
+      } finally {
+        inFlightSeqsRef.current.delete(seq);
       }
-    }).catch((e) => {
-      result = { ok: false, error: errorMessage(e) };
     });
     configSaveChainRef.current = run;
     await run;
     return result;
-  }, [configSaveChainRef, post, setConfig, setNotice, copy.saved]);
+  }, [configSaveChainRef, committedConfigRef, patchSeqRef, fieldSeqRef, inFlightSeqsRef, failedFieldErrorsRef, rollbackFields, post, setCommittedConfig, showNotice, copy]);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 8, fontSize: 13, lineHeight: 1.55 }}>
       <div style={{ fontSize: 19, fontWeight: 600, marginBottom: -2 }}>{copy.title}</div>
       <div style={{ opacity: 0.75 }}>{copy.intro}</div>
+
+      {(loadAuthError || loadErrors.length > 0) && (
+        <div
+          role="alert"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 10,
+            flexWrap: 'wrap' as const,
+            fontSize: 12,
+            color: '#f85149',
+            padding: '8px 12px',
+            borderRadius: 8,
+            border: '1px solid rgba(248,81,73,0.45)',
+          }}
+        >
+          <span style={{ flex: 1 }}>
+            {loadAuthError ? copy.loadAuthError : copy.loadPartialError(loadErrors.join('; '))}
+          </span>
+          <button
+            type="button"
+            style={{ ...S.btn, padding: '2px 10px', fontSize: 11.5 }}
+            onClick={() => { void refreshAll(false); void refreshProviders(); void refreshSessions(); }}
+          >
+            {copy.retryBtn}
+          </button>
+        </div>
+      )}
 
       <SectionHeader text={copy.integrations} collapsed={integrationsCollapsed} toggle={toggleIntegrations} copy={copy} />
       {!integrationsCollapsed && (
@@ -582,9 +959,7 @@ function WorkersPanel({ ctx }: { ctx: DshClientContext }) {
               <MultimodalCard
                 copy={copy}
                 cfg={cfg}
-                busy={busy}
-                setBusy={setBusy}
-                setNotice={setNotice}
+                setNotice={showNotice}
                 get={get}
                 post={post}
               />
@@ -594,12 +969,13 @@ function WorkersPanel({ ctx }: { ctx: DshClientContext }) {
         </>
       )}
 
-      {notice !== '' && <div style={{ fontSize: 12, opacity: 0.8, whiteSpace: 'pre-wrap' }}>{notice}</div>}
+      {notice !== '' && <div style={{ fontSize: 12, opacity: 0.85, whiteSpace: 'pre-wrap' }}>{notice}</div>}
 
       <ActiveSessionsPanel
         copy={copy}
         sessions={sessions}
         sessionsLoaded={sessionsLoaded}
+        sessionsLoading={sessionsLoading}
         sessionsError={sessionsError}
         sessionCloseError={sessionCloseError}
         setSessionCloseError={setSessionCloseError}
@@ -623,8 +999,49 @@ function WorkersPanel({ ctx }: { ctx: DshClientContext }) {
 }
 
 export function apply(ctx: DshClientContext): void {
-  let runningCount = 0;
   ctx.slots.inject('settings.section', () => {
+    let runningCount = 0;
+    let disposed = false;
+    let panelMountCount = 0;
+    let pendingBadgeSync = false;
+    let pollController: AbortController | null = null;
+
+    const flushBadgeRegistration = () => {
+      if (disposed || panelMountCount > 0 || !pendingBadgeSync) return;
+      pendingBadgeSync = false;
+      dispose();
+      dispose = register(); // slots/changed → nav re-renders the label safely when panel is not mounted
+    };
+
+    const setRunningCount = (n: number) => {
+      if (disposed || n === runningCount) return;
+      runningCount = n;
+      pendingBadgeSync = true;
+      // M-43: never dispose()+register() while WorkersPanel is mounted, so a
+      // runningCount change can never unmount active forms or unsaved drafts.
+      if (panelMountCount === 0) {
+        flushBadgeRegistration();
+      }
+    };
+
+    const badgeBridge: BadgeBridge = {
+      onPanelMount: () => {
+        panelMountCount += 1;
+        return () => {
+          panelMountCount = Math.max(0, panelMountCount - 1);
+          if (panelMountCount === 0 && pendingBadgeSync && !disposed) {
+            queueMicrotask(flushBadgeRegistration);
+          }
+        };
+      },
+      reportRunningCount: (n: number) => {
+        if (disposed || n === runningCount) return;
+        runningCount = n;
+        pendingBadgeSync = true;
+      },
+    };
+
+    const renderPanel = () => <WorkersPanel ctx={ctx} badgeBridge={badgeBridge} />;
     let dispose = register();
     function register() {
       return ctx.slots.register(
@@ -641,24 +1058,47 @@ export function apply(ctx: DshClientContext): void {
             return `${base} ${CIRCLED[runningCount - 1] ?? `(${runningCount})`}`;
           },
         },
-        () => <WorkersPanel ctx={ctx} />,
+        renderPanel,
       );
     }
     const poll = async () => {
-      if (document.visibilityState !== 'visible') return;
+      if (disposed) return;
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      // While the panel is mounted, its own 3s poll keeps runningCount fresh via
+      // badgeBridge.reportRunningCount without redundant /jobs requests or re-registration.
+      if (panelMountCount > 0) return;
+      // M-43: abort any prior in-flight badge poll and guard post-dispose completion
+      // so a late response never calls register() and leaks a zombie slot.
+      pollController?.abort();
+      const controller = new AbortController();
+      pollController = controller;
       try {
-        const r = await (await fetch(`${API}/jobs`, { cache: 'no-store', credentials: 'same-origin' })).json() as { ok?: boolean; jobs?: JobRecord[] };
+        const res = await fetch(`${API}/jobs`, {
+          cache: 'no-store',
+          credentials: 'same-origin',
+          signal: controller.signal,
+        });
+        if (disposed || controller.signal.aborted || !res.ok) return;
+        const r = await res.json() as { ok?: boolean; jobs?: JobRecord[] };
+        if (disposed || controller.signal.aborted) return;
         // WPC10: jobs whose writer process is already gone are orphans, not
         // live work — do not let them inflate the badge.
         const n = r.ok ? (r.jobs ?? []).filter((j) => j.status === 'running' && j.originWriterAlive !== false).length : 0;
-        if (n !== runningCount) {
-          runningCount = n;
-          dispose(); dispose = register(); // slots/changed → nav re-renders the label
-        }
-      } catch { /* hub restarting */ }
+        setRunningCount(n);
+      } catch { /* hub restarting or aborted */ }
+      finally {
+        if (pollController === controller) pollController = null;
+      }
     };
     void poll();
     const timer = setInterval(() => { void poll(); }, 10_000);
-    return () => { clearInterval(timer); dispose(); };
+    return () => {
+      disposed = true;
+      pendingBadgeSync = false;
+      clearInterval(timer);
+      pollController?.abort();
+      pollController = null;
+      dispose();
+    };
   });
 }

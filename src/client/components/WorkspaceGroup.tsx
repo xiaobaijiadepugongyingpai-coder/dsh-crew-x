@@ -49,7 +49,7 @@ export function WorkspaceGroup({ group, locks, copy, renderRow }: {
   const finished = sessionContiguous(group.jobs.filter((j) => j.status !== 'running' && j.status !== 'orphaned' && j.status !== 'needs_input'));
 
   /** Rows for one slice, with a sub-header above each persistent session block. */
-  const renderSlice = (list: JobRecord[]) => {
+  const renderSlice = (list: JobRecord[], sliceKey: 'active' | 'finished') => {
     const bySession = groupJobsBySession(list);
     const sessionById = new Map(bySession.sessions.map((s) => [s.sessionId, s]));
     const emitted = new Set<string>();
@@ -64,7 +64,9 @@ export function WorkspaceGroup({ group, locks, copy, renderRow }: {
       if (!block || emitted.has(sid)) return [];
       emitted.add(sid);
       return [
-        <tr key={`session-head:${sid}`}>
+        // M-40: distinct slice prefix prevents duplicate keys when a session has
+        // both active and finished turns in the same <tbody>.
+        <tr key={`session-head:${sliceKey}:${sid}`}>
           <td colSpan={7} style={{ ...S.tight, fontSize: 11.5, padding: '5px 10px 5px 0', color: '#4a9eff' }}
             title={sid}>
             <span style={{ ...S.mono, whiteSpace: 'nowrap' }}>
@@ -98,7 +100,7 @@ export function WorkspaceGroup({ group, locks, copy, renderRow }: {
             {group.cwd !== null && (
               <span title={group.cwd} style={{ ...S.mono, fontSize: 11, opacity: 0.6, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', flexShrink: 1 }}>{abbrevPath(group.cwd)}</span>
             )}
-            <span style={{ fontSize: 11, opacity: 0.65 }}>（{group.jobs.length}）</span>
+            <span style={{ fontSize: 11, opacity: 0.65 }}>{copy.countParens(group.jobs.length)}</span>
             {group.jobs.some((j) => j.status === 'needs_input') && <span style={{ color: '#d29922', fontSize: 11 }}>{copy.statusNeedsInput}</span>}
             <span style={{ flex: 1 }} />
             {badge && (
@@ -115,7 +117,7 @@ export function WorkspaceGroup({ group, locks, copy, renderRow }: {
       </tr>
       {!collapsed && (
         <>
-          {renderSlice(active)}
+          {renderSlice(active, 'active')}
           {finished.length > 0 && (
             <tr>
               <td
@@ -129,11 +131,11 @@ export function WorkspaceGroup({ group, locks, copy, renderRow }: {
                 style={{ ...S.tight, fontSize: 11.5, opacity: 0.75, cursor: 'pointer', padding: '7px 10px 7px 0', userSelect: 'none' as const }}
               >
                 <span aria-hidden="true" style={{ fontSize: 11, width: 12, display: 'inline-block', textAlign: 'center' as const }}>{finishedCollapsed ? '▸' : '▾'}</span>
-                {copy.finishedJobs}（{finished.length}）
+                {copy.finishedJobs}{copy.countParens(finished.length)}
               </td>
             </tr>
           )}
-          {finished.length > 0 && !finishedCollapsed && renderSlice(finished)}
+          {finished.length > 0 && !finishedCollapsed && renderSlice(finished, 'finished')}
         </>
       )}
     </>

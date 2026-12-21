@@ -21,15 +21,6 @@ export const AGY_ALL_PERMISSION_RULES = [
   ...AGY_DISPATCH_PERMISSION_RULES,
 ] as const;
 
-export type AgyPermissionMode = 'none' | 'safe' | 'dispatch' | 'all';
-
-export function agyPermissionMode(allowSafe: boolean, allowDispatch: boolean): AgyPermissionMode {
-  if (allowSafe && allowDispatch) return 'all';
-  if (allowSafe) return 'safe';
-  if (allowDispatch) return 'dispatch';
-  return 'none';
-}
-
 export function agyPermissionRulesFor(allowSafe: boolean, allowDispatch: boolean): string[] {
   return [
     ...(allowSafe ? AGY_SAFE_PERMISSION_RULES : []),

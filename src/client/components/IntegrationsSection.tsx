@@ -31,6 +31,7 @@ export function IntegrationsSection({
   agyCopyState: string | null;
   copyAgyRules: (key: string, value: string) => Promise<void>;
 }) {
+  const statusLoaded = status !== null;
   const integrationRow = (
     name: string,
     installed: boolean,
@@ -41,18 +42,31 @@ export function IntegrationsSection({
   ) => (
     <div style={S.card}>
       <span style={{ fontWeight: 600, fontSize: 13, minWidth: 92 }}>{name}</span>
-      <span style={S.chip(installed)}>{installed ? `● ${copy.installed}` : `○ ${copy.notInstalled}`}</span>
+      {statusLoaded ? (
+        <span style={S.chip(installed)}>{installed ? `● ${copy.installed}` : `○ ${copy.notInstalled}`}</span>
+      ) : (
+        <span style={{ ...S.chip(false), opacity: 0.65 }}>…</span>
+      )}
       {extra}
       <span style={{ flex: 1 }} />
-      {!installed && <button style={S.btn} title={tips.install} disabled={busy} onClick={() => { void act(installTarget); }}>{copy.install}</button>}
-      {installed && <button style={S.btn} title={tips.update} disabled={busy} onClick={() => { void act(installTarget); }}>{copy.update}</button>}
-      {installed && <button style={{ ...S.btn, opacity: 0.75 }} title={tips.restore} disabled={busy} onClick={() => { void act(uninstallTarget, name); }}>{copy.restore}</button>}
+      {statusLoaded && !installed && (
+        <button type="button" style={S.btn} title={tips.install} disabled={busy} onClick={() => { void act(installTarget); }}>{copy.install}</button>
+      )}
+      {statusLoaded && installed && (
+        <button type="button" style={S.btn} title={tips.update} disabled={busy} onClick={() => { void act(installTarget); }}>{copy.update}</button>
+      )}
+      {statusLoaded && installed && (
+        <button type="button" style={{ ...S.btn, opacity: 0.75 }} title={tips.restore} disabled={busy} onClick={() => { void act(uninstallTarget, name); }}>{copy.restore}</button>
+      )}
     </div>
   );
 
   const agyInstalled = !!status?.agy?.installed;
-  const agyMode = status?.agy?.permissions?.mode;
+  const agyPerms = status?.agy?.permissions;
+  const agyMode = agyPerms?.mode;
   const agyModeLabel = agyMode ? (copy.agyPermChips[agyMode] ?? agyMode) : null;
+  const agyLegacyRules = Array.isArray(agyPerms?.legacyRules) ? agyPerms.legacyRules : [];
+  const agyMigrationPending = Boolean(agyPerms?.migrationPending || agyLegacyRules.length > 0);
   const agyPayload = { allowSafePermissions: agyAllowSafe, allowDispatchPermissions: agyAllowDispatch };
   const selectedRulesText = agyDesktopPermissionsText(agyAllowSafe, agyAllowDispatch);
   const safeRulesText = AGY_SAFE_PERMISSION_RULES.join('\n');
@@ -64,7 +78,7 @@ export function IntegrationsSection({
       {integrationRow(
         'Claude Code',
         !!status?.claude?.installed,
-        status?.claude?.installed ? <span style={S.chip(!!status?.claude?.hud)}>{copy.hud}</span> : null,
+        statusLoaded && status?.claude?.installed ? <span style={S.chip(!!status?.claude?.hud)}>{copy.hud}</span> : null,
         'claude',
         'claude-uninstall',
         copy.tips.claude,
@@ -74,36 +88,86 @@ export function IntegrationsSection({
       <div style={{ ...S.card, flexDirection: 'column' as const, alignItems: 'stretch', gap: 10 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' as const }}>
           <span style={{ fontWeight: 600, fontSize: 13, minWidth: 92 }}>Antigravity</span>
-          <span style={S.chip(agyInstalled)}>{agyInstalled ? `● ${copy.installed}` : `○ ${copy.notInstalled}`}</span>
-          {agyInstalled && agyModeLabel && (
+          {statusLoaded ? (
+            <span style={S.chip(agyInstalled)}>{agyInstalled ? `● ${copy.installed}` : `○ ${copy.notInstalled}`}</span>
+          ) : (
+            <span style={{ ...S.chip(false), opacity: 0.65 }}>…</span>
+          )}
+          {statusLoaded && agyInstalled && agyModeLabel && (
             <span style={S.chip(agyMode !== 'none')}>{agyModeLabel}</span>
           )}
+          {statusLoaded && agyMigrationPending && (
+            <span
+              style={{
+                fontSize: 11.5,
+                padding: '1px 8px',
+                borderRadius: 99,
+                border: '1px solid rgba(210,153,34,0.55)',
+                color: '#d29922',
+              }}
+            >
+              {copy.agyMigrationBadge(agyLegacyRules.length)}
+            </span>
+          )}
           <span style={{ flex: 1 }} />
-          {!agyInstalled && (
-            <button style={S.btn} title={agyTips.install} disabled={busy}
+          {statusLoaded && !agyInstalled && (
+            <button type="button" style={S.btn} title={agyTips.install} disabled={busy}
               onClick={() => { void act('agy', undefined, agyPayload); }}>{copy.install}</button>
           )}
-          {agyInstalled && (
-            <button style={S.btn} title={agyTips.update} disabled={busy}
+          {statusLoaded && agyInstalled && (
+            <button type="button" style={S.btn} title={agyTips.update} disabled={busy}
               onClick={() => { void act('agy', undefined, agyPayload); }}>{copy.update}</button>
           )}
-          {agyInstalled && (
-            <button style={{ ...S.btn, opacity: 0.75 }} title={agyTips.restore} disabled={busy}
+          {statusLoaded && agyInstalled && (
+            <button type="button" style={{ ...S.btn, opacity: 0.75 }} title={agyTips.restore} disabled={busy}
               onClick={() => { void act('agy-uninstall', 'Antigravity'); }}>{copy.restore}</button>
           )}
         </div>
+        {statusLoaded && agyMigrationPending && (
+          <div
+            role="status"
+            style={{
+              fontSize: 11.5,
+              color: '#d29922',
+              padding: '6px 9px',
+              borderRadius: 6,
+              border: '1px solid rgba(210,153,34,0.45)',
+              lineHeight: 1.5,
+            }}
+          >
+            {copy.agyMigrationHint(agyLegacyRules)}
+          </div>
+        )}
         <div style={{ borderTop: '1px solid rgba(128,128,128,0.16)', paddingTop: 9, display: 'flex', flexDirection: 'column' as const, gap: 8 }}>
           <div style={{ fontSize: 11.5, fontWeight: 600, opacity: 0.8 }}>{copy.agyPermsTitle}</div>
-          <label style={{ display: 'flex', alignItems: 'flex-start', gap: 7, cursor: 'pointer', fontSize: 12 }}>
-            <input type="checkbox" style={{ marginTop: 3 }} checked={agyAllowSafe}
+          <label
+            style={{
+              display: 'flex',
+              alignItems: 'flex-start',
+              gap: 7,
+              cursor: busy ? 'not-allowed' : 'pointer',
+              opacity: busy ? 0.55 : 1,
+              fontSize: 12,
+            }}
+          >
+            <input type="checkbox" style={{ marginTop: 3 }} disabled={busy} checked={agyAllowSafe}
               onChange={(e) => setAgyAllowSafe(e.target.checked)} />
             <span>
               <span>{copy.agyPermsSafe}</span>
               <div style={{ ...S.mono, fontSize: 11, opacity: 0.6 }}>{copy.agyPermsSafeDesc}</div>
             </span>
           </label>
-          <label style={{ display: 'flex', alignItems: 'flex-start', gap: 7, cursor: 'pointer', fontSize: 12 }}>
-            <input type="checkbox" style={{ marginTop: 3 }} checked={agyAllowDispatch}
+          <label
+            style={{
+              display: 'flex',
+              alignItems: 'flex-start',
+              gap: 7,
+              cursor: busy ? 'not-allowed' : 'pointer',
+              opacity: busy ? 0.55 : 1,
+              fontSize: 12,
+            }}
+          >
+            <input type="checkbox" style={{ marginTop: 3 }} disabled={busy} checked={agyAllowDispatch}
               onChange={(e) => setAgyAllowDispatch(e.target.checked)} />
             <span>
               <span>{copy.agyPermsDispatch}</span>

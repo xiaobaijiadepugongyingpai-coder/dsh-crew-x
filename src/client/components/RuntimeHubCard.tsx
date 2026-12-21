@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useState } from 'react';
 import type { Copy } from '../copy';
 import {
   HUB_BOOT_MAX,
@@ -37,9 +37,12 @@ export function RuntimeHubCard({ copy, cfg }: { copy: Copy; cfg: CrewConfigState
     commitHubBoot,
     hubUrlDraft,
     setHubUrlDraft,
+    hubUrlError,
+    setHubUrlError,
     hubUrlSaved,
     commitHubUrl,
   } = cfg;
+  const hubUrlInputId = useId();
 
   const normalizedHubUrl = hubUrlSaved.trim().replace(/\/+$/, '');
   const hasCustomHubUrl = normalizedHubUrl !== '' && normalizedHubUrl !== DEFAULT_HUB_URL;
@@ -51,11 +54,31 @@ export function RuntimeHubCard({ copy, cfg }: { copy: Copy; cfg: CrewConfigState
     if (hasCustomHubUrl) setAdvancedOpen(true);
   }, [hasCustomHubUrl]);
 
-  if (!config) return null;
-
-  const hubTarget: HubTarget = config.hub_target ?? 'auto';
-  const hubAutoStart = config.hub_auto_start !== false;
+  const hubTarget: HubTarget = config?.hub_target ?? 'auto';
+  const hubAutoStart = config?.hub_auto_start !== false;
   const managedBootActive = hubTarget !== 'desktop' && hubAutoStart;
+
+  // L-30: clear stale managed-boot drafts/errors when managed boot collapses.
+  useEffect(() => {
+    if (!managedBootActive) {
+      setHubIdleDraft(null);
+      setHubIdleError('');
+      setHubBootDraft(null);
+      setHubBootError('');
+      setHubProfileDraft(null);
+      setHubProfileError('');
+    }
+  }, [
+    managedBootActive,
+    setHubIdleDraft,
+    setHubIdleError,
+    setHubBootDraft,
+    setHubBootError,
+    setHubProfileDraft,
+    setHubProfileError,
+  ]);
+
+  if (!config) return null;
 
   return (
     <CardBlock
@@ -197,31 +220,36 @@ export function RuntimeHubCard({ copy, cfg }: { copy: Copy; cfg: CrewConfigState
                     {copy.hubAdvancedCustomReminder}
                   </div>
                 )}
-                <label style={S.field}>
-                  <span style={S.fieldLabel}>{copy.hubUrl}</span>
+                <div style={S.field}>
+                  <label htmlFor={hubUrlInputId} style={S.fieldLabel}>{copy.hubUrl}</label>
                   <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
                     <input
+                      id={hubUrlInputId}
                       style={{ ...S.input, width: '100%', boxSizing: 'border-box' as const, ...S.mono }}
                       value={hubUrlDraft ?? hubUrlSaved}
                       placeholder={DEFAULT_HUB_URL}
-                      onChange={(e) => setHubUrlDraft(e.target.value)}
+                      onChange={(e) => { setHubUrlDraft(e.target.value); setHubUrlError(''); }}
                       onBlur={commitHubUrl}
                       onKeyDown={(e) => {
                         if (e.key === 'Enter') { e.preventDefault(); e.currentTarget.blur(); }
-                        if (e.key === 'Escape') { e.preventDefault(); setHubUrlDraft(null); }
+                        if (e.key === 'Escape') { e.preventDefault(); setHubUrlDraft(null); setHubUrlError(''); }
                       }}
                     />
                     {hasCustomHubUrl && (
                       <button
                         type="button"
                         style={{ ...S.btn, padding: '3px 9px', fontSize: 11.5, flexShrink: 0 }}
-                        onClick={() => { setHubUrlDraft(null); field('hub_url', DEFAULT_HUB_URL); }}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => { setHubUrlDraft(null); setHubUrlError(''); field('hub_url', DEFAULT_HUB_URL); }}
                       >
                         {copy.hubUrlReset}
                       </button>
                     )}
                   </div>
-                </label>
+                  {hubUrlError !== '' && (
+                    <span style={{ fontSize: 11.5, color: '#f85149' }}>{hubUrlError}</span>
+                  )}
+                </div>
                 <div style={{ fontSize: 11.5, opacity: 0.55 }}>{copy.hubAdvancedHint}</div>
               </div>
             )}
