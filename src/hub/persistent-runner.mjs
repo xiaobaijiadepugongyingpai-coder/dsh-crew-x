@@ -421,50 +421,47 @@ export function startPersistentTurn(registry, rec, spec) {
     if (!first.aclFailed || !isTurnLive(registry, rec, job) || rec.isolation === 'git-worktree') return;
 
     const firstAclError = job.error;
+    let adopted = false;
     let createdWt = null;
-    let nextWorktreePath = rec.worktreePath;
-    let nextEffectiveCwd = rec.effectiveCwd;
-    if (!nextWorktreePath) {
-      let wt;
-      try {
-        wt = await worktreeFn({ cwd: rec.cwd, jobId: rec.sessionId });
-      } catch (wtErr) {
+    try {
+      let nextWorktreePath = rec.worktreePath;
+      let nextEffectiveCwd = rec.effectiveCwd;
+      if (!nextWorktreePath) {
+        try {
+          createdWt = await worktreeFn({ cwd: rec.cwd, jobId: rec.sessionId }) ?? null;
+        } catch (wtErr) {
+          if (!isTurnLive(registry, rec, job)) return;
+          job.status = 'failed';
+          job.error = firstAclError ? `${firstAclError}; ${wtErr?.message ?? wtErr}` : (wtErr?.message ?? String(wtErr));
+          return;
+        }
         if (!isTurnLive(registry, rec, job)) return;
-        job.status = 'failed';
-        job.error = firstAclError ? `${firstAclError}; ${wtErr?.message ?? wtErr}` : (wtErr?.message ?? String(wtErr));
-        return;
+        const worktreeCwd = createdWt?.cwd ?? createdWt?.worktreePath;
+        if (!worktreeCwd) {
+          job.status = 'failed';
+          job.error = 'auto worktree fallback failed: missing worktree cwd';
+          return;
+        }
+        nextWorktreePath = createdWt.worktreePath;
+        nextEffectiveCwd = worktreeCwd;
       }
-      if (!isTurnLive(registry, rec, job)) {
-        try { await removeWorktreeFn(wt); } catch {}
-        return;
+      if (rec.handle !== null) {
+        const staleHandle = rec.handle;
+        rec.handle = null;
+        await registry.disposeJobHandle(job, staleHandle);
       }
-      const worktreeCwd = wt?.cwd ?? wt?.worktreePath;
-      if (!worktreeCwd) {
-        try { await removeWorktreeFn(wt); } catch {}
-        job.status = 'failed';
-        job.error = 'auto worktree fallback failed: missing worktree cwd';
-        return;
-      }
-      createdWt = wt;
-      nextWorktreePath = wt.worktreePath;
-      nextEffectiveCwd = worktreeCwd;
-    }
-    if (rec.handle !== null) {
-      const staleHandle = rec.handle;
-      rec.handle = null;
-      await registry.disposeJobHandle(job, staleHandle);
-    }
-    if (!isTurnLive(registry, rec, job)) {
-      if (createdWt !== null) {
+      if (!isTurnLive(registry, rec, job)) return;
+      rec.worktreePath = nextWorktreePath;
+      rec.effectiveCwd = nextEffectiveCwd;
+      rec.isolation = 'git-worktree';
+      rec.degradedFrom = perm.effective_sandbox_mode;
+      rec.dshSessionId = `${rec.sessionId}-wt`;
+      adopted = true;
+    } finally {
+      if (!adopted && createdWt !== null) {
         try { await removeWorktreeFn(createdWt); } catch {}
       }
-      return;
     }
-    rec.worktreePath = nextWorktreePath;
-    rec.effectiveCwd = nextEffectiveCwd;
-    rec.isolation = 'git-worktree';
-    rec.degradedFrom = perm.effective_sandbox_mode;
-    rec.dshSessionId = `${rec.sessionId}-wt`;
     writeWorktreeMarker({
       worktreePath: rec.worktreePath,
       facts: {

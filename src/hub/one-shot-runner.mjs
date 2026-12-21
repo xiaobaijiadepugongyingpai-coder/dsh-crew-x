@@ -483,35 +483,34 @@ export async function spawnOneShot(registry, {
 
   const run = async () => {
     const first = await runAttempt(cwdPath, sessionId, true);
-    if (first.aclFailed && isJobLive(job)) {
-      const firstAclError = job.error;
-      const worktreeFn = createWorktree ?? registry.createWorktree ?? createTempWorktree;
-      const removeWorktreeFn = removeWorktree ?? registry.removeWorktree ?? removeTempWorktree;
-      let wt;
+    if (!first.aclFailed || !isJobLive(job)) return;
+    const firstAclError = job.error;
+    const worktreeFn = createWorktree ?? registry.createWorktree ?? createTempWorktree;
+    const removeWorktreeFn = removeWorktree ?? registry.removeWorktree ?? removeTempWorktree;
+    let adopted = false;
+    let createdWt = null;
+    try {
       try {
-        wt = await worktreeFn({ cwd: cwdPath, jobId: id });
+        createdWt = await worktreeFn({ cwd: cwdPath, jobId: id }) ?? null;
       } catch (wtErr) {
         if (!isJobLive(job)) return;
         job.status = 'failed';
         job.error = firstAclError ? `${firstAclError}; ${wtErr?.message ?? wtErr}` : (wtErr?.message ?? String(wtErr));
         return;
       }
-      if (!isJobLive(job)) {
-        try { await removeWorktreeFn(wt); } catch {}
-        return;
-      }
-      const attemptCwd = wt?.cwd ?? wt?.worktreePath;
+      if (!isJobLive(job)) return;
+      const attemptCwd = createdWt?.cwd ?? createdWt?.worktreePath;
       if (!attemptCwd) {
-        try { await removeWorktreeFn(wt); } catch {}
         job.status = 'failed';
         job.error = 'auto worktree fallback failed: missing worktree cwd';
         return;
       }
       const retrySessionId = `session-${randomUUID()}`;
       job.sessionId = retrySessionId;
-      job.worktree_path = wt.worktreePath;
+      job.worktree_path = createdWt.worktreePath;
       job.isolation = 'git-worktree';
       job.degraded_from = perm.effective_sandbox_mode;
+      adopted = true;
       job.status = 'running';
       job.turn = 0;
       job.step = 0;
@@ -532,6 +531,10 @@ export async function spawnOneShot(registry, {
       registry.armStallWatchdog(job);
       registry.publish();
       await runAttempt(attemptCwd, retrySessionId, false);
+    } finally {
+      if (!adopted && createdWt !== null) {
+        try { await removeWorktreeFn(createdWt); } catch {}
+      }
     }
   };
 

@@ -44,12 +44,8 @@ const inFlightBoots = new Map();
 
 /** Log files above this size are truncated before a new boot writes to them. */
 const MAX_LOG_BYTES = 256 * 1024;
-
-/** Chunk size and boundary overlap for incremental forward log scanning. */
-const SCAN_CHUNK_BYTES = 16 * 1024;
 const SCAN_OVERLAP_BYTES = 256;
 
-/** Minimum wall-clock window of repeated 401/403 responses before fast-failing. */
 export const AUTH_REJECT_GRACE_MS = 2000;
 
 const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -69,30 +65,38 @@ export function redactLogText(text) {
     .replace(/(\bAuthorization\s*:\s*Bearer\s+)[^\s"'<>`]+/gi, '$1<redacted>');
 }
 
+/**
+ * @param {string} logFile
+ * @param {number} start
+ * @param {number} maxBytes
+ * @param {boolean} [fromEnd]
+ * @returns {{ text: string, size: number, bytesRead: number } | null}
+ */
+function readLogSlice(logFile, start, maxBytes, fromEnd = false) {
+  let fd = null;
+  try {
+    fd = openSync(logFile, 'r');
+    const size = fstatSync(fd).size;
+    if (!Number.isFinite(size) || size <= 0) return { text: '', size: 0, bytesRead: 0 };
+    const limit = Number.isFinite(maxBytes) && maxBytes > 0 ? Math.floor(maxBytes) : 0;
+    const floor = fromEnd ? (start > 0 && size >= start ? Math.floor(start) : 0) : Math.max(0, Math.floor(start));
+    const pos = fromEnd ? Math.max(floor, size - limit) : floor;
+    const readLen = Math.min(limit, Math.max(0, size - pos));
+    if (readLen <= 0) return { text: '', size, bytesRead: 0 };
+    const buffer = Buffer.alloc(readLen);
+    const bytesRead = readSync(fd, buffer, 0, readLen, pos);
+    return { text: bytesRead > 0 ? buffer.subarray(0, bytesRead).toString('utf8') : '', size, bytesRead };
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) try { closeSync(fd); } catch {}
+  }
+}
+
 function readLogTailSince(logFile, minOffset = 0, maxBytes = 2048) {
   if (!Number.isFinite(maxBytes) || maxBytes <= 0) return '';
-  const limit = Math.floor(maxBytes);
-  try {
-    if (!existsSync(logFile)) return '';
-    const size = statSync(logFile).size;
-    if (!Number.isFinite(size) || size <= 0) return '';
-    const floor = minOffset > 0 && size >= minOffset ? Math.floor(minOffset) : 0;
-    const available = size - floor;
-    if (available <= 0) return '';
-    const readLen = Math.min(limit, available);
-    const start = size - readLen;
-    const fd = openSync(logFile, 'r');
-    try {
-      const buffer = Buffer.alloc(readLen);
-      const bytesRead = readSync(fd, buffer, 0, readLen, start);
-      if (!bytesRead) return '';
-      return redactLogText(buffer.subarray(0, bytesRead).toString('utf8'));
-    } finally {
-      try { closeSync(fd); } catch {}
-    }
-  } catch {
-    return '';
-  }
+  const slice = readLogSlice(logFile, minOffset, maxBytes, true);
+  return slice ? redactLogText(slice.text) : '';
 }
 
 /**
@@ -124,65 +128,6 @@ function extractLogOrigin(output) {
   const preferred = candidates.filter((c) => c.fromDshWebLine);
   const list = preferred.length > 0 ? preferred : candidates;
   return list.at(-1) ?? null;
-}
-
-/**
- * Incrementally scan new bytes appended to `logFile` since `cursorOffset`,
- * keeping a bounded overlap tail so URLs split across reads stay intact and
- * latching any `dsh web:` origin against subsequent log noise.
- *
- * @param {string} logFile
- * @param {number} cursorOffset
- * @param {{ origin: string, fromDshWebLine: boolean } | null} currentLatched
- * @param {number} [minOffset]
- * @returns {{ nextCursor: number, latched: { origin: string, fromDshWebLine: boolean } | null, rotated: boolean }}
- */
-function scanLogOriginSince(logFile, cursorOffset, currentLatched, minOffset = 0) {
-  let fd = null;
-  try {
-    fd = openSync(logFile, 'r');
-    const size = fstatSync(fd).size;
-    if (!Number.isFinite(size) || size < 0) {
-      return { nextCursor: cursorOffset, latched: currentLatched, rotated: false };
-    }
-    let rotated = false;
-    let offset = cursorOffset;
-    let floor = minOffset;
-    let latched = currentLatched;
-    if (size < offset) {
-      rotated = true;
-      offset = 0;
-      floor = 0;
-      latched = null;
-    }
-    if (size <= offset) {
-      return { nextCursor: offset, latched, rotated };
-    }
-    let pos = Math.max(floor, offset - SCAN_OVERLAP_BYTES);
-    const buffer = Buffer.alloc(Math.min(SCAN_CHUNK_BYTES, Math.max(1, size - pos)));
-    while (pos < size) {
-      const readLen = Math.min(buffer.length, size - pos);
-      const bytesRead = readSync(fd, buffer, 0, readLen, pos);
-      if (!bytesRead) break;
-      const candidate = extractLogOrigin(buffer.subarray(0, bytesRead).toString('utf8'));
-      if (candidate) {
-        if (candidate.fromDshWebLine || latched === null || !latched.fromDshWebLine) {
-          latched = candidate;
-        }
-      }
-      if (pos + bytesRead >= size) break;
-      const nextPos = pos + bytesRead - SCAN_OVERLAP_BYTES;
-      if (nextPos <= pos) break;
-      pos = nextPos;
-    }
-    return { nextCursor: size, latched, rotated };
-  } catch {
-    return { nextCursor: cursorOffset, latched: currentLatched, rotated: false };
-  } finally {
-    if (fd !== null) {
-      try { closeSync(fd); } catch {}
-    }
-  }
 }
 
 /**
@@ -547,9 +492,8 @@ export function ensureManagedWebHub(options = {}) {
       let logCursor = logStartOffset;
       /** @type {{ origin: string, fromDshWebLine: boolean } | null} */
       let latchedOrigin = null;
-      let authRejectOrigin = null;
-      let authRejectStreak = 0;
-      let authRejectSinceMs = 0;
+      /** @type {{ origin: string, streak: number, sinceMs: number } | null} */
+      let authReject = null;
 
       for (;;) {
         if (spawnError) {
@@ -580,13 +524,26 @@ export function ensureManagedWebHub(options = {}) {
           throw new Error(withLogTail('Managed web hub exited with code 0 before becoming ready', logFile, logStartOffset));
         }
 
-        const scan = scanLogOriginSince(logFile, logCursor, latchedOrigin, logStartOffset);
-        if (scan.rotated) logStartOffset = 0;
-        logCursor = scan.nextCursor;
-        latchedOrigin = scan.latched;
-        const detected = latchedOrigin;
-        if (detected) {
-          const { origin: logOrigin, fromDshWebLine } = detected;
+        if (!latchedOrigin?.fromDshWebLine) {
+          let start = Math.max(logStartOffset, logCursor - SCAN_OVERLAP_BYTES);
+          let slice = readLogSlice(logFile, start, MAX_LOG_BYTES);
+          if (slice && slice.size < logCursor) {
+            logStartOffset = 0;
+            logCursor = 0;
+            latchedOrigin = null;
+            start = 0;
+            slice = slice.size > 0 ? readLogSlice(logFile, 0, MAX_LOG_BYTES) : slice;
+          }
+          if (slice && slice.size > logCursor && slice.bytesRead > 0) {
+            logCursor = Math.min(slice.size, start + slice.bytesRead);
+            const candidate = extractLogOrigin(slice.text);
+            if (candidate && (candidate.fromDshWebLine || !latchedOrigin?.fromDshWebLine)) {
+              latchedOrigin = candidate;
+            }
+          }
+        }
+        if (latchedOrigin) {
+          const { origin: logOrigin, fromDshWebLine } = latchedOrigin;
           let status = null;
           if (typeof probePingStatus === 'function') {
             const probed = await probePingStatus(logOrigin);
@@ -609,14 +566,10 @@ export function ensureManagedWebHub(options = {}) {
           }
           if ((status === 401 || status === 403) && fromDshWebLine) {
             const sampleMs = now();
-            if (authRejectOrigin === logOrigin) {
-              authRejectStreak += 1;
-            } else {
-              authRejectOrigin = logOrigin;
-              authRejectStreak = 1;
-              authRejectSinceMs = sampleMs;
-            }
-            if (authRejectStreak >= 2 && (sampleMs - authRejectSinceMs) >= AUTH_REJECT_GRACE_MS) {
+            authReject = authReject?.origin === logOrigin
+              ? { origin: logOrigin, streak: authReject.streak + 1, sinceMs: authReject.sinceMs }
+              : { origin: logOrigin, streak: 1, sinceMs: sampleMs };
+            if (authReject.streak >= 2 && (sampleMs - authReject.sinceMs) >= AUTH_REJECT_GRACE_MS) {
               throw new Error(
                 withLogTail(
                   `Managed web hub at ${logOrigin} returned HTTP ${status} on ${PING_PATH}; profile "${profile}" rejected auth or appears to run an older or incompatible dsh-crew-x (upgrade dsh-crew-x in that profile)`,
@@ -626,14 +579,10 @@ export function ensureManagedWebHub(options = {}) {
               );
             }
           } else {
-            authRejectOrigin = null;
-            authRejectStreak = 0;
-            authRejectSinceMs = 0;
+            authReject = null;
           }
         } else {
-          authRejectOrigin = null;
-          authRejectStreak = 0;
-          authRejectSinceMs = 0;
+          authReject = null;
         }
 
         if (now() >= deadlineMs) {
