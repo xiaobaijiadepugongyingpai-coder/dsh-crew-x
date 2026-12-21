@@ -31,6 +31,7 @@ import {
   DEFAULT_DISPOSE_TIMEOUT_MS,
   DEFAULT_STALL_TIMEOUT_SEC,
   DISPOSE_TIMEOUT_WARNING,
+  MAX_STALL_TIMEOUT_SEC,
   WRITE_TOOLS,
   disposeHandleBounded,
   pendingWritePath,
@@ -93,6 +94,7 @@ export {
   DEFAULT_DISPOSE_TIMEOUT_MS,
   DEFAULT_STALL_TIMEOUT_SEC,
   DISPOSE_TIMEOUT_WARNING,
+  MAX_STALL_TIMEOUT_SEC,
   WRITE_TOOLS,
   disposeHandleBounded,
   pendingWritePath,
@@ -483,8 +485,8 @@ export class WorkerRegistry {
     return agentOptionsForImpl(rec);
   }
 
-  installRecordEventListeners(rec, agentCtx) {
-    return installRecordEventListenersImpl(this, rec, agentCtx);
+  installRecordEventListeners(rec, agentCtx, isOwner) {
+    return installRecordEventListenersImpl(this, rec, agentCtx, isOwner);
   }
 
   openAgentHandle(rec, opts) {

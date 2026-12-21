@@ -32,7 +32,7 @@ import {
   summarizePersistentSession,
   validateSessionTurnBinding,
 } from './persistent-sessions.mjs';
-import { applyJobEvent } from './watchdogs.mjs';
+import { installAgentEventListeners } from './watchdogs.mjs';
 import {
   nonBlank,
   assertBindingAllowed,
@@ -84,45 +84,18 @@ export function agentOptionsFor(rec) {
 /**
  * Turn-event listeners live on the agent for the WHOLE session (it outlives
  * one turn), so they forward into whatever turn is active right now and
- * ignore events once that turn settled. ACL detection is recorded on the turn
- * job, because the degradation decision is per turn.
+ * ignore events once that turn settled.
  */
-export function installRecordEventListeners(registry, rec, agentCtx) {
-  agentCtx.on('session/event', (_session, event) => {
-    const job = rec.activeJob;
-    if (job === null || job === undefined || job.status !== 'running') return;
-    if (job.settled || job._aborting || job._aclDegrading) return;
-    applyJobEvent(job, event, () => { job.aclDetected = true; });
-    registry.touchStallWatchdog(job, rec);
-    if (!job.settled && !job._aborting) {
-      if (job.maxSteps !== null && job.step > job.maxSteps) {
-        registry.abortForBudget(job, rec, `max_steps exceeded (${job.step} > ${job.maxSteps})`).catch((err) => {
-          registry.ctx?.logger?.warn?.(`dsh-crew: budget abort failed for ${job.id}: ${err?.message ?? err}`);
-        });
-      } else if (job.maxOutputTokens !== null && job.tokens.output >= job.maxOutputTokens) {
-        registry.abortForBudget(job, rec, `max_output_tokens exceeded (${job.tokens.output} >= ${job.maxOutputTokens})`).catch((err) => {
-          registry.ctx?.logger?.warn?.(`dsh-crew: budget abort failed for ${job.id}: ${err?.message ?? err}`);
-        });
-      } else if (event?.type === 'approval/asked') {
-        registry.handleApprovalAsked(job, event, rec).catch((err) => {
-          registry.ctx?.logger?.warn?.(`dsh-crew: approval abort failed for ${job.id}: ${err?.message ?? err}`);
-        });
-      }
-    }
-    registry.publish();
-  });
-  agentCtx.on('agent/error', (payload) => {
-    const job = rec.activeJob;
-    if (job === null || job === undefined || job.status !== 'running') return;
-    if (job.settled || job._aborting || job._aclDegrading) return;
-    const err = payload?.error;
-    if (detectWindowsAclFailure(err)) job.aclDetected = true;
-    if (job.status !== 'needs_input') job.error = err?.message ?? String(err);
+export function installRecordEventListeners(registry, rec, agentCtx, isOwner = () => true) {
+  installAgentEventListeners(registry, agentCtx, {
+    rec,
+    getJob: () => (isOwner() ? rec.activeJob : null),
   });
 }
 
 /** Open a fresh runtime for a record (first turn, recovery, or re-created after degradation). */
 export async function openAgentHandle(registry, rec, { attemptCwd, attemptSessionId, presetId, turnJob }) {
+  const handleRef = { current: null };
   const handle = await registry.ctx.agents.create({
     sessionId: attemptSessionId,
     meta: { cwd: attemptCwd, ...(presetId === undefined ? {} : { agentPreset: presetId }) },
@@ -133,9 +106,14 @@ export async function openAgentHandle(registry, rec, { attemptCwd, attemptSessio
       if (presets !== undefined) await presets.mount(agentCtx, presetId);
       const job = () => rec.activeJob;
       installWorkerQuestionHandoff(agentCtx, job, () => registry.publish());
-      registry.installRecordEventListeners(rec, agentCtx);
+      registry.installRecordEventListeners(
+        rec,
+        agentCtx,
+        () => handleRef.current !== null && rec.handle === handleRef.current,
+      );
     },
   });
+  handleRef.current = handle;
   rec.handle = handle;
   turnJob.handle = handle;
   return handle;
@@ -184,6 +162,7 @@ export async function runPersistentAttempt(registry, rec, job, {
       registry.ctx.logger?.warn?.(`dsh-crew: workspace attach failed for ${attemptCwd}: ${err?.message ?? err}`);
     }
     await handle.agent.whenIdle();
+    job._drainingPriorTurn = false;
     if (typeof handle?.agent?.session?.append !== 'function') {
       throw new Error('agent session does not support sandbox/mode append');
     }
@@ -367,7 +346,9 @@ export function startPersistentTurn(registry, rec, spec) {
     dispose_warning: null,
     lastEventAt: null,
     lastEventMs: Date.now(),
+    _drainingPriorTurn: rec.handle !== null,
     lastTool: null,
+    streamState: 'idle',
     blockedAction: null,
     modifiedFiles: [],
     _modifiedFilesSet: new Set(),
@@ -455,11 +436,14 @@ export function startPersistentTurn(registry, rec, spec) {
     job.reasonDetail = undefined;
     job.currentTool = null;
     job.lastTool = null;
+    job.streamState = 'idle';
     job.blockedAction = null;
     job.aclDetected = false;
     job._aclDegrading = false;
     job._allowAutoDegrade = false;
+    job._drainingPriorTurn = false;
     job._pendingWriteCalls.clear();
+    job._activeTools?.clear?.();
     job.texts = [];
     registry.armStallWatchdog(job, rec);
     registry.publish();
@@ -707,6 +691,7 @@ export async function recoverPersistentSessionOnce(registry, sessionId, spec = {
   }
   const resumeCwd = persistedWorktree === null ? cwdPath : canonicalCwd(persistedWorktree.cwd) ?? cwdPath;
 
+  const handleRef = { current: null };
   let handle;
   try {
     handle = await registry.ctx.agents.resume({
@@ -738,7 +723,11 @@ export async function recoverPersistentSessionOnce(registry, sessionId, spec = {
         }
         const jobOrGetter = () => rec.activeJob;
         installWorkerQuestionHandoff(agentCtx, jobOrGetter, () => registry.publish());
-        registry.installRecordEventListeners(rec, agentCtx);
+        registry.installRecordEventListeners(
+          rec,
+          agentCtx,
+          () => handleRef.current !== null && rec.handle === handleRef.current,
+        );
       },
     });
   } catch (err) {
@@ -750,6 +739,7 @@ export async function recoverPersistentSessionOnce(registry, sessionId, spec = {
     registry.publish();
     throw new HubRequestError('session is closed', { status: 409, code: 'SESSION_CLOSED' });
   }
+  handleRef.current = handle;
   rec.handle = handle;
   rec.turns = countSettledTurns(handle?.agent?.session);
   rec.preset = resolvePersistedSessionPreset(handle?.agent?.session) ?? rec.preset ?? null;
