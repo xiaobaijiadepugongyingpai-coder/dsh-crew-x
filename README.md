@@ -229,7 +229,7 @@ dsh web
   <tr>
     <td width="50%" valign="top">
       <strong>5 Orthogonal Resilience Guards</strong><br />
-      Combine <code>stall_timeout_sec</code> (<code>180s</code>), <code>on_approval</code> (<code>abort</code>), <code>max_steps</code>, <code>max_output_tokens</code>, and <code>inline_max_chars</code> per dispatch. Stalls and approvals fast-abort with partial state preserved instead of hanging indefinitely.
+      Combine <code>stall_timeout_sec</code> (<code>180s</code>), <code>on_approval</code> (<code>abort</code> / <code>deny</code> / <code>wait</code>), <code>max_steps</code>, <code>max_output_tokens</code>, and <code>inline_max_chars</code> per dispatch. Stalls and approvals fast-abort (or auto-reject in-band under <code>deny</code> via DSH <code>approval/policy: "never"</code>) with partial state kept instead of hanging indefinitely.
     </td>
     <td width="50%" valign="top">
       <strong>Flexible Report Return (Summary vs Full)</strong><br />
@@ -408,7 +408,7 @@ Available in **DSH Hub + Antigravity** (opt-in via DSH Settings or `dsh_worker_c
 | `dsh_worker_status` | Live Hub / CLI jobs & self-healing CWD locks | *(none)* |
 | `dsh_worker_result` | Instantaneous read of a settled job with `report_index` — never waits or polls | `job_id`, `inline_limit`, `inline_max_chars`, `full_reply` |
 | `dsh_worker_cancel` | Soft-cancel + bounded 5s dispose + release CWD lock | `job_id` |
-| `dsh_worker_config` | Inspect defaults & read-only `custom_tiers`, or override session settings | `persistent_sessions`, `default_tier`, `default_effort`, `stall_timeout_sec`, `on_approval`, `max_steps`, `max_output_tokens`, `inline_max_chars`, `hub_target`, `hub_auto_start`, `hub_idle_shutdown_sec`, `hub_profile`, `hub_boot_timeout_sec`, `reset` |
+| `dsh_worker_config` | Inspect defaults & read-only `custom_tiers`, or override session settings | `persistent_sessions`, `default_tier`, `default_effort`, `preset_flash`, `preset_pro`, `preset_readonly`, `stall_timeout_sec`, `on_approval`, `max_steps`, `max_output_tokens`, `inline_max_chars`, `hub_target`, `hub_auto_start`, `hub_idle_shutdown_sec`, `hub_profile`, `hub_boot_timeout_sec`, `reset` |
 | `dsh_worker_probe` | Zero-side-effect tool-call connectivity probe | `tier`, `provider`, `model` |
 | `dsh_session_close` | Explicitly destroy a persistent session (tombstone) | `session_id` |
 
@@ -450,10 +450,11 @@ Exit codes: `0` settled · `1` bad arguments or unreachable Hub · `2` deadline 
   "persistent_session_idle_timeout_minutes": 30,     // Idle TTL (1–1440 min)
   "preset_flash": "default",                         // DSH agent preset for flash
   "preset_pro": "default",                           // DSH agent preset for pro
+  "preset_readonly": "",                             // Optional preset override for permission="read-only" ("" = inherit tier preset)
   "custom_tiers": [],                                // Custom named tiers [{ id, provider, model, preset }] (explicit opt-in)
   "report_dir": "",                                  // Empty = <cwd>/.dsh-reports/
   "stall_timeout_sec": 180,                          // Silence watchdog in seconds (0 disables)
-  "on_approval": "abort",                            // abort | wait on approval/asked
+  "on_approval": "abort",                            // abort | deny | wait on approval/asked
   "max_steps": null,                                 // Hard step cap (null = unlimited)
   "max_output_tokens": null,                         // Hard output token cap (null = unlimited)
   "inline_max_chars": 50000,                         // >0 threshold | 0 force offload | -1 never offload

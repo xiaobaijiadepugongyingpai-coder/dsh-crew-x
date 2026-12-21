@@ -145,12 +145,15 @@ export function resolveWorkerPermission({
 
 /**
  * Resolve the effective agent preset:
- * explicit preset > built-in preset_flash/preset_pro > custom tier preset > 'default'.
+ * explicit preset > preset_readonly (when permission === 'read-only') > built-in preset_flash/preset_pro > custom tier preset > 'default'.
  *
- * @param {{ preset?: string | null, tier?: string, config?: Record<string, any> }} [options]
+ * @param {{ preset?: string | null, tier?: string, permission?: string | null, config?: Record<string, any> }} [options]
  */
-export function resolveEffectivePreset({ preset, tier = 'flash', config = {} } = {}) {
+export function resolveEffectivePreset({ preset, tier = 'flash', permission, config = {} } = {}) {
   if (typeof preset === 'string' && preset.trim() !== '') return preset.trim();
+  if (permission === 'read-only' && typeof config?.preset_readonly === 'string' && config.preset_readonly.trim() !== '') {
+    return config.preset_readonly.trim();
+  }
   const configured = tier === 'flash'
     ? config?.preset_flash
     : (tier === 'pro' ? config?.preset_pro : undefined);

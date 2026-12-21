@@ -34,6 +34,7 @@ import {
   resolvePersistedSessionPreset,
   snapshotEvents,
   summarizePersistentSession,
+  syncApprovalPolicy,
   validateSessionTurnBinding,
 } from './persistent-sessions.mjs';
 import { applyJobEvent } from './watchdogs.mjs';
@@ -165,7 +166,6 @@ export async function runPersistentAttempt(registry, rec, job, {
   job.aclDetected = false;
   job._allowAutoDegrade = Boolean(allowDegrade && perm.permission === 'auto');
   job._aclDegrading = false;
-
   const bailIfAborted = async () => {
     if (isTurnLive(registry, rec, job)) return false;
     // Only dispose a handle freshly opened by THIS attempt (never a live reused
@@ -228,6 +228,8 @@ export async function runPersistentAttempt(registry, rec, job, {
       }
     }
     await handle.agent.session.append('sandbox/mode', { mode: perm.effective_sandbox_mode });
+    if (await bailIfAborted()) return { aclFailed: false };
+    await syncApprovalPolicy(handle.agent.session, job.onApproval);
     if (await bailIfAborted()) return { aclFailed: false };
     job.permission = perm.permission;
     job.effective_sandbox_mode = perm.effective_sandbox_mode;
@@ -387,6 +389,8 @@ export function startPersistentTurn(registry, rec, spec) {
     lastEventMs: Date.now(),
     lastTool: null,
     blockedAction: null,
+    approvalDenials: 0,
+    deniedApprovals: [],
     modifiedFiles: [],
     _modifiedFilesSet: new Set(),
     _pendingWriteCalls: new Map(),
@@ -489,6 +493,8 @@ export function startPersistentTurn(registry, rec, spec) {
     job.currentTool = null;
     job.lastTool = null;
     job.blockedAction = null;
+    job.approvalDenials = 0;
+    job.deniedApprovals = [];
     job.aclDetected = false;
     job._aclDegrading = false;
     job._allowAutoDegrade = false;
@@ -557,7 +563,7 @@ export async function spawnPersistentSession(registry, spec = {}) {
   assertBindingAllowed({ provider, model }, cfg);
   await registry.ctx.get('loader')?.await();
   const presets = registry.ctx.get('agentPresets');
-  const wanted = resolveEffectivePreset({ preset: spec.preset, tier, config: cfg });
+  const wanted = resolveEffectivePreset({ preset: spec.preset, tier, permission: perm.permission, config: cfg });
   const presetId = presets === undefined
     ? undefined
     : (await presets.resolve(!wanted || wanted === 'default' ? undefined : wanted)).id;

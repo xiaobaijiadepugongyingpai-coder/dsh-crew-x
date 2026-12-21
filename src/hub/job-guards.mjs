@@ -19,6 +19,9 @@ export const DEFAULT_DISPOSE_TIMEOUT_MS = 5_000;
 /** No session event for this long means the worker stalled. `0` disables. */
 export const DEFAULT_STALL_TIMEOUT_SEC = 180;
 
+/** Maximum denied-approval audit records retained per job. */
+export const MAX_DENIED_APPROVALS = 20;
+
 /**
  * Operator-facing explanation for a dispose that overran its budget.
  *
@@ -151,7 +154,17 @@ export function resolveStallTimeoutSec(candidates, fallback = DEFAULT_STALL_TIME
 }
 
 /**
- * Resolve the approval policy: `'abort'` (default, fail-closed) or `'wait'`.
+ * Map a crew `on_approval` setting to DSH's durable `approval/policy` event value.
+ *
+ * @param {unknown} onApproval
+ * @returns {import('../types.d.ts').DshApprovalPolicy}
+ */
+export function dshApprovalPolicyFor(onApproval) {
+  return onApproval === 'deny' ? 'never' : 'ask';
+}
+
+/**
+ * Resolve the approval policy: `'abort'` (default, fail-closed), `'wait'`, or `'deny'`.
  *
  * An unrecognised value is NOT passed through — it degrades to the default, so
  * a typo can never turn an unattended escalation into an indefinite wait.
@@ -164,7 +177,7 @@ export function resolveOnApproval(candidates, fallback = 'abort') {
   for (const { value } of candidates) {
     if (typeof value !== 'string') continue;
     const mode = value.trim().toLowerCase();
-    if (mode === 'abort' || mode === 'wait') return mode;
+    if (mode === 'abort' || mode === 'wait' || mode === 'deny') return mode;
   }
   return fallback;
 }
@@ -331,6 +344,7 @@ export function settleJob(registry, job, { status, stopReason, error, result, re
   try { job._pendingWriteCalls?.clear?.(); } catch { /* not a Map yet */ }
 
   if (status !== undefined) job.status = status;
+  if (job.onApproval === 'deny') job.blockedAction = null;
   if (stopReason !== undefined) job.stopReason = stopReason;
   if (error !== undefined) job.error = error;
   // The transcript's last assistant message is the best answer the job had,

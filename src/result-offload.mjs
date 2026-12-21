@@ -360,6 +360,17 @@ export function formatReportMarkdown(job, { summaryMissing } = {}) {
   if (job?.dispose_timed_out != null) lines.push(`- dispose_timed_out: ${Boolean(job.dispose_timed_out)}`);
   const blockedAction = describeBlockedAction(job?.blockedAction);
   if (blockedAction) lines.push(`- blockedAction: ${blockedAction}`);
+  if (Number(job?.approvalDenials) > 0) {
+    lines.push(`- approvalDenials: ${job.approvalDenials}`);
+    if (Array.isArray(job?.deniedApprovals) && job.deniedApprovals.length > 0) {
+      const rendered = job.deniedApprovals
+        .map((entry) => describeBlockedAction(entry))
+        .filter(Boolean);
+      if (rendered.length > 0) {
+        lines.push('- deniedApprovals:', ...rendered.map((item) => `  - ${item}`));
+      }
+    }
+  }
   if (Array.isArray(job?.modifiedFiles) && job.modifiedFiles.length > 0) {
     lines.push('- modifiedFiles:', ...job.modifiedFiles.map((file) => `  - ${file}`));
   }

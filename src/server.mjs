@@ -46,13 +46,13 @@ const effortSchema = z.enum(['off', 'high', 'max']).optional().describe('Reasoni
 const workerSchema = z.string().optional().describe('Named CLI worker profile (e.g. "agy" or "grok"). Explicit opt-in only: set it when the user explicitly asks for that external coding CLI, never as a default. When set, dispatch bypasses tier/mode and runs the task through that CLI; the profile pins backend×model×effort. See dsh_worker_config output, worker_profiles field, for the available profiles.');
 const allowConcurrentCwdSchema = z.boolean().optional().describe('Allow this dispatch even though another running worker already holds the same cwd (workspace) lock. Default false: concurrent writers corrupt a shared repo, so the second dispatch is refused with the holder info instead of queueing. Set true only for read-only tasks (defaults permission to "read-only" and rejects non-read-only permissions).');
 const permissionSchema = z.enum(PERMISSIONS).optional().describe('Per-task DSH sandbox permission: "read-only" (no writes, skips Windows ACL grants; default when allow_concurrent_cwd=true), "workspace-write" (default when allow_concurrent_cwd=false; read/write inside cwd), "auto" (workspace-write with temporary git worktree fallback on Windows ACL failure), "full-access" (explicit opt-in only -> danger-full-access).');
-const presetSchema = z.string().optional().describe('Optional hub-mode agent preset id for this task (overrides session preset_flash / preset_pro).');
+const presetSchema = z.string().optional().describe('Optional hub-mode agent preset id for this task (overrides session preset_readonly / preset_flash / preset_pro).');
 const inlineLimitSchema = z.number().int().positive().optional().describe('Override the inline output-token threshold (default 1500 tokens; char threshold scales proportionally as round(inline_limit * 4000 / 1500), default 4000 chars). Outputs exceeding the threshold are offloaded to report_path with only summary + stats returned unless full_reply=true.');
 const fullReplySchema = z.boolean().optional().describe('When true, keep the full result text inline even when offloaded to report_path or when the job failed.');
 
 // ---------- execution primitives shared by the dispatch tools ----------
 const stallTimeoutSecSchema = z.number().int().min(0).max(7200).optional().describe('Seconds without session/event before aborting a stalled worker (default 180; 0 disables).');
-const onApprovalSchema = z.enum(['abort', 'wait']).optional().describe('Policy when DSH emits approval/asked: "abort" (default) fails fast with stopReason="approval_required"; "wait" keeps waiting.');
+const onApprovalSchema = z.enum(['abort', 'wait', 'deny']).optional().describe('Policy when DSH emits approval/asked: "abort" (default) fails fast with stopReason="approval_required"; "deny" pins DSH approval/policy="never" so escalations auto-reject in-band and the worker continues with allowed tools; "wait" keeps waiting.');
 const maxStepsSchema = z.number().int().positive().nullable().optional().describe('Hard cap on agent steps (null = unlimited, default null). Exceeding stops cleanly with stopReason="budget_exceeded".');
 const maxOutputTokensSchema = z.number().int().positive().nullable().optional().describe('Hard cap on cumulative output tokens (null = unlimited, default null). Exceeding stops cleanly with stopReason="budget_exceeded".');
 const inlineMaxCharsSchema = z.number().int().min(-1).optional().describe('Inline result char threshold (default 50000; 0 = always offload with heading index; -1 = never offload).');
@@ -79,6 +79,7 @@ function buildSessionConfig(base, overrides) {
     escalate_on_failure: base.escalate_on_failure,
     preset_flash: base.preset_flash ?? 'default',
     preset_pro: base.preset_pro ?? 'default',
+    preset_readonly: base.preset_readonly ?? '',
     report_dir: base.report_dir ?? '',
     flash_provider: base.flash_provider ?? '',
     flash_model: base.flash_model ?? '',
@@ -221,6 +222,7 @@ server.registerTool('dsh_worker_config', {
     escalate_on_failure: z.boolean().optional().describe('retry a failed blocking single flash run once on an allowed pro route'),
     preset_flash: z.string().optional().describe('hub-mode agent preset for flash workers (preset id, or "default")'),
     preset_pro: z.string().optional().describe('hub-mode agent preset for pro workers (preset id, or "default")'),
+    preset_readonly: z.string().optional().describe('Optional hub-mode agent preset for permission="read-only" workers (empty string inherits the selected tier preset)'),
     report_dir: z.string().optional().describe('Directory for offloaded worker reports (relative paths resolve against worker cwd; empty string restores <cwd>/.dsh-reports).'),
     flash_provider: z.string().optional().describe('Provider for flash. The final provider/model pair must match allowed_bindings; empty string clears this session override and is validated too.'),
     flash_model: z.string().optional().describe('Model for flash. The final provider/model pair must match allowed_bindings; empty string clears this session override and is validated too.'),

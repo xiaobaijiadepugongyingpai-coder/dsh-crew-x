@@ -2,7 +2,8 @@ export type TierName = 'flash' | 'pro';
 export type EffortLevel = 'off' | 'high' | 'max';
 export type CrewMode = 'auto' | 'hub';
 export type HubTarget = 'auto' | 'desktop' | 'web';
-export type OnApprovalPolicy = 'abort' | 'wait';
+export type OnApprovalPolicy = 'abort' | 'wait' | 'deny';
+export type DshApprovalPolicy = 'ask' | 'never';
 export type WorkerPermission = 'read-only' | 'workspace-write' | 'auto' | 'full-access';
 export type SandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access';
 export type JobStatus = 'running' | 'done' | 'failed' | 'cancelled' | 'needs_input';
@@ -47,6 +48,7 @@ export interface GlobalConfig {
   pro_model: string;
   preset_flash: string;
   preset_pro: string;
+  preset_readonly: string;
   report_dir: string;
   persistent_sessions: boolean;
   persistent_session_idle_timeout_enabled: boolean;
@@ -184,6 +186,13 @@ export interface ReportIndex {
   tail_summary: string;
 }
 
+export interface BlockedAction {
+  id: string | null;
+  toolName: string | null;
+  callId: string | null;
+  reason: string | null;
+}
+
 export interface JobRecord {
   id: string;
   sessionId?: string;
@@ -232,7 +241,9 @@ export interface JobRecord {
   lastEventAt?: string | null;
   lastEventMs?: number;
   lastTool?: string | null;
-  blockedAction?: unknown;
+  blockedAction?: BlockedAction | null;
+  approvalDenials?: number;
+  deniedApprovals?: BlockedAction[];
   aclDetected?: boolean;
   _allowAutoDegrade?: boolean;
   _aclDegrading?: boolean;
@@ -332,7 +343,9 @@ export interface JobView {
   durationMs?: number;
   modifiedFiles?: string[];
   reasoning_tokens?: number;
-  blockedAction?: unknown;
+  blockedAction?: BlockedAction | null;
+  approvalDenials?: number;
+  deniedApprovals?: BlockedAction[];
   questions?: unknown;
   activity?: {
     events: number;

@@ -108,6 +108,7 @@ export const GLOBAL_CONFIG_DEFAULTS = {
   // Hub-mode agent preset per tier: 'default' follows the DSH roster default.
   preset_flash: 'default',
   preset_pro: 'default',
+  preset_readonly: '',
   // Directory for offloaded large/failed worker reports ('' = <cwd>/.dsh-reports).
   report_dir: '',
   // Opt-in persistent DSH sessions (hub mode + Antigravity only). Off by
@@ -120,9 +121,7 @@ export const GLOBAL_CONFIG_DEFAULTS = {
   // Seconds without a session/event before a stalled worker is aborted
   // (0 disables the stall watchdog).
   stall_timeout_sec: 180,
-  // What to do when DSH emits approval/asked: 'abort' fails fast with
-  // stopReason="approval_required", 'wait' keeps waiting.
-  on_approval: 'abort',        // 'abort' | 'wait'
+  on_approval: 'abort',
   // Hard execution budgets: null = unlimited.
   max_steps: null,             // positive int | null (unlimited)
   max_output_tokens: null,     // positive int | null (unlimited)
@@ -213,7 +212,7 @@ function validateConfigValue(key, value) {
       assertEnum(key, value, ['auto', 'flash-only', 'pro-only']);
       return value;
     case 'on_approval':
-      assertEnum(key, value, ['abort', 'wait']);
+      assertEnum(key, value, ['abort', 'wait', 'deny']);
       return value;
     case 'hub_target':
       assertEnum(key, value, ['auto', 'desktop', 'web']);
@@ -259,6 +258,7 @@ function validateConfigValue(key, value) {
     case 'pro_model':
     case 'preset_flash':
     case 'preset_pro':
+    case 'preset_readonly':
     case 'report_dir':
       assertStringNoControl(key, value);
       return value;

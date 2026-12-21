@@ -22,7 +22,7 @@
 
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -39,6 +39,7 @@ process.env.HOME = ISOLATED_HOME;
 process.env.USERPROFILE = ISOLATED_HOME;
 delete process.env.DSH_CREW_MAX_PERMISSION;
 
+const hubMod = await import('../src/hub/index.mjs');
 const {
   WorkerRegistry,
   DEFAULT_DISPOSE_TIMEOUT_MS,
@@ -53,7 +54,7 @@ const {
   resolveOptionalCount,
   resolveStallTimeoutSec,
   settleJob,
-} = await import('../src/hub/index.mjs');
+} = hubMod;
 // The same guards are also importable directly; the hub re-exports them so
 // callers (and these tests) keep one entry point.
 const guards = await import('../src/hub/job-guards.mjs');
@@ -126,7 +127,7 @@ function makeCtx({ onFollowup, dispose } = {}) {
       header: { cwd: record.cwd },
       events: [],
       async append(type, data) {
-        log.appends.push({ type, mode: data?.mode, sessionId: options.sessionId });
+        log.appends.push({ type, mode: data?.mode, policy: data?.policy, sessionId: options.sessionId });
       },
     };
     const emit = (type, data) => {
@@ -223,6 +224,8 @@ test('the hub re-exports the lifecycle guards, so callers have one entry point',
     'DISPOSE_TIMEOUT_WARNING',
     'WRITE_TOOLS',
     'disposeHandleBounded',
+    'isJobLive',
+    'isTurnLive',
     'pendingWritePath',
     'resolveOnApproval',
     'resolveOptionalCount',
@@ -234,6 +237,8 @@ test('the hub re-exports the lifecycle guards, so callers have one entry point',
   // Identity, not just presence: a second module instance would break identity
   // checks (the realm rule the hub file documents).
   assert.equal(guards.disposeHandleBounded, disposeHandleBounded);
+  assert.equal(guards.isJobLive, hubMod.isJobLive);
+  assert.equal(guards.isTurnLive, hubMod.isTurnLive);
   assert.equal(guards.settleJob, settleJob);
   assert.equal(guards.resolveStallTimeoutSec, resolveStallTimeoutSec);
   assert.equal(guards.WRITE_TOOLS, WRITE_TOOLS);
@@ -1504,6 +1509,8 @@ test('one-shot cancel() signals agent.cancel({ kind: "user" }) before dispose wh
   registry.clearStallWatchdog(job);
 });
 
+
+
 test('cancelling a one-shot job during pre-turn whenIdle, model.select, or session.append never invokes followup and disposes once', async () => {
   const defer = () => {
     let resolve;
@@ -1709,4 +1716,308 @@ test('cancelling a one-shot job during createWorktree cleans up the orphaned wor
   assert.equal(removedWorktrees.length, 1);
   assert.equal(removedWorktrees[0]?.worktreePath, worktreePath);
   assert.equal(fake.log.followups.length, 1);
+});
+
+
+
+test('on_approval deny domain helpers map deny to never and abort/wait/unknown to ask', () => {
+  assert.equal(guards.MAX_DENIED_APPROVALS, 20);
+  assert.equal(typeof guards.dshApprovalPolicyFor, 'function');
+  assert.equal(hubMod.dshApprovalPolicyFor, guards.dshApprovalPolicyFor);
+
+  assert.equal(resolveOnApproval([{ value: 'deny' }]), 'deny');
+  assert.equal(resolveOnApproval([{ value: '  DENY ' }]), 'deny');
+  assert.equal(resolveOnApproval([{ value: 'unknown' }, { value: 'deny' }]), 'deny');
+  assert.equal(resolveOnApproval([{ value: 'ask' }]), 'abort');
+
+  assert.equal(guards.dshApprovalPolicyFor('deny'), 'never');
+  assert.equal(guards.dshApprovalPolicyFor('abort'), 'ask');
+  assert.equal(guards.dshApprovalPolicyFor('wait'), 'ask');
+  assert.equal(guards.dshApprovalPolicyFor('bogus'), 'ask');
+  assert.equal(guards.dshApprovalPolicyFor(undefined), 'ask');
+});
+
+test("one-shot on_approval: 'deny' appends approval/policy never, records bounded denials, clears blockedAction, and completes", async () => {
+  const fake = makeCtx({
+    onFollowup: async ({ emit }) => {
+      for (let i = 1; i <= 23; i += 1) {
+        emit('tool/call', { name: 'fl_bash', callId: `c-${i}` });
+        emit('approval/asked', { id: `req-${i}`, toolName: 'fl_bash', callId: `c-${i}`, reason: `escalation ${i}` });
+        emit('approval/decided', { id: `req-${i}`, outcome: 'rejected' });
+        emit('tool/result', { callId: `c-${i}`, error: 'approval rejected' });
+      }
+      emit('assistant/message', { message: { content: [{ type: 'text', text: 'completed with read tools' }] } });
+      emit('turn/end', { reason: { kind: 'completed' } });
+    },
+  });
+  const registry = makeRegistry(fake);
+
+  const job = await registry.spawn({
+    task: 'audit read-only',
+    cwd: WORKSPACE,
+    permission: 'read-only',
+    on_approval: 'deny',
+  });
+  await job.promise;
+
+  assert.equal(job.onApproval, 'deny');
+  assert.equal(job.status, 'done', `deny run must complete without aborting: ${job.error}`);
+  assert.equal(job.stopReason, 'completed');
+  assert.equal(fake.log.cancels.length, 0);
+  assert.deepEqual(
+    fake.log.appends.filter((a) => a.sessionId === job.sessionId).map((a) => ({ type: a.type, mode: a.mode, policy: a.policy })),
+    [
+      { type: 'sandbox/mode', mode: 'read-only', policy: undefined },
+      { type: 'approval/policy', mode: undefined, policy: 'never' },
+    ],
+  );
+
+  const view = registry.view(job, true);
+  assert.equal(view.blockedAction, undefined);
+  assert.equal(job.blockedAction, null);
+  assert.equal(view.approvalDenials, 23);
+  assert.equal(view.deniedApprovals.length, 20);
+  assert.equal(view.deniedApprovals[0].id, 'req-4');
+  assert.equal(view.deniedApprovals.at(-1).id, 'req-23');
+  assert.equal(view.result, 'completed with read tools');
+
+  const cleanFake = makeCtx();
+  const cleanRegistry = makeRegistry(cleanFake);
+  const cleanJob = await cleanRegistry.spawn({ task: 'no approvals', cwd: WORKSPACE, on_approval: 'deny' });
+  await cleanJob.promise;
+  const cleanView = cleanRegistry.view(cleanJob, true);
+  assert.equal(Object.hasOwn(cleanView, 'approvalDenials'), false);
+  assert.equal(Object.hasOwn(cleanView, 'deniedApprovals'), false);
+});
+
+test("approval/decided clears blockedAction in 'wait' (matching id only) while 'abort' preserves blockedAction and skips approval/policy", async () => {
+  let observedMidTurn = null;
+  const waitFake = makeCtx({
+    onFollowup: async ({ emit }) => {
+      emit('approval/asked', { id: 'req-w1', toolName: 'edit', callId: 'w1', reason: 'confirm edit' });
+      emit('approval/decided', { id: 'req-other', outcome: 'approved' });
+      observedMidTurn = soleJob(waitRegistry).blockedAction;
+      emit('approval/decided', { id: 'req-w1', outcome: 'approved' });
+      emit('assistant/message', { message: { content: [{ type: 'text', text: 'approved and done' }] } });
+      emit('turn/end', { reason: { kind: 'completed' } });
+    },
+  });
+  const waitRegistry = makeRegistry(waitFake);
+
+  const waitJob = await waitRegistry.spawn({ task: 'wait approval', cwd: WORKSPACE, on_approval: 'wait' });
+  await waitJob.promise;
+  assert.equal(waitJob.status, 'done');
+  assert.deepEqual(observedMidTurn, { id: 'req-w1', toolName: 'edit', callId: 'w1', reason: 'confirm edit' });
+  assert.equal(waitJob.blockedAction, null);
+  assert.equal(waitRegistry.view(waitJob, true).blockedAction, undefined);
+  assert.equal(waitFake.log.appends.some((a) => a.type === 'approval/policy'), false);
+
+  const abortFake = makeCtx({
+    onFollowup: async ({ emit }) => {
+      emit('approval/asked', { id: 'req-a1', toolName: 'bash', callId: 'a1', reason: 'needs root' });
+      emit('approval/decided', { id: 'req-a1', outcome: 'rejected' });
+      return never();
+    },
+  });
+  const abortRegistry = makeRegistry(abortFake);
+
+  const abortJob = await abortRegistry.spawn({ task: 'abort approval', cwd: WORKSPACE, on_approval: 'abort' });
+  assert.equal(await until(() => abortJob.settled, 4000), true);
+  assert.equal(abortJob.status, 'failed');
+  assert.equal(abortJob.stopReason, 'approval_required');
+  assert.deepEqual(abortRegistry.view(abortJob, true).blockedAction, {
+    id: 'req-a1', toolName: 'bash', callId: 'a1', reason: 'needs root',
+  });
+  assert.equal(abortFake.log.appends.some((a) => a.type === 'approval/policy'), false);
+});
+
+test('approval/decided with falsy or null id never clears a tracked blockedAction with a non-null id', async () => {
+  let afterZero = null;
+  let afterEmpty = null;
+  let afterNull = null;
+  let afterMissing = null;
+  let afterMatch = null;
+  let afterZeroMatch = null;
+  let afterUnidentifiedBlocked = null;
+  const fake = makeCtx({
+    onFollowup: async ({ emit }) => {
+      const job = soleJob(registry);
+      emit('approval/asked', { id: 'req-2', toolName: 'edit', callId: 'c2', reason: 'confirm edit' });
+      emit('approval/decided', { id: 0, outcome: 'rejected' });
+      afterZero = job.blockedAction;
+      emit('approval/decided', { id: '', outcome: 'rejected' });
+      afterEmpty = job.blockedAction;
+      emit('approval/decided', { id: null, outcome: 'approved' });
+      afterNull = job.blockedAction;
+      emit('approval/decided', { outcome: 'approved' });
+      afterMissing = job.blockedAction;
+      emit('approval/decided', { id: 'req-2', outcome: 'approved' });
+      afterMatch = job.blockedAction;
+
+      emit('approval/asked', { id: 0, toolName: 'bash', callId: 'c0', reason: 'zero id' });
+      emit('approval/decided', { id: 0, outcome: 'approved' });
+      afterZeroMatch = job.blockedAction;
+
+      emit('approval/asked', { toolName: 'bash', callId: 'c3', reason: 'no blocked id' });
+      emit('approval/decided', { id: null, outcome: 'approved' });
+      afterUnidentifiedBlocked = job.blockedAction;
+
+      emit('turn/end', { reason: { kind: 'completed' } });
+    },
+  });
+  const registry = makeRegistry(fake);
+
+  const job = await registry.spawn({ task: 'falsy decided ids', cwd: WORKSPACE, on_approval: 'wait' });
+  await job.promise;
+
+  assert.equal(job.status, 'done');
+  assert.deepEqual(afterZero, { id: 'req-2', toolName: 'edit', callId: 'c2', reason: 'confirm edit' });
+  assert.deepEqual(afterEmpty, { id: 'req-2', toolName: 'edit', callId: 'c2', reason: 'confirm edit' });
+  assert.deepEqual(afterNull, { id: 'req-2', toolName: 'edit', callId: 'c2', reason: 'confirm edit' });
+  assert.deepEqual(afterMissing, { id: 'req-2', toolName: 'edit', callId: 'c2', reason: 'confirm edit' });
+  assert.equal(afterMatch, null);
+  assert.equal(afterZeroMatch, null);
+  assert.equal(afterUnidentifiedBlocked, null);
+});
+
+test("on_approval: 'deny' completing as done without approval/decided clears blockedAction while retaining denial audit in view and report", async () => {
+  const fake = makeCtx({
+    onFollowup: async ({ emit }) => {
+      emit('tool/call', { name: 'fl_bash', callId: 'c-no-decided' });
+      emit('approval/asked', { id: 'req-no-decided', toolName: 'fl_bash', callId: 'c-no-decided', reason: 'read-only bash' });
+      emit('tool/result', { callId: 'c-no-decided', error: 'approval rejected' });
+      emit('assistant/message', { message: { content: [{ type: 'text', text: 'finished via read-only tools' }] } });
+      emit('turn/end', { reason: { kind: 'completed' } });
+    },
+  });
+  const registry = makeRegistry(fake);
+
+  const job = await registry.spawn({
+    task: 'deny without approval/decided',
+    cwd: WORKSPACE,
+    permission: 'read-only',
+    on_approval: 'deny',
+  });
+  await job.promise;
+
+  assert.equal(job.status, 'done');
+  assert.equal(job.blockedAction, null);
+  const view = registry.view(job, true);
+  assert.equal(view.blockedAction, undefined);
+  assert.equal(view.approvalDenials, 1);
+  assert.deepEqual(view.deniedApprovals, [{
+    id: 'req-no-decided', toolName: 'fl_bash', callId: 'c-no-decided', reason: 'read-only bash',
+  }]);
+
+  assert.ok(typeof job.report_path === 'string' && job.report_path.length > 0);
+  const reportMarkdown = readFileSync(job.report_path, 'utf8');
+  assert.equal(reportMarkdown.includes('- blockedAction:'), false);
+  assert.match(reportMarkdown, /- approvalDenials: 1\b/);
+  assert.match(reportMarkdown, /- deniedApprovals:/);
+  assert.match(reportMarkdown, /req-no-decided/);
+});
+
+test("one-shot cancelled while awaiting approval/policy: 'never' does not trigger followup", async () => {
+  const fake = makeCtx();
+  let releaseNeverAppend;
+  const neverGate = new Promise((resolve) => { releaseNeverAppend = resolve; });
+  let neverStarted = false;
+  const origCreate = fake.ctx.agents.create;
+  fake.ctx.agents.create = async (options) => {
+    const handle = await origCreate(options);
+    const origAppend = handle.agent.session.append.bind(handle.agent.session);
+    handle.agent.session.append = async (type, data) => {
+      const out = await origAppend(type, data);
+      if (type === 'approval/policy' && data?.policy === 'never') {
+        neverStarted = true;
+        await neverGate;
+      }
+      return out;
+    };
+    return handle;
+  };
+  const registry = makeRegistry(fake);
+
+  const job = await registry.spawn({
+    task: 'cancel during policy append',
+    cwd: WORKSPACE,
+    permission: 'read-only',
+    on_approval: 'deny',
+  });
+  assert.equal(await until(() => neverStarted, 4000), true);
+
+  await registry.cancel(job.id);
+  releaseNeverAppend();
+  await job.promise;
+
+  assert.equal(job.status, 'cancelled');
+  assert.equal(fake.log.followups.length, 0);
+});
+
+test('late handleApprovalAsked after settleJob does not mutate blockedAction or publish for deny or wait', async () => {
+  for (const mode of ['deny', 'wait']) {
+    let publishCalls = 0;
+    const fake = makeCtx();
+    const registry = new WorkerRegistry(fake.ctx, { publish() { publishCalls += 1; } }, { reaperIntervalMs: 0 });
+    const job = {
+      id: `job-late-${mode}`,
+      status: 'running',
+      settled: false,
+      _aborting: false,
+      _aclDegrading: false,
+      onApproval: mode,
+      blockedAction: null,
+      approvalDenials: 0,
+      deniedApprovals: [],
+      texts: [],
+      waiters: [],
+      _disposers: [],
+      _pendingWriteCalls: new Map(),
+    };
+    settleJob(registry, job, { status: 'done', stopReason: 'completed' });
+    publishCalls = 0;
+
+    await registry.handleApprovalAsked(job, {
+      type: 'approval/asked',
+      data: { id: 'req-late', toolName: 'bash', callId: 'c-late', reason: 'late event' },
+    });
+
+    assert.equal(job.blockedAction, null, `${mode}: late event must not set blockedAction`);
+    assert.equal(job.approvalDenials, 0, `${mode}: late event must not increment approvalDenials`);
+    assert.deepEqual(job.deniedApprovals, [], `${mode}: late event must not append deniedApprovals`);
+    assert.equal(publishCalls, 0, `${mode}: late event must not publish`);
+  }
+});
+
+test("settleJob on a 'deny' job failing with budget_exceeded clears blockedAction while preserving approvalDenials and deniedApprovals", async () => {
+  const fake = makeCtx({
+    onFollowup: async ({ emit }) => {
+      emit('step/start', { turn: 1, step: 1 });
+      emit('tool/call', { name: 'fl_bash', callId: 'c-b1' });
+      emit('approval/asked', { id: 'req-b1', toolName: 'fl_bash', callId: 'c-b1', reason: 'read-only bash' });
+      emit('step/start', { turn: 1, step: 2 });
+      return never();
+    },
+  });
+  const registry = makeRegistry(fake);
+
+  const job = await registry.spawn({
+    task: 'deny hits budget_exceeded',
+    cwd: WORKSPACE,
+    permission: 'read-only',
+    on_approval: 'deny',
+    max_steps: 1,
+  });
+  assert.equal(await until(() => job.settled, 4000), true);
+
+  assert.equal(job.status, 'failed');
+  assert.equal(job.stopReason, 'budget_exceeded');
+  assert.equal(job.blockedAction, null);
+
+  const view = registry.view(job, true);
+  assert.equal(view.blockedAction, undefined);
+  assert.equal(view.approvalDenials, 1);
+  assert.deepEqual(view.deniedApprovals, [{
+    id: 'req-b1', toolName: 'fl_bash', callId: 'c-b1', reason: 'read-only bash',
+  }]);
 });

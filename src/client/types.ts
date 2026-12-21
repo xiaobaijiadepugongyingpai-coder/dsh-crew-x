@@ -5,6 +5,7 @@ export type DefaultEffort = 'off' | 'high' | 'max';
 export type ExecutionMode = 'auto' | 'hub';
 export type TierPolicy = 'auto' | 'flash-only' | 'pro-only';
 export type HubTarget = 'auto' | 'desktop' | 'web';
+export type OnApprovalPolicy = 'abort' | 'wait' | 'deny';
 
 export interface CustomProvider {
   id: string;
@@ -45,12 +46,13 @@ export interface CrewConfig {
   pro_model: string;
   preset_flash: string;
   preset_pro: string;
+  preset_readonly?: string;
   report_dir?: string;
   persistent_sessions: boolean;
   persistent_session_idle_timeout_enabled: boolean;
   persistent_session_idle_timeout_minutes: number;
   stall_timeout_sec?: number;
-  on_approval?: 'abort' | 'wait';
+  on_approval?: OnApprovalPolicy;
   max_steps?: number | null;
   max_output_tokens?: number | null;
   inline_max_chars?: number;
