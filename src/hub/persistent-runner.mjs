@@ -7,6 +7,9 @@
 // relative modules.
 
 import { randomUUID } from 'node:crypto';
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { isAbsoluteCwd, canonicalCwd } from '../paths.mjs';
 import { installWorkerQuestionHandoff } from '../worker-question.mjs';
 import {
@@ -61,6 +64,72 @@ export const DEFAULT_REAPER_INTERVAL_MS = 30_000;
 export const DEFAULT_IDLE_TIMEOUT_MINUTES = 30;
 export const MAX_IDLE_TIMEOUT_MINUTES = 1440;
 
+/** Dynamic path to the persisted closed-session tombstone table (M-22). */
+export function defaultClosedSessionsFile() {
+  return join(homedir(), '.config', 'dsh-crew', 'closed-sessions.json');
+}
+
+/**
+ * Load persisted closed-session tombstones (bounded to CLOSED_SESSIONS_LIMIT).
+ * Never throws; missing or corrupt files return an empty Map.
+ *
+ * @param {string | null | undefined} file
+ * @returns {Map<string, { closedAt: number, reason: string | null }>}
+ */
+export function loadClosedSessions(file) {
+  const map = new Map();
+  if (typeof file !== 'string' || file === '') return map;
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return map;
+    const entries = Array.isArray(parsed.entries) ? parsed.entries : [];
+    for (const item of entries.slice(-CLOSED_SESSIONS_LIMIT)) {
+      if (!item || typeof item !== 'object') continue;
+      if (typeof item.id !== 'string' || item.id === '') continue;
+      const closedAt = Number.isFinite(item.closedAt) ? item.closedAt : 0;
+      const reason = typeof item.reason === 'string' ? item.reason : null;
+      map.set(item.id, { closedAt, reason });
+    }
+  } catch {
+    // Missing or unreadable tombstone store starts empty.
+  }
+  return map;
+}
+
+/**
+ * Atomically persist closed-session tombstones (bounded to CLOSED_SESSIONS_LIMIT).
+ * Best effort: never throws during session close.
+ *
+ * @param {string | null | undefined} file
+ * @param {Map<string, { closedAt: number, reason: string | null }>} map
+ */
+export function saveClosedSessions(file, map) {
+  if (typeof file !== 'string' || file === '' || !(map instanceof Map)) return false;
+  const entries = [...map.entries()]
+    .slice(-CLOSED_SESSIONS_LIMIT)
+    .map(([id, meta]) => ({
+      id,
+      closedAt: Number.isFinite(meta?.closedAt) ? meta.closedAt : Date.now(),
+      reason: typeof meta?.reason === 'string' ? meta.reason : null,
+    }));
+  const payload = JSON.stringify({ version: 1, entries }, null, 2) + '\n';
+  const tmp = `${file}.tmp-${process.pid}-${randomUUID()}`;
+  try {
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    writeFileSync(tmp, payload, { flag: 'wx', mode: 0o600 });
+    try {
+      renameSync(tmp, file);
+    } catch {
+      writeFileSync(file, payload, { mode: 0o600 });
+    }
+    return true;
+  } catch {
+    return false;
+  } finally {
+    try { rmSync(tmp, { force: true }); } catch {}
+  }
+}
+
 /** Minutes for the idle reaper, clamped to the documented 1..1440 range. */
 export function clampIdleMinutes(value) {
   const n = Number(value);
@@ -109,7 +178,7 @@ export async function openAgentHandle(registry, rec, { attemptCwd, attemptSessio
       installModelSelection(agentCtx, rec.selectionRef);
       const presets = registry.ctx.get('agentPresets');
       if (presets !== undefined) await presets.mount(agentCtx, presetId);
-      const job = () => rec.activeJob;
+      const job = () => (handleRef.current !== null && rec.handle === handleRef.current ? rec.activeJob : null);
       installWorkerQuestionHandoff(agentCtx, job, () => registry.publish());
       registry.installRecordEventListeners(
         rec,
@@ -121,8 +190,6 @@ export async function openAgentHandle(registry, rec, { attemptCwd, attemptSessio
   handleRef.current = handle;
   if (isTurnLive(registry, rec, turnJob)) {
     rec.handle = handle;
-  }
-  if (isJobLive(turnJob)) {
     turnJob.handle = handle;
   }
   return handle;
@@ -184,8 +251,8 @@ export async function runPersistentAttempt(registry, rec, job, {
     }
     if (await bailIfAborted()) return { aclFailed: false };
     await handle.agent.whenIdle();
-    job._drainingPriorTurn = false;
     if (await bailIfAborted()) return { aclFailed: false };
+    job._drainingPriorTurn = false;
     if (typeof handle?.agent?.session?.append !== 'function') {
       throw new Error('agent session does not support sandbox/mode append');
     }
@@ -481,6 +548,8 @@ export function startPersistentTurn(registry, rec, spec) {
     job._aclDegrading = false;
     job._allowAutoDegrade = false;
     job._drainingPriorTurn = false;
+    job.modifiedFiles = [];
+    job._modifiedFilesSet.clear();
     job._pendingWriteCalls.clear();
     job._activeTools?.clear?.();
     job.texts = [];
@@ -539,7 +608,9 @@ export async function spawnPersistentSession(registry, spec = {}) {
     allowConcurrentCwd: Boolean(spec.allowConcurrentCwd ?? spec.allow_concurrent_cwd),
     maxPermission: spec.maxPermission ?? spec.max_permission,
   });
-  if (!isAbsoluteCwd(spec.cwd)) throw new Error('cwd must be an absolute path');
+  if (!isAbsoluteCwd(spec.cwd)) {
+    throw new HubRequestError('cwd must be an absolute path', { status: 400, code: 'INVALID_CWD' });
+  }
   const cwdPath = canonicalCwd(spec.cwd);
   const bound = resolveTierBinding(tier, cfg);
   const provider = nonBlank(spec.provider) ?? bound.provider;
@@ -606,7 +677,7 @@ export async function spawnPersistentTurn(registry, spec = {}) {
   if (rec.status === 'running') {
     throw new HubRequestError('session is busy', { status: 409, code: 'SESSION_BUSY' });
   }
-  if (rec.status === 'closed') {
+  if (rec.status === 'closed' || rec.status === 'closing') {
     throw new HubRequestError('session is closed', { status: 409, code: 'SESSION_CLOSED' });
   }
   // A settled turn leaves its job in `activeJob`; this record is admitted as
@@ -622,7 +693,7 @@ export async function spawnPersistentTurn(registry, spec = {}) {
       throw new HubRequestError('cwd must be an absolute path', { status: 400, code: 'INVALID_CWD' });
     }
     const explicitPreset = await registry.canonicalPresetId(spec.preset);
-    if (rec.status === 'closed' || registry.closedSessions.has(sessionId)) {
+    if (rec.status === 'closed' || rec.status === 'closing' || registry.closedSessions.has(sessionId)) {
       throw new HubRequestError('session is closed', { status: 409, code: 'SESSION_CLOSED' });
     }
     validateSessionTurnBinding({
@@ -760,7 +831,7 @@ export async function recoverPersistentSessionOnce(registry, sessionId, spec = {
         if (presets !== undefined && persistedPreset !== undefined && persistedPreset !== null) {
           await presets.mount(agentCtx, persistedPreset);
         }
-        const jobOrGetter = () => rec.activeJob;
+        const jobOrGetter = () => (handleRef.current !== null && rec.handle === handleRef.current ? rec.activeJob : null);
         installWorkerQuestionHandoff(agentCtx, jobOrGetter, () => registry.publish());
         registry.installRecordEventListeners(
           rec,
@@ -799,23 +870,45 @@ export function rememberClosedSession(registry, sessionId, reason) {
 }
 
 /**
- * Destroy one persistent session. The map mutation and the tombstone happen
- * synchronously (so `reapIdleSessions` can be driven from a test); only the
- * runtime teardown is awaited.
+ * Destroy one persistent session.
+ *
+ * Seam B (M-22):
+ * - During async handle disposal the record stays visible in
+ *   `persistentSessions` with `status: 'closing'` so callers never observe a
+ *   visibility gap, while new turns are rejected with 409 SESSION_CLOSED.
+ * - Closed tombstones are persisted atomically to disk when
+ *   `registry.closedSessionsFile` is configured, preventing Hub restart from
+ *   resurrecting closed sessions.
+ * - When `onlyIfKnown` is true (anonymous HTTP `POST /sessions/:id/close`),
+ *   non-existent/forged session IDs do NOT record tombstones (preventing a
+ *   1000-fake-ID eviction attack).
+ *
+ * M-20: bounded `disposeJobHandle()` finishes before `settleJob()` wakes
+ * waiters on any active turn.
  *
  * @param {any} registry
  * @param {string} sessionId
- * @param {{ reason?: string }} [options]
+ * @param {{ reason?: string, onlyIfKnown?: boolean }} [options]
  */
-export async function closePersistentSession(registry, sessionId, { reason } = {}) {
+export async function closePersistentSession(registry, sessionId, { reason, onlyIfKnown = false } = {}) {
   const rec = registry.persistentSessions.get(sessionId);
+  if (rec === undefined && onlyIfKnown) {
+    if (registry.closedSessions.has(sessionId)) {
+      return { session_id: sessionId, closed: true };
+    }
+    const persistedWt = detectPersistedWorktree({ sessionId, baseDir: registry.worktreeBaseDir });
+    if (persistedWt === null) {
+      return { session_id: sessionId, closed: false, not_found: true };
+    }
+  }
   let handle = null;
+  let active = null;
   if (rec !== undefined) {
-    rec.status = 'closed';
+    rec.status = 'closing';
     rec.lastActiveAt = Date.now();
     handle = rec.handle;
     rec.handle = null;
-    const active = rec.activeJob;
+    active = rec.activeJob;
     rec.activeJob = null;
     if (active !== null && active !== undefined) {
       registry.clearTurnWatchdog(active);
@@ -824,16 +917,31 @@ export async function closePersistentSession(registry, sessionId, { reason } = {
         if (!active._aborting) {
           try { active.handle?.agent?.cancel?.({ kind: 'user' }); } catch {}
         }
+        active._aborting = true;
+      }
+    }
+  }
+  registry.rememberClosedSession(sessionId, reason);
+  saveClosedSessions(registry.closedSessionsFile, registry.closedSessions);
+  registry.publish();
+  try {
+    if (handle !== null) await registry.disposeJobHandle(active, handle, { publish: false });
+  } finally {
+    if (active !== null && active !== undefined && !active.settled) {
+      if (active.status === 'running' || active.status === 'needs_input') {
         settleJob(registry, active, { status: 'cancelled', stopReason: 'cancelled', error: 'session closed', rec });
-      } else if (!active.settled) {
+      } else {
         settleJob(registry, active, { status: active.status, rec });
       }
     }
-    registry.persistentSessions.delete(sessionId);
+    if (rec !== undefined) {
+      rec.status = 'closed';
+      if (registry.persistentSessions.get(sessionId) === rec) {
+        registry.persistentSessions.delete(sessionId);
+      }
+    }
+    registry.publish();
   }
-  registry.rememberClosedSession(sessionId, reason);
-  if (handle !== null) await registry.disposeJobHandle(null, handle);
-  registry.publish();
   return { session_id: sessionId, closed: true };
 }
 
@@ -842,17 +950,18 @@ export function listPersistentSessions(registry) {
 }
 
 /**
- * Close sessions idle past the configured timeout. Never touches a running
- * session, and an explicit `false` in the panel disables reaping entirely.
+ * Close sessions idle past the configured timeout. Never touches a running or
+ * already-closing session, and an explicit `false` in the panel disables
+ * reaping unless `persistent_sessions` itself is disabled (Seam A / M-21).
  */
 export function reapIdleSessions(registry, now = Date.now()) {
   const cfg = registry.getConfig?.() ?? {};
-  if (cfg?.persistent_session_idle_timeout_enabled === false) return [];
+  if (cfg?.persistent_session_idle_timeout_enabled === false && cfg?.persistent_sessions !== false) return [];
   const minutes = clampIdleMinutes(cfg?.persistent_session_idle_timeout_minutes);
   const timeoutMs = minutes * 60_000;
   const closed = [];
   for (const rec of [...registry.persistentSessions.values()]) {
-    if (rec.status === 'running') continue;
+    if (rec.status === 'running' || rec.status === 'closing') continue;
     const idleSince = typeof rec.lastActiveAt === 'number' ? rec.lastActiveAt : now;
     if (now - idleSince < timeoutMs) continue;
     closed.push(rec.sessionId);

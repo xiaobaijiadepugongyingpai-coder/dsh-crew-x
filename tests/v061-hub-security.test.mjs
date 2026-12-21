@@ -208,25 +208,38 @@ test('#2 POST /jobs/:id/cancel requires application/json unconditionally, even w
   assert.deepEqual(cancelCalls, ['job-x'], 'the decoded id reaches hub.cancel');
 });
 
-test('#2 isLoopbackRequest validates a supplied Origin as a bare loopback http(s) origin', () => {
-  const withOrigin = (origin) => ({
+test('#2 isLoopbackRequest validates a supplied Origin as a bare loopback http(s) origin matching Host', () => {
+  const withOrigin = (origin, host = '127.0.0.1:3080') => ({
     socket: { remoteAddress: '127.0.0.1' },
-    headers: origin === undefined ? { host: '127.0.0.1:3080' } : { host: '127.0.0.1:3080', origin },
+    headers: origin === undefined ? { host } : { host, origin },
   });
 
   const allowedOrigins = [
-    'http://localhost:3080',
-    'http://127.0.0.1:3080',
-    'http://[::1]:3080',
-    'https://127.0.0.2:8443',
-    'https://localhost',
-    'http://127.8.9.10:3080',
+    ['http://localhost:3080', 'localhost:3080'],
+    ['http://localhost.:3080', 'localhost:3080'],
+    ['http://localhost:3080', 'localhost.:3080'],
+    ['http://127.0.0.1:3080', '127.0.0.1:3080'],
+    ['http://[::1]:3080', '[::1]:3080'],
+    ['https://127.0.0.2:8443', '127.0.0.2:8443'],
+    ['https://localhost', 'localhost'],
+    ['http://127.8.9.10:3080', '127.8.9.10:3080'],
   ];
-  for (const origin of allowedOrigins) {
+  for (const [origin, host] of allowedOrigins) {
     assert.equal(isLoopbackOrigin(origin), true, `${origin} must be an allowed loopback origin`);
-    assert.equal(isLoopbackRequest(withOrigin(origin)), true, `${origin} must be allowed`);
+    assert.equal(isLoopbackRequest(withOrigin(origin, host)), true, `${origin} matching ${host} must be allowed`);
   }
-  assert.equal(isLoopbackRequest(withOrigin(undefined)), true, 'no Origin header preserves the existing guard');
+  assert.equal(isLoopbackRequest(withOrigin(undefined)), true, 'no Origin header preserves the existing guard (incl. DSH Desktop I-07)');
+
+  // L-20: cross-port and cross-host loopback Origins must be refused.
+  for (const [origin, host] of [
+    ['http://127.0.0.1:9999', '127.0.0.1:3080'],
+    ['http://localhost:3080', '127.0.0.1:3080'],
+    ['https://127.0.0.2:8443', '127.0.0.1:3080'],
+    ['https://localhost', '127.0.0.1:3080'],
+    ['dsh-app://app', '127.0.0.1:3080'],
+  ]) {
+    assert.equal(isLoopbackRequest(withOrigin(origin, host)), false, `${origin} against ${host} must be refused`);
+  }
 
   const refusedOrigins = [
     'null', 'NULL', 'Null',
@@ -252,6 +265,7 @@ test('#2 isLoopbackRequest validates a supplied Origin as a bare loopback http(s
     'file://localhost',
     'javascript:alert(1)',
     'http://[::1]:bad',
+    'dsh-app://app',
     123,
     null,
     ['http://localhost:3080'],
@@ -265,7 +279,7 @@ test('#2 isLoopbackRequest validates a supplied Origin as a bare loopback http(s
   // The peer/Host checks still apply independently of Origin, and IPv4-mapped / zone-id loopback peers work.
   assert.equal(isLoopbackRequest({
     socket: { remoteAddress: '::ffff:127.0.0.1' },
-    headers: { host: '127.0.0.1:3080', origin: 'http://localhost:3080' },
+    headers: { host: '127.0.0.1:3080', origin: 'http://127.0.0.1:3080' },
   }), true, 'IPv4-mapped loopback remoteAddress is allowed');
   assert.equal(isLoopbackRequest({
     socket: { remoteAddress: '::1%lo0' },
@@ -273,7 +287,7 @@ test('#2 isLoopbackRequest validates a supplied Origin as a bare loopback http(s
   }), true, 'IPv6 loopback remoteAddress with zone id is allowed');
   assert.equal(isLoopbackRequest({
     socket: { remoteAddress: '10.1.2.3' },
-    headers: { host: '127.0.0.1:3080', origin: 'http://localhost:3080' },
+    headers: { host: '127.0.0.1:3080', origin: 'http://127.0.0.1:3080' },
   }), false, 'a non-loopback peer stays refused');
   assert.equal(isLoopbackRequest({
     socket: { remoteAddress: '127.0.0.1' },
@@ -304,16 +318,18 @@ test('#2 routes return 403 for hostile Origin values and 200 for loopback or abs
     assert.equal(jobsAnswer.status, 403, `jobs must refuse Origin ${JSON.stringify(origin)}`);
   }
 
-  for (const origin of [
-    'http://localhost:3080',
-    'http://127.0.0.1:3080',
-    'http://[::1]:3080',
-    'https://127.0.0.2:8443',
+  for (const [origin, host] of [
+    ['http://localhost:3080', 'localhost:3080'],
+    ['http://127.0.0.1:3080', '127.0.0.1:3080'],
+    ['http://[::1]:3080', '[::1]:3080'],
+    ['https://127.0.0.2:8443', '127.0.0.2:8443'],
   ]) {
-    const answer = await callRoute(ping, { origin });
-    assert.equal(answer.status, 200, `ping must allow Origin ${origin}`);
+    const answer = await callRoute(ping, { origin, host });
+    assert.equal(answer.status, 200, `ping must allow Origin ${origin} matching Host ${host}`);
     assert.equal(answer.body.ok, true);
   }
+  const crossPort = await callRoute(ping, { origin: 'http://127.0.0.1:9999', host: '127.0.0.1:3080' });
+  assert.equal(crossPort.status, 403, 'cross-port loopback Origin must be refused');
   const noOrigin = await callRoute(ping, {});
   assert.equal(noOrigin.status, 200, 'a request without Origin is still allowed');
 });

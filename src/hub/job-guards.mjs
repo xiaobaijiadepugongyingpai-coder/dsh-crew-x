@@ -63,8 +63,8 @@ export const FILE_MUTATION_OPERATIONS = new Set([
   'patch',
 ]);
 
-/** Stop reasons after which the underlying handle may be wedged. */
-const ABNORMAL_ABORT_REASONS = new Set(['stalled', 'timeout', 'approval_required', 'budget_exceeded']);
+/** Stop reasons after which the underlying handle may be wedged or still draining. */
+const ABNORMAL_ABORT_REASONS = new Set(['stalled', 'timeout', 'approval_required', 'budget_exceeded', 'cancelled']);
 
 /** True while a job is still active and has not settled, aborted, cancelled, or paused for input. */
 export function isJobLive(job) {

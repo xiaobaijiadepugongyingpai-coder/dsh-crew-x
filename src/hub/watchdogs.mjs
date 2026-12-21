@@ -208,7 +208,13 @@ export function applyJobEvent(job, event, markAcl) {
     }
     case 'tool/result': {
       const { callId, failed, error, metaPaths } = extractToolResultInfo(event.data);
-      if (error !== undefined && error !== null && detectWindowsAclFailure(error)) markAcl();
+      // DSH 0.3 may report Windows ACL failures solely via `isError: true` +
+      // `resultBlock` text / `meta.sandbox.runnerFailed` without top-level `data.error` (M-25).
+      // Still strictly gated on failure so successful read_file/grep output never matches.
+      if (failed || event.data?.meta?.sandbox?.runnerFailed === true) {
+        const blocks = Array.isArray(event.data?.message?.content) ? event.data.message.content : [];
+        if (detectWindowsAclFailure([error, ...blocks, event.data?.meta])) markAcl();
+      }
       let pendingPath = null;
       if (job._pendingWriteCalls instanceof Map && callId !== null) {
         pendingPath = job._pendingWriteCalls.get(callId) ?? null;
@@ -441,6 +447,7 @@ export function installAgentEventListeners(registry, agentCtx, { getJob, rec = n
     const job = getJob();
     if (job === null || job === undefined || job.status !== 'running') return null;
     if (job.settled || job._aborting || job._aclDegrading || job._drainingPriorTurn === true) return null;
+    if (rec !== null && rec !== undefined && !stillOwnsTurn(rec, job)) return null;
     return job;
   };
   const markAcl = (job) => {
@@ -550,7 +557,7 @@ export async function abortForBudget(registry, job, rec = null, reason = 'budget
  * merely denying the escalation.
  */
 export async function handleApprovalAsked(registry, job, event, rec = null) {
-  if (!job || job.settled || job._aborting || job._aclDegrading) return;
+  if (!job || job.settled || job._aborting || job._aclDegrading || job.status !== 'running') return;
   const action = describeBlockedAction(job, event);
   job.blockedAction = action;
   if (job.onApproval === 'wait') {
@@ -646,6 +653,7 @@ export function stillOwnsTurn(rec, job) {
 export function armTurnWatchdog(registry, rec, job, spec = {}) {
   const { ms, source } = resolveTurnTimeoutMs([
     { value: spec.turnTimeoutMs, source: 'turn' },
+    { value: rec?.turnTimeoutMs, source: 'session' },
     { value: registry.persistentTurnTimeoutMs, source: 'config' },
   ]);
   // Always record the resolved budget, including a disabled one, so the value

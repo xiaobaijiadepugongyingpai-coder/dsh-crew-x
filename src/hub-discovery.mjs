@@ -7,9 +7,9 @@
 // dynamically whenever probing or reconnecting after a restart.
 
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 
 export const DEFAULT_DISCOVERY_FILE = join(homedir(), '.config', 'dsh-crew', 'hub.json');
 
@@ -24,6 +24,35 @@ export const DEFAULT_HUB_BOOT_LOCK_FILE = join(homedir(), '.config', 'dsh-crew',
 
 // stdout/stderr of the spawned managed hub, tail-read for boot failure reports.
 export const DEFAULT_MANAGED_HUB_LOG_FILE = join(homedir(), '.config', 'dsh-crew', 'managed-hub.log');
+
+/** Dynamic path helpers that resolve `homedir()` at call time (L-16). */
+export function defaultDiscoveryFile() {
+  return join(homedir(), '.config', 'dsh-crew', 'hub.json');
+}
+
+export function defaultManagedDiscoveryFile() {
+  return join(homedir(), '.config', 'dsh-crew', 'managed-hub.json');
+}
+
+export function defaultHubBootLockFile() {
+  return join(homedir(), '.config', 'dsh-crew', 'hub-boot.lock');
+}
+
+export function defaultManagedHubLogFile() {
+  return join(homedir(), '.config', 'dsh-crew', 'managed-hub.log');
+}
+
+const WIN_LOCK_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+const SLEEP_I32 = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSyncMs(ms) {
+  try {
+    Atomics.wait(SLEEP_I32, 0, 0, ms);
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) { /* fallback busy wait */ }
+  }
+}
 
 function decodeMapped127Ipv4(bareHost) {
   const dotted = /^::ffff:(127(?:\.\d{1,3}){3})$/.exec(bareHost);
@@ -150,15 +179,15 @@ function readDiscoveryAt(file) {
  * Read and validate ~/.config/dsh-crew/hub.json. Never throws; malformed,
  * missing, or non-loopback entries return `null`.
  */
-export function readHubDiscovery({ file = DEFAULT_DISCOVERY_FILE } = {}) {
+export function readHubDiscovery({ file = defaultDiscoveryFile() } = {}) {
   return readDiscoveryAt(file);
 }
 
 /**
  * Read and validate the managed-hub discovery record. Same validation and
- * shape as `readHubDiscovery`, defaulting to DEFAULT_MANAGED_DISCOVERY_FILE.
+ * shape as `readHubDiscovery`, defaulting to defaultManagedDiscoveryFile().
  */
-export function readManagedHubDiscovery({ file = DEFAULT_MANAGED_DISCOVERY_FILE } = {}) {
+export function readManagedHubDiscovery({ file = defaultManagedDiscoveryFile() } = {}) {
   return readDiscoveryAt(file);
 }
 
@@ -170,7 +199,7 @@ export function readManagedHubDiscovery({ file = DEFAULT_MANAGED_DISCOVERY_FILE 
  * @param {{ url?: string, pid?: number, startedAt?: string, kind?: string, profile?: string, managed?: boolean, file?: string }} [options]
  * @returns {HubDiscoveryEntry}
  */
-export function writeHubDiscovery({ url, pid = process.pid, startedAt, kind, profile, managed, file = DEFAULT_DISCOVERY_FILE } = {}) {
+export function writeHubDiscovery({ url, pid = process.pid, startedAt, kind, profile, managed, file = defaultDiscoveryFile() } = {}) {
   const normalized = normalizeLoopbackHubUrl(url);
   if (normalized === null) {
     throw new Error('hub discovery URL must be a loopback http(s) URL with an explicit port');
@@ -193,9 +222,19 @@ export function writeHubDiscovery({ url, pid = process.pid, startedAt, kind, pro
   const tmp = `${file}.tmp-${process.pid}-${Date.now()}-${randomBytes(6).toString('hex')}`;
   try {
     writeFileSync(tmp, payload, { flag: 'wx', mode: 0o600 });
-    try {
-      renameSync(tmp, file);
-    } catch {
+    let renamed = false;
+    const maxRenameAttempts = 5;
+    for (let attempt = 0; attempt < maxRenameAttempts; attempt += 1) {
+      try {
+        renameSync(tmp, file);
+        renamed = true;
+        break;
+      } catch (err) {
+        if (!WIN_LOCK_CODES.has(err?.code) || attempt === maxRenameAttempts - 1) break;
+        sleepSyncMs(5 * (attempt + 1));
+      }
+    }
+    if (!renamed) {
       writeFileSync(file, payload, { mode: 0o600 });
     }
   } finally {
@@ -218,7 +257,7 @@ export function writeManagedHubDiscovery({
   profile = 'web',
   kind = 'web-managed',
   managed = true,
-  file = DEFAULT_MANAGED_DISCOVERY_FILE,
+  file = defaultManagedDiscoveryFile(),
 } = {}) {
   return writeHubDiscovery({ url, pid, startedAt, profile, kind, managed, file });
 }
@@ -232,7 +271,7 @@ export function writeManagedHubDiscovery({
  * @param {{ pid?: number, url?: string | null, file?: string }} [options]
  * @returns {boolean}
  */
-export function removeHubDiscoveryIfOwned({ pid = process.pid, url, file = DEFAULT_DISCOVERY_FILE } = {}) {
+export function removeHubDiscoveryIfOwned({ pid = process.pid, url, file = defaultDiscoveryFile() } = {}) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   let expectedUrl = null;
   if (url !== undefined && url !== null) {
@@ -257,7 +296,7 @@ export function removeHubDiscoveryIfOwned({ pid = process.pid, url, file = DEFAU
  * @param {{ pid?: number, url?: string | null, file?: string }} [options]
  * @returns {boolean}
  */
-export function removeManagedHubDiscoveryIfOwned({ pid = process.pid, url, file = DEFAULT_MANAGED_DISCOVERY_FILE } = {}) {
+export function removeManagedHubDiscoveryIfOwned({ pid = process.pid, url, file = defaultManagedDiscoveryFile() } = {}) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   let expectedUrl = null;
   if (url !== undefined && url !== null) {
@@ -294,20 +333,89 @@ function isLockHolderValid(holder) {
   return true;
 }
 
+function isHolderStale(holder, nowMs, staleMs) {
+  if (holder === null || !isLockHolderValid(holder)) return true;
+  if (isPidAlive(holder.pid) === false) return true;
+  return (nowMs - holder.createdAtMs) >= staleMs;
+}
+
+function pruneOrphanQuarantines(file) {
+  try {
+    const dir = dirname(file);
+    const prefix = `${basename(file)}.stale-`;
+    for (const name of readdirSync(dir)) {
+      if (!name.startsWith(prefix)) continue;
+      const rest = name.slice(prefix.length);
+      const pidMatch = /^(\d+)-/.exec(rest);
+      if (!pidMatch) continue;
+      const ownerPid = Number(pidMatch[1]);
+      if (isPidAlive(ownerPid) === false) {
+        try { rmSync(join(dir, name), { force: true }); } catch {}
+      }
+    }
+  } catch {
+    // Best-effort orphan cleanup must never block lock acquisition.
+  }
+}
+
+/**
+ * Atomically move a suspected stale/corrupt lock aside, verify the quarantined
+ * file still matches the inspected stale holder (restoring it if a fresh winner
+ * raced in between read and rename), and only then delete it.
+ */
+function tryStealStaleLock(file, expectedHolder, pid, token, attempt, nowMs, staleMs) {
+  pruneOrphanQuarantines(file);
+  const quarantine = `${file}.stale-${pid}-${token}-${attempt}`;
+  try {
+    renameSync(file, quarantine);
+  } catch (err) {
+    // ENOENT means another contender already released or quarantined it.
+    return err?.code === 'ENOENT';
+  }
+  const actual = readBootLockFile(quarantine);
+  const sameHolder = (expectedHolder === null && actual === null)
+    || (!isLockHolderValid(expectedHolder) && !isLockHolderValid(actual))
+    || (
+      expectedHolder !== null
+      && actual !== null
+      && actual.pid === expectedHolder.pid
+      && actual.token === expectedHolder.token
+      && actual.createdAtMs === expectedHolder.createdAtMs
+    );
+  if (!sameHolder && !isHolderStale(actual, nowMs, staleMs)) {
+    // A live contender raced in right before our rename: restore its lock
+    // atomically with `wx` so we never clobber a newer file at `file`.
+    try {
+      const raw = readFileSync(quarantine);
+      writeFileSync(file, raw, { flag: 'wx', mode: 0o600 });
+    } catch (err) {
+      if (err?.code !== 'EEXIST') {
+        try { renameSync(quarantine, file); } catch {}
+      }
+    } finally {
+      try { rmSync(quarantine, { force: true }); } catch {}
+    }
+    return false;
+  }
+  try { rmSync(quarantine, { force: true }); } catch {}
+  return true;
+}
+
 /**
  * Cross-process mutex guarding a managed-hub cold start.
  *
  * The lock is an atomically created (`wx`) JSON file, so exactly one process
  * wins the create. A loser inspects the holder and self-heals three cases —
  * corrupt/missing fields, a dead holder PID, or a lock older than `staleMs` —
- * by removing the file and retrying. Retries are bounded so concurrent
- * contenders cannot spin forever; whoever loses the retry race reports the
- * live holder instead of looping.
+ * by atomically renaming the file to a quarantine path, verifying ownership,
+ * and retrying. Retries are bounded so concurrent contenders cannot spin
+ * forever; whoever loses the retry race reports the live holder instead of
+ * looping.
  *
  * @returns {{acquired: true, file: string, pid: number, token: string, release: () => boolean}
  *   | {acquired: false, holder: object|null}}
  */
-export function acquireBootLock({ file = DEFAULT_HUB_BOOT_LOCK_FILE, staleMs = 30_000, pid = process.pid, now = Date.now } = {}) {
+export function acquireBootLock({ file = defaultHubBootLockFile(), staleMs = 135_000, pid = process.pid, now = Date.now } = {}) {
   if (!Number.isInteger(pid) || pid <= 0) {
     throw new Error('boot lock pid must be a positive integer');
   }
@@ -340,17 +448,12 @@ export function acquireBootLock({ file = DEFAULT_HUB_BOOT_LOCK_FILE, staleMs = 3
 
     // Someone holds the lock: decide whether it is real, dead, or stale.
     const holder = readBootLockFile(file);
-    if (holder === null || !isLockHolderValid(holder)) {
-      // Released concurrently, corrupt, or missing fields: self-heal and retry.
-      try { rmSync(file, { force: true }); } catch {}
-      continue;
-    }
-    const holderAlive = isPidAlive(holder.pid);
-    const ageMs = now() - holder.createdAtMs;
-    if (holderAlive === false || ageMs >= staleMs) {
-      // Dead owner or stale timestamp: take the lock over.
-      try { rmSync(file, { force: true }); } catch {}
-      continue;
+    const checkNowMs = now();
+    if (isHolderStale(holder, checkNowMs, staleMs)) {
+      if (tryStealStaleLock(file, holder, pid, token, attempt, checkNowMs, staleMs)) {
+        continue;
+      }
+      return { acquired: false, holder: readBootLockFile(file) };
     }
     // A live, fresh holder won the race.
     return { acquired: false, holder };
