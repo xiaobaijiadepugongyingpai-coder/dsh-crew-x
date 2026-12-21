@@ -81,7 +81,8 @@ export function useCrewConfig({ copy, post, setNotice, showNotice }: UseCrewConf
   const committedConfigRef = useRef<CrewConfig | null>(null);
   const patchSeqRef = useRef(0);
   const fieldSeqRef = useRef<Partial<Record<keyof CrewConfig, number>>>({});
-  const failedFieldErrorsRef = useRef<Partial<Record<keyof CrewConfig, string>>>({});
+  const inFlightSeqsRef = useRef<Set<number>>(new Set());
+  const failedFieldErrorsRef = useRef<Partial<Record<keyof CrewConfig, { seq: number; error: string }>>>({});
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -161,11 +162,37 @@ export function useCrewConfig({ copy, post, setNotice, showNotice }: UseCrewConf
 
   const getFieldSaveError = useCallback((keys: ReadonlyArray<keyof CrewConfig>): string | null => {
     for (const k of keys) {
-      const msg = failedFieldErrorsRef.current[k];
-      if (msg) return msg;
+      const rec = failedFieldErrorsRef.current[k];
+      if (rec?.error) return rec.error;
     }
     return null;
   }, []);
+
+  const getPendingFieldSeqs = useCallback((keys: ReadonlyArray<keyof CrewConfig>): Partial<Record<keyof CrewConfig, number>> => {
+    const out: Partial<Record<keyof CrewConfig, number>> = {};
+    for (const k of keys) {
+      const seq = fieldSeqRef.current[k];
+      if (seq !== undefined && inFlightSeqsRef.current.has(seq)) {
+        out[k] = seq;
+      }
+    }
+    return out;
+  }, []);
+
+  const getFailedFieldErrorForSeqs = useCallback((seqs: Partial<Record<keyof CrewConfig, number>>): string | null => {
+    for (const key of Object.keys(seqs) as Array<keyof CrewConfig>) {
+      const targetSeq = seqs[key];
+      const rec = failedFieldErrorsRef.current[key];
+      if (targetSeq !== undefined && rec && rec.seq === targetSeq) {
+        return rec.error;
+      }
+    }
+    return null;
+  }, []);
+
+  const rollbackFields = useCallback((patch: Partial<CrewConfig>, failedSeq: number) => {
+    setConfig((prev) => rollbackFailedFields(prev, committedConfigRef.current, patch, fieldSeqRef.current, failedSeq));
+  }, [setConfig]);
 
   const applyPatch = useCallback((patch: Partial<CrewConfig>): Promise<SavePatchResult> => {
     const seq = ++patchSeqRef.current;
@@ -173,6 +200,7 @@ export function useCrewConfig({ copy, post, setNotice, showNotice }: UseCrewConf
     for (const key of keys) {
       fieldSeqRef.current[key] = seq;
     }
+    inFlightSeqsRef.current.add(seq);
     let outcome: SavePatchResult = { ok: false, error: 'save failed' };
 
     const run = configSaveChainRef.current.then(async () => {
@@ -191,10 +219,10 @@ export function useCrewConfig({ copy, post, setNotice, showNotice }: UseCrewConf
           const msg = String(r.error ?? 'save failed');
           for (const key of keys) {
             if (fieldSeqRef.current[key] === seq) {
-              failedFieldErrorsRef.current[key] = msg;
+              failedFieldErrorsRef.current[key] = { seq, error: msg };
             }
           }
-          setConfig((prev) => rollbackFailedFields(prev, committedConfigRef.current, patch, fieldSeqRef.current, seq));
+          rollbackFields(patch, seq);
           notifyTimed(copy.saveFailed(msg));
           outcome = { ok: false, error: msg };
         }
@@ -202,17 +230,19 @@ export function useCrewConfig({ copy, post, setNotice, showNotice }: UseCrewConf
         const msg = errorMessage(e);
         for (const key of keys) {
           if (fieldSeqRef.current[key] === seq) {
-            failedFieldErrorsRef.current[key] = msg;
+            failedFieldErrorsRef.current[key] = { seq, error: msg };
           }
         }
-        setConfig((prev) => rollbackFailedFields(prev, committedConfigRef.current, patch, fieldSeqRef.current, seq));
+        rollbackFields(patch, seq);
         notifyTimed(copy.saveFailed(msg));
         outcome = { ok: false, error: msg };
+      } finally {
+        inFlightSeqsRef.current.delete(seq);
       }
     });
     configSaveChainRef.current = run;
     return run.then(() => outcome);
-  }, [post, copy, notifyTimed, setCommittedConfig, setConfig]);
+  }, [post, copy, notifyTimed, setCommittedConfig, rollbackFields]);
 
   /** Selects & checkboxes: apply immediately with rollback on save error. */
   const field = useCallback(<K extends keyof CrewConfig>(key: K, value: CrewConfig[K]) => {
@@ -353,8 +383,12 @@ export function useCrewConfig({ copy, post, setNotice, showNotice }: UseCrewConf
     committedConfigRef,
     patchSeqRef,
     fieldSeqRef,
+    inFlightSeqsRef,
     failedFieldErrorsRef,
     getFieldSaveError,
+    getPendingFieldSeqs,
+    getFailedFieldErrorForSeqs,
+    rollbackFields,
     hubUrl,
     setHubUrl,
     configSaveChainRef,

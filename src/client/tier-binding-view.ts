@@ -704,6 +704,7 @@ export function applyCustomTierUpsert(
   committed: readonly CustomTierConfig[],
   entry: CustomTierConfig,
   previousId?: string | null,
+  copy: CustomTierValidationCopy = DEFAULT_VALIDATION_COPY,
 ): { ok: true; payload: CustomTierConfig[] } | { ok: false; error: string } {
   const norm = normalizeCustomTierSnapshot(entry);
   const normLower = norm.id.toLowerCase();
@@ -719,19 +720,14 @@ export function applyCustomTierUpsert(
       continue;
     }
     if (existing.id.toLowerCase() === normLower) {
-      if (prevId === null && !replaced) {
-        next.push(norm);
-        replaced = true;
-        continue;
-      }
-      return { ok: false, error: DEFAULT_VALIDATION_COPY.customTierIdDuplicate(norm.id) };
+      return { ok: false, error: copy.customTierIdDuplicate(norm.id) };
     }
     next.push(existing);
   }
 
   if (!replaced) next.push(norm);
   if (next.length > MAX_CUSTOM_TIERS) {
-    return { ok: false, error: DEFAULT_VALIDATION_COPY.customTierMaxExceeded(MAX_CUSTOM_TIERS) };
+    return { ok: false, error: copy.customTierMaxExceeded(MAX_CUSTOM_TIERS) };
   }
   return { ok: true, payload: next };
 }
@@ -774,26 +770,37 @@ export function markCustomTierDraftSaved(
   savedEntry: CustomTierConfig,
 ): CustomTierRowDraft[] {
   const snap = normalizeCustomTierSnapshot(savedEntry);
-  return rows.map((row) => (
-    row.rowKey === rowKey
-      ? {
-          ...row,
-          id: snap.id,
-          provider: snap.provider,
-          model: snap.model,
-          preset: snap.preset,
-          idLocked: true,
-          isNew: false,
-          savedSnapshot: snap,
-        }
-      : row
-  ));
+  const snapLower = snap.id.toLowerCase();
+  const out: CustomTierRowDraft[] = [];
+  for (const row of rows) {
+    if (row.rowKey === rowKey) {
+      out.push({
+        ...row,
+        id: snap.id,
+        provider: snap.provider,
+        model: snap.model,
+        preset: snap.preset,
+        idLocked: true,
+        isNew: false,
+        savedSnapshot: snap,
+      });
+      continue;
+    }
+    // Defense-in-depth against React scheduling where syncCustomTierDraftsWithConfig
+    // ran before markCustomTierDraftSaved and synthesized a second saved row for snap.id.
+    if (!row.isNew && row.savedSnapshot !== null && row.savedSnapshot.id.toLowerCase() === snapLower) {
+      continue;
+    }
+    out.push(row);
+  }
+  return out;
 }
 
 export function syncCustomTierDraftsWithConfig(
   currentDrafts: readonly CustomTierRowDraft[],
   savedCustomTiers: readonly CustomTierConfig[] | null | undefined,
   makeRowKey: () => string = createCustomTierRowKey,
+  pendingSavedByRowKey?: ReadonlyMap<string, string>,
 ): CustomTierRowDraft[] {
   const saved = (savedCustomTiers ?? []).map(normalizeCustomTierSnapshot);
   const savedById = new Map<string, CustomTierConfig>();
@@ -805,6 +812,24 @@ export function syncCustomTierDraftsWithConfig(
   const unsavedNewDrafts: CustomTierRowDraft[] = [];
 
   for (const draft of currentDrafts) {
+    const pendingTargetId = pendingSavedByRowKey?.get(draft.rowKey);
+    if (pendingTargetId !== undefined) {
+      const pendingMatch = savedById.get(pendingTargetId);
+      if (pendingMatch && !matchedSavedIds.has(pendingMatch.id)) {
+        matchedSavedIds.add(pendingMatch.id);
+        keptSavedDrafts.push({
+          ...draft,
+          id: pendingMatch.id,
+          provider: pendingMatch.provider,
+          model: pendingMatch.model,
+          preset: pendingMatch.preset,
+          idLocked: true,
+          isNew: false,
+          savedSnapshot: pendingMatch,
+        });
+        continue;
+      }
+    }
     if (draft.isNew || draft.savedSnapshot === null) {
       unsavedNewDrafts.push(draft);
       continue;

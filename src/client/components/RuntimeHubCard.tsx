@@ -54,11 +54,31 @@ export function RuntimeHubCard({ copy, cfg }: { copy: Copy; cfg: CrewConfigState
     if (hasCustomHubUrl) setAdvancedOpen(true);
   }, [hasCustomHubUrl]);
 
-  if (!config) return null;
-
-  const hubTarget: HubTarget = config.hub_target ?? 'auto';
-  const hubAutoStart = config.hub_auto_start !== false;
+  const hubTarget: HubTarget = config?.hub_target ?? 'auto';
+  const hubAutoStart = config?.hub_auto_start !== false;
   const managedBootActive = hubTarget !== 'desktop' && hubAutoStart;
+
+  // L-30: clear stale managed-boot drafts/errors when managed boot collapses.
+  useEffect(() => {
+    if (!managedBootActive) {
+      setHubIdleDraft(null);
+      setHubIdleError('');
+      setHubBootDraft(null);
+      setHubBootError('');
+      setHubProfileDraft(null);
+      setHubProfileError('');
+    }
+  }, [
+    managedBootActive,
+    setHubIdleDraft,
+    setHubIdleError,
+    setHubBootDraft,
+    setHubBootError,
+    setHubProfileDraft,
+    setHubProfileError,
+  ]);
+
+  if (!config) return null;
 
   return (
     <CardBlock
@@ -219,6 +239,7 @@ export function RuntimeHubCard({ copy, cfg }: { copy: Copy; cfg: CrewConfigState
                       <button
                         type="button"
                         style={{ ...S.btn, padding: '3px 9px', fontSize: 11.5, flexShrink: 0 }}
+                        onMouseDown={(e) => e.preventDefault()}
                         onClick={() => { setHubUrlDraft(null); setHubUrlError(''); field('hub_url', DEFAULT_HUB_URL); }}
                       >
                         {copy.hubUrlReset}

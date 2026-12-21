@@ -3,6 +3,7 @@
 
 import { useCallback, useState } from 'react';
 import type { GhostEntry } from './jobs-view';
+import type { JobRecord } from './types';
 
 export const API = '/_dsh/dsh-crew';
 export const DEFAULT_HUB_URL = 'http://127.0.0.1:3080';
@@ -47,17 +48,37 @@ export const S = {
 const COLLAPSE_PREFIX = 'dsh-crew.settings.collapse.';
 const WS_COLLAPSE_PREFIX = 'dsh-crew.jobs.collapse.';
 const collapseSessionMemory: Record<string, boolean> = {};
+const failedCollapseStorageByKey: Record<string, Storage> = {};
+
+function safeLocalStorage(): Storage | null {
+  try {
+    return typeof window !== 'undefined' && window.localStorage ? window.localStorage : null;
+  } catch {
+    return null;
+  }
+}
 
 function readCollapsed(key: string, defaultCollapsed = false): boolean {
+  const storage = safeLocalStorage();
+  if (!storage || failedCollapseStorageByKey[key] === storage) {
+    return collapseSessionMemory[key] ?? defaultCollapsed;
+  }
   let stored: string | null = null;
-  try { stored = window.localStorage.getItem(key); } catch { /* storage unavailable */ }
+  try { stored = storage.getItem(key); } catch { /* storage unavailable */ }
   if (stored === '1') return true;
   if (stored === '0') return false;
   return collapseSessionMemory[key] ?? defaultCollapsed;
 }
 function persistCollapsed(key: string, collapsed: boolean): void {
-  try { window.localStorage.setItem(key, collapsed ? '1' : '0'); }
-  catch { collapseSessionMemory[key] = collapsed; }
+  const storage = safeLocalStorage();
+  collapseSessionMemory[key] = collapsed;
+  if (!storage) return;
+  try {
+    storage.setItem(key, collapsed ? '1' : '0');
+    delete failedCollapseStorageByKey[key];
+  } catch {
+    failedCollapseStorageByKey[key] = storage;
+  }
 }
 
 /** Section open state + toggle, persisted under dsh-crew.settings.collapse.<section>. */
@@ -88,7 +109,9 @@ export function useWorkspaceCollapse(wsKey: string): [boolean, () => void] {
 // that died while nobody was looking (the WPC10 incident). Same try/catch
 // degradation as the collapse keys.
 const GHOST_STORE_KEY = 'dsh-crew.jobs.ghosts';
+const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 let ghostSessionMemory: Record<string, GhostEntry> = {};
+let failedGhostStorageRef: Storage | null = null;
 
 function isValidGhostEntry(value: unknown): value is GhostEntry {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -96,18 +119,29 @@ function isValidGhostEntry(value: unknown): value is GhostEntry {
   if (!entry.job || typeof entry.job !== 'object' || Array.isArray(entry.job)) return false;
   const job = entry.job as Record<string, unknown>;
   if (typeof job.id !== 'string' || job.id === '') return false;
+  if (typeof job.status !== 'string' || job.status === '') return false;
   if (typeof entry.lastSeenAt !== 'number' || !Number.isFinite(entry.lastSeenAt)) return false;
   if (typeof entry.misses !== 'number' || !Number.isFinite(entry.misses) || entry.misses < 0) return false;
   return true;
+}
+
+function cloneJobRecord(job: JobRecord): JobRecord {
+  return {
+    ...job,
+    ...(job.orphan ? { orphan: { ...job.orphan } } : {}),
+    ...(job.tokens ? { tokens: { ...job.tokens } } : {}),
+    ...(Array.isArray(job.questions) ? { questions: job.questions.map((q) => ({ ...q })) } : {}),
+    ...(job.holder ? { holder: { ...job.holder } } : {}),
+  };
 }
 
 function sanitizeGhosts(raw: unknown): Record<string, GhostEntry> {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
   const out: Record<string, GhostEntry> = {};
   for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-    if (k === '' || !isValidGhostEntry(v)) continue;
+    if (k === '' || FORBIDDEN_OBJECT_KEYS.has(k) || !isValidGhostEntry(v)) continue;
     out[k] = {
-      job: { ...v.job },
+      job: cloneJobRecord(v.job),
       lastSeenAt: v.lastSeenAt,
       misses: v.misses,
     };
@@ -116,8 +150,12 @@ function sanitizeGhosts(raw: unknown): Record<string, GhostEntry> {
 }
 
 export function readGhosts(): Record<string, GhostEntry> {
+  const storage = safeLocalStorage();
+  if (!storage || storage === failedGhostStorageRef) {
+    return sanitizeGhosts(ghostSessionMemory);
+  }
   try {
-    const raw = window.localStorage.getItem(GHOST_STORE_KEY);
+    const raw = storage.getItem(GHOST_STORE_KEY);
     if (!raw) return {};
     const parsed: unknown = JSON.parse(raw);
     return sanitizeGhosts(parsed);
@@ -128,11 +166,20 @@ export function readGhosts(): Record<string, GhostEntry> {
 
 export function writeGhosts(ghosts: Record<string, GhostEntry>): void {
   const clean = sanitizeGhosts(ghosts);
+  const storage = safeLocalStorage();
+  if (!storage) {
+    ghostSessionMemory = clean;
+    return;
+  }
   try {
-    window.localStorage.setItem(GHOST_STORE_KEY, JSON.stringify(clean));
+    storage.setItem(GHOST_STORE_KEY, JSON.stringify(clean));
+    failedGhostStorageRef = null;
     ghostSessionMemory = clean;
   } catch {
-    // M-39: replace fallback memory completely so deleted/settled keys are pruned.
+    // M-39: replace fallback memory completely so deleted/settled keys are pruned
+    // and track the failed storage instance so readGhosts uses fallback even if
+    // getItem() continues returning null/stale data (e.g. QuotaExceededError).
+    failedGhostStorageRef = storage;
     ghostSessionMemory = clean;
   }
 }

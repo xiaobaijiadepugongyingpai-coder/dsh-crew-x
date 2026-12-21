@@ -40,12 +40,16 @@ export function CustomSelect<T extends string = string>({
     const el = triggerRef.current;
     if (!el) return null;
     const r = el.getBoundingClientRect();
-    const up = window.innerHeight - r.bottom < 240;
+    const width = Math.max(r.width, 130);
+    const maxLeft = Math.max(8, window.innerWidth - width - 8);
+    const left = Math.max(8, Math.min(r.left, maxLeft));
+    const spaceBelow = window.innerHeight - r.bottom;
+    const up = spaceBelow < 240 && r.top > spaceBelow;
     return {
-      left: r.left,
+      left,
       top: r.bottom + 4,
       bottom: window.innerHeight - r.top + 4,
-      width: Math.max(r.width, 130),
+      width,
       up,
     };
   }, []);
@@ -73,14 +77,28 @@ export function CustomSelect<T extends string = string>({
 
     const onMouseDown = (e: MouseEvent) => {
       const target = e.target as Node | null;
-      if (target && (triggerRef.current?.contains(target) || menuRef.current?.contains(target))) {
-        return;
+      const trigger = triggerRef.current;
+      if (target) {
+        if (trigger?.contains(target) || menuRef.current?.contains(target)) {
+          return;
+        }
+        // Clicking a wrapping or `for`-associated <label> synthesizes a click on
+        // the trigger button; ignore its mousedown to avoid close-then-reopen bounce.
+        const enclosingLabel = trigger?.closest?.('label');
+        if (enclosingLabel?.contains(target)) return;
+        const labels = trigger?.labels;
+        if (labels) {
+          for (let i = 0; i < labels.length; i += 1) {
+            if (labels[i]?.contains(target)) return;
+          }
+        }
       }
       closeMenu();
     };
 
-    // M-38: capture Escape before row-level React onKeyDown handlers so pressing
-    // Escape inside an open dropdown closes ONLY the dropdown and never reverts the row.
+    // M-38: capture Escape at window level before React root / row-level onKeyDown
+    // handlers so pressing Escape inside an open dropdown closes ONLY the dropdown
+    // and never reverts the enclosing CustomTiersSection row.
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -99,16 +117,18 @@ export function CustomSelect<T extends string = string>({
     const onResize = () => closeMenu();
 
     document.addEventListener('mousedown', onMouseDown);
-    document.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('keydown', onKeyDown, true);
     window.addEventListener('scroll', onScroll, true);
     window.addEventListener('resize', onResize);
     return () => {
       document.removeEventListener('mousedown', onMouseDown);
-      document.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('scroll', onScroll, true);
       window.removeEventListener('resize', onResize);
     };
   }, [open, closeMenu]);
+
+  const safeActiveIndex = activeIndex >= 0 && activeIndex < options.length ? activeIndex : -1;
 
   const handleTriggerKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>) => {
     if (disabled) return;
@@ -128,10 +148,10 @@ export function CustomSelect<T extends string = string>({
     if (options.length === 0) return;
     if (e.key === 'ArrowDown') {
       e.preventDefault();
-      setActiveIndex((idx) => (idx < options.length - 1 ? idx + 1 : 0));
+      setActiveIndex((idx) => (idx >= 0 && idx < options.length - 1 ? idx + 1 : 0));
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
-      setActiveIndex((idx) => (idx > 0 ? idx - 1 : options.length - 1));
+      setActiveIndex((idx) => (idx > 0 && idx < options.length ? idx - 1 : options.length - 1));
     } else if (e.key === 'Home') {
       e.preventDefault();
       setActiveIndex(0);
@@ -140,7 +160,7 @@ export function CustomSelect<T extends string = string>({
       setActiveIndex(options.length - 1);
     } else if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault();
-      const chosen = activeIndex >= 0 ? options[activeIndex] : undefined;
+      const chosen = safeActiveIndex >= 0 ? options[safeActiveIndex] : undefined;
       if (chosen) onChange(chosen.value);
       closeMenu();
     } else if (e.key === 'Tab') {
@@ -149,7 +169,7 @@ export function CustomSelect<T extends string = string>({
   };
 
   const current = options.find((o) => o.value === value);
-  const activeOptionId = open && activeIndex >= 0 ? `${listboxId}-opt-${activeIndex}` : undefined;
+  const activeOptionId = open && safeActiveIndex >= 0 ? `${listboxId}-opt-${safeActiveIndex}` : undefined;
 
   return (
     <>
@@ -201,14 +221,15 @@ export function CustomSelect<T extends string = string>({
         >
           {options.map((o, idx) => {
             const isSelected = o.value === value;
-            const isActive = idx === activeIndex;
+            const isActive = idx === safeActiveIndex;
             return (
               <div
                 key={o.value}
                 id={`${listboxId}-opt-${idx}`}
                 role="option"
                 aria-selected={isSelected}
-                onClick={() => { onChange(o.value); closeMenu(); triggerRef.current?.focus(); }}
+                onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
+                onClick={(e) => { e.stopPropagation(); onChange(o.value); closeMenu(); triggerRef.current?.focus(); }}
                 style={{
                   padding: '5px 10px', borderRadius: 5, cursor: 'pointer', fontSize: 12.5, whiteSpace: 'nowrap',
                   background: isActive ? 'rgba(128,128,128,0.24)' : (isSelected ? 'rgba(128,128,128,0.16)' : 'transparent'),

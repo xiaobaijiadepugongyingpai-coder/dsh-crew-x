@@ -13,7 +13,7 @@ const source = await readFile(join(root, '.client-build', 'index.cjs'), 'utf8');
 const wrapped = [
   `window.__ModuleLoader__.load({ id: ${JSON.stringify(pluginId)}, factory: (require) => {`,
   'var module = { exports: {} }; var exports = module.exports;',
-  source.replace(/\n?\/\/# sourceMappingURL=.*$/u, ''),
+  source.replace(/\r?\n?\/\/# sourceMappingURL=[^\r\n]*\r?\n?$/u, ''),
   'return module.exports; } });',
   '',
 ].join('\n');

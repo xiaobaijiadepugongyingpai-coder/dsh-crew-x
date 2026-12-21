@@ -187,8 +187,10 @@ export const COPY = {
     agyPermsDispatch: '放行执行与取消工具（默认保持询问 Ask，需明确勾选）',
     agyPermsDispatchDesc: 'dsh_swarm_worker · dsh_worker_cancel · dsh_session_close',
     agyPermChips: { none: '全部询问 Ask', safe: '仅低风险放行 (4)', dispatch: '仅执行放行 (3)', all: '全部放行 (7)', custom: '自定义' } as Record<string, string>,
-    agyMigrationBadge: (n: number) => `待迁移旧规则 (${n})`,
-    agyMigrationHint: (rules: string[]) => `检测到 pre-v0.3.0 旧版权限规则（${rules.join(', ')}）。点击上方「更新」可自动迁移到 dsh_swarm_worker。`,
+    agyMigrationBadge: (n: number) => (n > 0 ? `待迁移旧规则 (${n})` : '待迁移旧规则'),
+    agyMigrationHint: (rules: string[]) => (rules.length > 0
+      ? `检测到 pre-v0.3.0 旧版权限规则（${rules.join(', ')}）。点击上方「更新」可自动迁移到 dsh_swarm_worker。`
+      : '检测到 pre-v0.3.0 旧版权限规则。点击上方「更新」可自动迁移到 dsh_swarm_worker。'),
     agyDesktopTitle: 'Antigravity Desktop App UI 规则（Settings > General > Global Permissions）',
     agyDesktopHint: '桌面端独立读取 Global Permissions；可直接复制下方规则粘贴进去：',
     agyDesktopEmpty: '当前未勾选自动放行规则（全部工具保持询问 Ask）。可勾选上方推荐项，或使用右侧按钮快捷复制。',
@@ -278,7 +280,7 @@ export const COPY = {
     onApprovalHint: 'What to do when DSH asks for approval: abort stops immediately with approval_required; deny sets approval/policy=never so escalations auto-reject in-band and the worker continues with allowed tools (aimed at unattended read-only tasks — pair with max_steps / max_output_tokens; avoid as a global default for Windows permission="auto" write tasks because it can affect ACL auto-worktree degradation); wait holds for manual approval.',
     builtInPresetNames: { standard: 'Standard mode', ptc: 'PTC mode', minimal: 'Minimal mode', cordis: 'Creator mode' } as Record<string, string>,
     visionProvider: 'Vision provider', visionModel: 'Vision model', imagegenProvider: 'Image-gen provider',
-    customProviders: 'Custom providers', addProvider: '＋ Add provider',
+    customProviders: 'Custom providers', addProvider: '+ Add provider',
     noCustomProviders: 'None yet. Added providers appear in the vision / image-gen selects above.',
     providerName: 'Name', modelsField: 'Models (comma-separated)',
     providerType: 'Connection', typeApi: 'API · OpenAI-compatible', typeCli: 'CLI · local command',
@@ -340,7 +342,7 @@ export const COPY = {
     customTiersTitle: 'Custom tiers',
     customTiersHint: 'Add custom worker tiers (sharing the global default effort) with independent provider, model, and preset bindings; saved tiers can be dispatched and probed.',
     customTiersEmpty: 'No custom tiers yet. Add one to dispatch workers to a dedicated provider/model/preset route by tier name.',
-    addCustomTier: '＋ Add custom tier',
+    addCustomTier: '+ Add custom tier',
     customTiersLimitHint: (max: number) => `Limit reached (max ${max} custom tiers)`,
     customTierIdLabel: 'Tier ID',
     customTierIdPlaceholder: 'e.g. glm-5.3-flash',
@@ -427,8 +429,10 @@ export const COPY = {
     agyPermsDispatch: 'Allow dispatch & cancel tools (default Ask — check explicitly)',
     agyPermsDispatchDesc: 'dsh_swarm_worker · dsh_worker_cancel · dsh_session_close',
     agyPermChips: { none: 'all Ask', safe: 'safe only (4)', dispatch: 'dispatch only (3)', all: 'all allowed (7)', custom: 'custom' } as Record<string, string>,
-    agyMigrationBadge: (n: number) => `legacy rules (${n})`,
-    agyMigrationHint: (rules: string[]) => `Detected pre-v0.3.0 permission rules (${rules.join(', ')}). Click Update above to migrate them to dsh_swarm_worker.`,
+    agyMigrationBadge: (n: number) => (n > 0 ? `legacy rules (${n})` : 'legacy rules'),
+    agyMigrationHint: (rules: string[]) => (rules.length > 0
+      ? `Detected pre-v0.3.0 permission rules (${rules.join(', ')}). Click Update above to migrate them to dsh_swarm_worker.`
+      : 'Detected pre-v0.3.0 permission rules. Click Update above to migrate them to dsh_swarm_worker.'),
     agyDesktopTitle: 'Antigravity Desktop App UI rules (Settings > General > Global Permissions)',
     agyDesktopHint: 'Desktop App reads Global Permissions separately; copy the rules below and paste them there:',
     agyDesktopEmpty: 'No auto-allow rules selected (all tools stay on Ask). Check an option above or use the quick-copy buttons.',

@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import type { Copy } from '../copy';
 import { IDLE_MINUTES_MAX, IDLE_MINUTES_MIN, type CrewConfigState } from '../hooks/useCrewConfig';
 import { S } from '../styles';
@@ -14,11 +15,19 @@ export function PersistentSessionsCard({ copy, cfg }: { copy: Copy; cfg: CrewCon
     idleMinutesSaved,
     commitIdleMinutes,
   } = cfg;
-  if (!config) return null;
-
-  const persistentEnabled = !!config.persistent_sessions;
-  const idleEnabled = config.persistent_session_idle_timeout_enabled !== false;
+  const persistentEnabled = !!config?.persistent_sessions;
+  const idleEnabled = config?.persistent_session_idle_timeout_enabled !== false;
   const minutesDisabled = !persistentEnabled || !idleEnabled;
+
+  // L-30: clear stale idle-minutes drafts/errors when the input is disabled.
+  useEffect(() => {
+    if (minutesDisabled) {
+      setIdleMinutesDraft(null);
+      setIdleMinutesError('');
+    }
+  }, [minutesDisabled, setIdleMinutesDraft, setIdleMinutesError]);
+
+  if (!config) return null;
 
   return (
     <CardBlock

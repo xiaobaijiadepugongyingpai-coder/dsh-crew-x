@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { Copy } from '../copy';
 import {
@@ -35,6 +35,24 @@ export function JobsBoard({
   killGhostProc: (id: string) => Promise<void>;
 }) {
   const [hoverTask, setHoverTask] = useState<{ id: string; text: string; right: number; top: number; bottom: number; flip: boolean } | null>(null);
+  const hoverCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const cancelHoverClose = useCallback(() => {
+    if (hoverCloseTimerRef.current !== null) {
+      clearTimeout(hoverCloseTimerRef.current);
+      hoverCloseTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleHoverClose = useCallback(() => {
+    cancelHoverClose();
+    hoverCloseTimerRef.current = setTimeout(() => {
+      hoverCloseTimerRef.current = null;
+      setHoverTask(null);
+    }, 120);
+  }, [cancelHoverClose]);
+
+  useEffect(() => () => { cancelHoverClose(); }, [cancelHoverClose]);
 
   const rows = jobsLoaded ? displayJobs(jobs, ghosts) : [];
   const groups = groupJobs(rows);
@@ -43,9 +61,10 @@ export function JobsBoard({
   // L-31: clear hover tooltip if the hovered row disappears on a poll refresh.
   useEffect(() => {
     if (hoverTask && !rows.some((r) => r.id === hoverTask.id)) {
+      cancelHoverClose();
       setHoverTask(null);
     }
-  }, [hoverTask, rows]);
+  }, [hoverTask, rows, cancelHoverClose]);
 
   /** One job row: status (with orphan/stall labeling), progress, tokens and a
    * single-line task cell (WPC13). A persistent turn also carries its
@@ -79,17 +98,23 @@ export function JobsBoard({
         <td
           style={{ ...S.cell, position: 'relative' }}
           onMouseEnter={(e) => {
+            cancelHoverClose();
+            const text = job.task ?? '';
+            if (text.trim() === '') {
+              setHoverTask(null);
+              return;
+            }
             const rect = e.currentTarget.getBoundingClientRect();
             setHoverTask({
               id: job.id,
-              text: job.task ?? '',
+              text,
               right: Math.max(8, window.innerWidth - rect.right),
               top: rect.bottom + 4,
               bottom: window.innerHeight - rect.top + 4,
               flip: rect.top < 240,
             });
           }}
-          onMouseLeave={() => setHoverTask(null)}
+          onMouseLeave={scheduleHoverClose}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
             {sessionTag !== '' && (
@@ -151,7 +176,8 @@ export function JobsBoard({
       )}
       {hoverTask && createPortal(
         <div
-          onMouseLeave={() => setHoverTask(null)}
+          onMouseEnter={cancelHoverClose}
+          onMouseLeave={scheduleHoverClose}
           style={{
             position: 'fixed', right: hoverTask.right, zIndex: 9999,
             ...(hoverTask.flip ? { top: hoverTask.top } : { bottom: hoverTask.bottom }),

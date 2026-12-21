@@ -62,10 +62,12 @@ export function CustomTiersSection({
   const cancelledEditIdRef = useRef<number | null>(null);
   const [savingRows, setSavingRows] = useState<Record<string, boolean>>({});
   const [saveErrors, setSaveErrors] = useState<Record<string, string>>({});
+  const savingLockRef = useRef(false);
+  const pendingSavesRef = useRef<Map<string, string>>(new Map());
   const anySaving = Object.values(savingRows).some(Boolean);
 
   useEffect(() => {
-    setDrafts((cur) => syncCustomTierDraftsWithConfig(cur, customTiers));
+    setDrafts((cur) => syncCustomTierDraftsWithConfig(cur, customTiers, undefined, pendingSavesRef.current));
   }, [customTiers]);
 
   const validation = useMemo(() => validateCustomTierDrafts(drafts, copy), [drafts, copy]);
@@ -109,7 +111,7 @@ export function CustomTiersSection({
   };
 
   const handleSaveRow = async (rowKey: string) => {
-    if (anySaving) return;
+    if (anySaving || savingLockRef.current) return;
     const row = drafts.find((r) => r.rowKey === rowKey);
     if (!row) return;
     const rowIndex = drafts.findIndex((r) => r.rowKey === rowKey);
@@ -122,23 +124,27 @@ export function CustomTiersSection({
 
     const previousId = !row.isNew && row.savedSnapshot ? row.savedSnapshot.id : null;
     clearSaveError(rowKey);
+    savingLockRef.current = true;
+    pendingSavesRef.current.set(rowKey, normalized.id);
     setSavingRows((prev) => ({ ...prev, [rowKey]: true }));
     try {
       // H-19: compute full custom_tiers[] inside the serialized save chain from
       // the latest committed ref rather than a stale pre-enqueue drafts snapshot.
-      const res = await saveCustomTiers((committed) => applyCustomTierUpsert(committed, normalized, previousId));
+      const res = await saveCustomTiers((committed) => applyCustomTierUpsert(committed, normalized, previousId, copy));
       if (res.ok) {
         setDrafts((cur) => markCustomTierDraftSaved(cur, rowKey, normalized));
       } else {
         setSaveErrors((prev) => ({ ...prev, [rowKey]: res.error }));
       }
     } finally {
+      pendingSavesRef.current.delete(rowKey);
+      savingLockRef.current = false;
       setSavingRows((prev) => ({ ...prev, [rowKey]: false }));
     }
   };
 
   const handleDeleteRow = async (row: CustomTierRowDraft) => {
-    if (anySaving) return;
+    if (anySaving || savingLockRef.current) return;
     if (row.isNew || row.savedSnapshot === null) {
       if (modelEdit?.rowKey === row.rowKey) cancelModelEdit(modelEdit.editId);
       clearSaveError(row.rowKey);
@@ -156,6 +162,7 @@ export function CustomTiersSection({
     clearCustomTierProbe(row.rowKey);
 
     const targetId = row.savedSnapshot.id;
+    savingLockRef.current = true;
     setSavingRows((prev) => ({ ...prev, [row.rowKey]: true }));
     try {
       const res = await saveCustomTiers((committed) => ({
@@ -168,6 +175,7 @@ export function CustomTiersSection({
         setSaveErrors((prev) => ({ ...prev, [row.rowKey]: res.error }));
       }
     } finally {
+      savingLockRef.current = false;
       setSavingRows((prev) => ({ ...prev, [row.rowKey]: false }));
     }
   };

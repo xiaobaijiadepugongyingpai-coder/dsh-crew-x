@@ -32,22 +32,22 @@ const PROVIDER_TEST_TIMEOUT_MS = 60_000;
 export function MultimodalCard({
   copy,
   cfg,
-  busy,
-  setBusy,
   setNotice,
   get,
   post,
 }: {
   copy: Copy;
   cfg: CrewConfigState;
-  busy: boolean;
-  setBusy: (v: boolean) => void;
+  busy?: boolean;
+  setBusy?: (v: boolean) => void;
   setNotice: (msg: string) => void;
   get: ClientGetFn;
   post: ClientPostFn;
 }) {
   const { config, setConfig, applyPatch, field } = cfg;
   const [dynModels, setDynModels] = useState<Record<string, Array<{ value: string; label?: string }>>>({});
+  const [modelsRefreshing, setModelsRefreshing] = useState(false);
+  const modelsRefreshAbortRef = useRef<AbortController | null>(null);
   const [provForm, setProvForm] = useState<ProviderFormState | null>(null);
   const [modelAdd, setModelAdd] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<{
@@ -70,8 +70,19 @@ export function MultimodalCard({
       testSeqRef.current += 1;
       testAbortRef.current?.abort();
       testAbortRef.current = null;
+      modelsRefreshAbortRef.current?.abort();
+      modelsRefreshAbortRef.current = null;
     };
   }, []);
+
+  const clearFormTest = () => {
+    if (testResult?.key === 'form') {
+      testSeqRef.current += 1;
+      testAbortRef.current?.abort();
+      testAbortRef.current = null;
+      setTestResult(null);
+    }
+  };
 
   // M-46: fetch dynamic models on mount (and when switching to grok/agy) if not yet loaded.
   const activeVisionProvider = config?.vision_provider ?? '';
@@ -205,12 +216,21 @@ export function MultimodalCard({
       : [...customProviders, entry];
     const patch: Partial<CrewConfig> = { custom_providers: next };
 
-    // M-46: reconcile orphaned vision_provider / imagegen_provider when editing
-    // removes the capability from the currently selected custom provider.
+    // M-46: reconcile orphaned vision_provider / vision_model / imagegen_provider
+    // when editing removes a capability or selected model from the active provider.
     if (provForm.originalId) {
-      if (config.vision_provider === provForm.originalId && !canSee(entry)) {
-        patch.vision_provider = 'off';
-        patch.vision_model = '';
+      if (config.vision_provider === provForm.originalId) {
+        if (!canSee(entry)) {
+          patch.vision_provider = 'off';
+          patch.vision_model = '';
+        } else if (
+          config.vision_model !== ''
+          && config.vision_model !== 'default'
+          && !(entry.models ?? []).includes(config.vision_model)
+          && !(extraModels[provForm.originalId] ?? []).includes(config.vision_model)
+        ) {
+          patch.vision_model = entry.models?.[0] ?? 'default';
+        }
       }
       if (config.imagegen_provider === provForm.originalId && !canDraw(entry)) {
         patch.imagegen_provider = 'off';
@@ -219,6 +239,7 @@ export function MultimodalCard({
 
     setConfig((c) => (c ? { ...c, ...patch } : c));
     void applyPatch(patch);
+    clearFormTest();
     setProvForm(null);
   };
 
@@ -340,19 +361,32 @@ export function MultimodalCard({
                   <button
                     type="button"
                     title={copy.refreshModels}
-                    disabled={busy}
-                    style={{ ...S.btn, padding: '3px 8px', flexShrink: 0 }}
+                    disabled={modelsRefreshing}
+                    style={{ ...S.btn, padding: '3px 8px', flexShrink: 0, opacity: modelsRefreshing ? 0.5 : 1 }}
                     onClick={() => {
                       const p = config.vision_provider;
-                      setBusy(true);
-                      void get<{ ok?: boolean; models?: Array<{ value: string; label?: string }> }>(`/vision-models?provider=${p}&refresh=1`)
+                      modelsRefreshAbortRef.current?.abort();
+                      const controller = new AbortController();
+                      modelsRefreshAbortRef.current = controller;
+                      setModelsRefreshing(true);
+                      void get<{ ok?: boolean; models?: Array<{ value: string; label?: string }> }>(
+                        `/vision-models?provider=${p}&refresh=1`,
+                        controller.signal,
+                      )
                         .then((r) => {
-                          if (r.ok && r.models && mountedRef.current) {
+                          if (!controller.signal.aborted && r.ok && r.models && mountedRef.current) {
                             setDynModels((d) => ({ ...d, [p]: r.models! }));
                           }
                         })
-                        .catch((e) => { if (mountedRef.current) setNotice(errorMessage(e)); })
-                        .finally(() => { if (mountedRef.current) setBusy(false); });
+                        .catch((e) => {
+                          if (!controller.signal.aborted && mountedRef.current) setNotice(errorMessage(e));
+                        })
+                        .finally(() => {
+                          if (modelsRefreshAbortRef.current === controller) {
+                            modelsRefreshAbortRef.current = null;
+                          }
+                          if (mountedRef.current) setModelsRefreshing(false);
+                        });
                     }}
                   >↻</button>
                 )}
@@ -400,15 +434,18 @@ export function MultimodalCard({
                       onClick={() => runProviderTest(rowKey, label, p)}>
                       {testResult?.key === rowKey && testResult.busy ? copy.testing : copy.testProvider}</button>
                     <button type="button" style={{ ...S.btn, padding: '2px 8px' }}
-                      onClick={() => setProvForm({
-                        originalId: p.id, name: p.name ?? p.id, type: provType(p),
-                        models: (p.models ?? []).join(', '),
-                        base_url: p.base_url ?? '', api_key: p.api_key ?? '', imagegen_model: p.imagegen_model ?? '',
-                        vision_command: formatCommandForInput(p.vision_command),
-                        imagegen_command: formatCommandForInput(p.imagegen_command),
-                      })}>{copy.edit}</button>
+                      onClick={() => {
+                        clearFormTest();
+                        setProvForm({
+                          originalId: p.id, name: p.name ?? p.id, type: provType(p),
+                          models: (p.models ?? []).join(', '),
+                          base_url: p.base_url ?? '', api_key: p.api_key ?? '', imagegen_model: p.imagegen_model ?? '',
+                          vision_command: formatCommandForInput(p.vision_command),
+                          imagegen_command: formatCommandForInput(p.imagegen_command),
+                        });
+                      }}>{copy.edit}</button>
                     <button type="button" style={{ ...S.btn, padding: '2px 8px', opacity: 0.75 }}
-                      onClick={() => { if (confirm(copy.confirmDeleteProvider(label))) deleteProvider(p.id); }}>{copy.del}</button>
+                      onClick={() => { if (window.confirm(copy.confirmDeleteProvider(label))) deleteProvider(p.id); }}>{copy.del}</button>
                   </div>
                   {testReport(rowKey)}
                 </div>
@@ -416,10 +453,13 @@ export function MultimodalCard({
             })}
             {provForm === null ? (
               <div>
-                <button type="button" style={S.btn} onClick={() => setProvForm({
-                  name: '', type: 'api', models: '', base_url: '', api_key: '', imagegen_model: '',
-                  vision_command: '', imagegen_command: '',
-                })}>{copy.addProvider}</button>
+                <button type="button" style={S.btn} onClick={() => {
+                  clearFormTest();
+                  setProvForm({
+                    name: '', type: 'api', models: '', base_url: '', api_key: '', imagegen_model: '',
+                    vision_command: '', imagegen_command: '',
+                  });
+                }}>{copy.addProvider}</button>
               </div>
             ) : (
               <div style={{ borderTop: '1px solid rgba(128,128,128,0.16)', paddingTop: 10, display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -526,7 +566,7 @@ export function MultimodalCard({
                       }
                     }}>
                     {testResult?.key === 'form' && testResult.busy ? copy.testing : copy.testProvider}</button>
-                  <button type="button" style={{ ...S.btn, opacity: 0.75 }} onClick={() => setProvForm(null)}>{copy.cancel}</button>
+                  <button type="button" style={{ ...S.btn, opacity: 0.75 }} onClick={() => { clearFormTest(); setProvForm(null); }}>{copy.cancel}</button>
                 </div>
                 {testReport('form')}
               </div>

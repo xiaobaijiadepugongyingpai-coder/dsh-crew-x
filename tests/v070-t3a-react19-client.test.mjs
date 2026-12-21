@@ -120,6 +120,9 @@ function createHookHarness(hookFn, initialArgs) {
         effects[i] = { deps, cleanup: typeof cleanup === 'function' ? cleanup : null };
       }
     },
+    useId() {
+      return ':t3a-id:';
+    },
   };
 
   function render(nextArgs) {
@@ -229,11 +232,18 @@ test('H-18 readJsonResponse preserves HTTP status/ok and rejects non-2xx JSON', 
   }
 });
 
-test('H-17 / M-26 isValidClientHubUrl enforces loopback-only, credential-free URLs', async () => {
+test('H-17 / M-26 isValidClientHubUrl enforces loopback-only, credential-free, control-char-free URLs matching backend config-store', async () => {
   const { mod, cleanup } = await bundleAndImport('src/client/client-helpers.ts');
+  const { writeGlobalConfig } = await import('../src/config-store.mjs');
+  const { isValidHubProfile } = await import('../src/hub-profile.mjs');
+  const prevHome = process.env.HOME;
+  const prevUserProfile = process.env.USERPROFILE;
+  const tmpHome = mkdtempSync(join(tmpdir(), 'dsh-t3a-huburl-'));
+  process.env.HOME = tmpHome;
+  process.env.USERPROFILE = tmpHome;
   try {
     const { isValidClientHubUrl } = mod;
-    for (const valid of [
+    const validUrls = [
       '',
       'http://127.0.0.1:3080',
       'https://127.0.0.1:8443/',
@@ -242,10 +252,12 @@ test('H-17 / M-26 isValidClientHubUrl enforces loopback-only, credential-free UR
       'https://localhost',
       'http://[::1]:3080',
       'http://[::1]',
-    ]) {
+    ];
+    for (const valid of validUrls) {
       assert.equal(isValidClientHubUrl(valid), true, `expected valid: ${JSON.stringify(valid)}`);
+      assert.doesNotThrow(() => writeGlobalConfig({ hub_url: valid }), `backend must accept: ${JSON.stringify(valid)}`);
     }
-    for (const invalid of [
+    const invalidUrls = [
       'http://0.0.0.0:3080',
       'http://[::]:3080',
       'http://evil.example:3080',
@@ -261,10 +273,26 @@ test('H-17 / M-26 isValidClientHubUrl enforces loopback-only, credential-free UR
       'http://2130706433:3080',
       'http://0x7f000001:3080',
       ' http://127.0.0.1:3080 ',
-    ]) {
+      'http://127.0.0.1:3080/bad\x00path',
+      'http://127.0.0.1:3080/bad\tpath',
+      'http://127.0.0.1:3080/bad\x7fpath',
+    ];
+    for (const invalid of invalidUrls) {
       assert.equal(isValidClientHubUrl(invalid), false, `expected invalid: ${JSON.stringify(invalid)}`);
+      assert.throws(() => writeGlobalConfig({ hub_url: invalid }), `backend must reject: ${JSON.stringify(invalid)}`);
     }
+
+    // Verify hub-profile SSOT rules (leading underscore allowed, '..' rejected).
+    assert.equal(isValidHubProfile('_custom_profile.1-a'), true);
+    assert.equal(isValidHubProfile('web'), true);
+    assert.equal(isValidHubProfile('a..b'), false);
+    assert.equal(isValidHubProfile('-leading-dash'), false);
+    assert.equal(isValidHubProfile('.hidden'), false);
+    assert.equal(isValidHubProfile('a'.repeat(65)), false);
   } finally {
+    if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;
+    if (prevUserProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = prevUserProfile;
+    rmSync(tmpHome, { recursive: true, force: true });
     cleanup();
   }
 });
@@ -289,6 +317,8 @@ test('M-41 command helpers support both string templates and argv[] arrays witho
     assert.equal(parseCommandFromInput('["broken"').ok, false);
     assert.equal(parseCommandFromInput('[]').ok, false);
     assert.equal(parseCommandFromInput('[123]').ok, false);
+    assert.equal(parseCommandFromInput('["mycli","bad\\u0000arg"]').ok, false);
+    assert.equal(parseCommandFromInput('mycli\x00see {image}').ok, false);
     assert.deepEqual(parseCommandFromInput('   '), { ok: true, value: undefined });
     assert.deepEqual(parseCommandFromInput('mycli see {image}'), { ok: true, value: 'mycli see {image}' });
   } finally {
@@ -304,17 +334,25 @@ test('M-39 & L-31 styles.ts ghost fallback prunes deleted keys, returns defensiv
     const fake = makeFakeWindowStorage({ throwOnGet: true, throwOnSet: true });
     globalThis.window = fake.window;
 
-    const g1 = { job: { id: 'j1', status: 'orphaned' }, lastSeenAt: 1000, misses: 2 };
+    const g1 = {
+      job: { id: 'j1', status: 'orphaned', orphan: { kind: 'vanished', origin: 'hub-1', lastSeenAt: 1000 }, tokens: { input: 10, output: 20 } },
+      lastSeenAt: 1000,
+      misses: 2,
+    };
     const g2 = { job: { id: 'j2', status: 'orphaned' }, lastSeenAt: 2000, misses: 3 };
     writeGhosts({ j1: g1, j2: g2, bad: { nope: true } });
 
     const loaded1 = readGhosts();
     assert.deepEqual(Object.keys(loaded1).sort(), ['j1', 'j2']);
-    // Mutating returned object must NOT corrupt internal fallback memory.
+    // Mutating returned object (including nested job.orphan/tokens) must NOT corrupt internal fallback memory.
     loaded1.j1.misses = 999;
+    loaded1.j1.job.orphan.kind = 'mutated';
+    loaded1.j1.job.tokens.input = 999999;
     loaded1.injected = g1;
     const loaded2 = readGhosts();
     assert.equal(loaded2.j1.misses, 2);
+    assert.equal(loaded2.j1.job.orphan.kind, 'vanished');
+    assert.equal(loaded2.j1.job.tokens.input, 10);
     assert.equal('injected' in loaded2, false);
 
     // Writing without j1 must prune j1 instead of accumulating via Object.assign.
@@ -322,14 +360,25 @@ test('M-39 & L-31 styles.ts ghost fallback prunes deleted keys, returns defensiv
     const loaded3 = readGhosts();
     assert.deepEqual(Object.keys(loaded3), ['j2']);
 
-    // Validate localStorage malformed entries are filtered out.
+    // M-39 QuotaExceededError: getItem succeeds (returns null or stale snapshot) while setItem throws.
+    const fakeQuota = makeFakeWindowStorage({ throwOnGet: false, throwOnSet: true });
+    fakeQuota.store.set('dsh-crew.jobs.ghosts', JSON.stringify({ stale: g1 }));
+    globalThis.window = fakeQuota.window;
+    writeGhosts({ j2: g2 });
+    assert.deepEqual(Object.keys(readGhosts()), ['j2']);
+    writeGhosts({});
+    assert.deepEqual(Object.keys(readGhosts()), []);
+
+    // Validate localStorage malformed entries and prototype keys are filtered out.
     const fakeOk = makeFakeWindowStorage();
     globalThis.window = fakeOk.window;
     fakeOk.window.localStorage.setItem('dsh-crew.jobs.ghosts', JSON.stringify({
       valid: g1,
-      noId: { job: {}, lastSeenAt: 1000, misses: 1 },
-      nanTime: { job: { id: 'x' }, lastSeenAt: 'oops', misses: 1 },
-      negMiss: { job: { id: 'y' }, lastSeenAt: 1000, misses: -1 },
+      noId: { job: { status: 'orphaned' }, lastSeenAt: 1000, misses: 1 },
+      noStatus: { job: { id: 'z' }, lastSeenAt: 1000, misses: 1 },
+      nanTime: { job: { id: 'x', status: 'orphaned' }, lastSeenAt: 'oops', misses: 1 },
+      negMiss: { job: { id: 'y', status: 'orphaned' }, lastSeenAt: 1000, misses: -1 },
+      constructor: g1,
     }));
     assert.deepEqual(Object.keys(readGhosts()), ['valid']);
 
@@ -369,10 +418,17 @@ test('M-42 reconcileGhosts is structurally stable when unchanged', async () => {
   }
 });
 
-test('H-19 & L-32 custom tier upsert/delete helpers merge against committed state and sync is ref-stable', async () => {
+test('H-19 & L-32 custom tier upsert/delete helpers merge against committed state, reject new-row duplicates, prevent scheduling dupes, and sync is ref-stable', async () => {
   const { mod, cleanup } = await bundleAndImport('src/client/tier-binding-view.ts');
+  const { mod: copyMod, cleanup: cCopy } = await bundleAndImport('src/client/copy.ts');
   try {
-    const { applyCustomTierUpsert, applyCustomTierDelete, createDraftsFromConfig, syncCustomTierDraftsWithConfig } = mod;
+    const {
+      applyCustomTierUpsert,
+      applyCustomTierDelete,
+      createDraftsFromConfig,
+      markCustomTierDraftSaved,
+      syncCustomTierDraftsWithConfig,
+    } = mod;
     const tA = { id: 'tier-a', provider: 'p1', model: 'm1', preset: 'default' };
     const tB = { id: 'tier-b', provider: 'p2', model: 'm2', preset: 'ptc' };
 
@@ -382,9 +438,17 @@ test('H-19 & L-32 custom tier upsert/delete helpers merge against committed stat
     assert.equal(r2.ok, true);
     assert.deepEqual(r2.payload.map((x) => x.id), ['tier-a', 'tier-b']);
 
-    // Duplicate case-insensitive ID on new row rejected.
-    const dup = applyCustomTierUpsert(r2.payload, { ...tA, id: 'TIER-A' }, null);
-    assert.equal(dup.ok, true); // updating same id without previousId when it's first match
+    // Duplicate case-insensitive ID on NEW row (previousId: null) MUST be rejected (never overwrite!).
+    const dupNew = applyCustomTierUpsert(r2.payload, { ...tA, id: 'TIER-A' }, null, copyMod.COPY.zh);
+    assert.equal(dupNew.ok, false);
+    assert.match(dupNew.error, /已存在/);
+
+    // Case-only rename of the SAME row (previousId: 'tier-a') is allowed in place.
+    const caseRename = applyCustomTierUpsert(r2.payload, { ...tA, id: 'TIER-A' }, 'tier-a');
+    assert.equal(caseRename.ok, true);
+    assert.deepEqual(caseRename.payload.map((x) => x.id), ['TIER-A', 'tier-b']);
+
+    // Rename colliding with another row is rejected.
     const dupRename = applyCustomTierUpsert(r2.payload, { ...tB, id: 'TIER-A' }, 'tier-b');
     assert.equal(dupRename.ok, false);
 
@@ -402,7 +466,40 @@ test('H-19 & L-32 custom tier upsert/delete helpers merge against committed stat
     assert.equal(syncCustomTierDraftsWithConfig(drafts, [{ ...tA }]), drafts);
     const emptyDrafts = createDraftsFromConfig([]);
     assert.equal(syncCustomTierDraftsWithConfig(emptyDrafts, undefined), emptyDrafts);
+
+    // React 19 scheduling defense: syncCustomTierDraftsWithConfig running BEFORE
+    // markCustomTierDraftSaved must never produce duplicate rows (new row AND rename).
+    const newRowDraft = [{
+      rowKey: 'new-k1', id: 'tier-new', provider: 'p1', model: 'm1', preset: 'default',
+      idLocked: false, isNew: true, savedSnapshot: null,
+    }];
+    const tNew = { id: 'tier-new', provider: 'p1', model: 'm1', preset: 'default' };
+    const syncedWithPending = syncCustomTierDraftsWithConfig(newRowDraft, [tNew], undefined, new Map([['new-k1', 'tier-new']]));
+    assert.equal(syncedWithPending.length, 1);
+    assert.equal(syncedWithPending[0].rowKey, 'new-k1');
+    assert.equal(syncedWithPending[0].isNew, false);
+
+    // Even without pending map, markCustomTierDraftSaved deduplicates any synthesized row.
+    const syncedNoPending = syncCustomTierDraftsWithConfig(newRowDraft, [tNew]);
+    const dedupedNew = markCustomTierDraftSaved(syncedNoPending, 'new-k1', tNew);
+    assert.equal(dedupedNew.length, 1);
+    assert.equal(dedupedNew[0].rowKey, 'new-k1');
+
+    // Rename scheduling order: sync before markCustomTierDraftSaved.
+    const renameDraft = [{
+      rowKey: 'ren-k1', id: 'tier-renamed', provider: 'p1', model: 'm1', preset: 'default',
+      idLocked: true, isNew: false, savedSnapshot: tA,
+    }];
+    const tRen = { ...tA, id: 'tier-renamed' };
+    const syncedRename = syncCustomTierDraftsWithConfig(renameDraft, [tRen], undefined, new Map([['ren-k1', 'tier-renamed']]));
+    assert.equal(syncedRename.length, 1);
+    assert.equal(syncedRename[0].rowKey, 'ren-k1');
+    assert.equal(syncedRename[0].savedSnapshot?.id, 'tier-renamed');
+    const dedupedRename = markCustomTierDraftSaved(syncCustomTierDraftsWithConfig(renameDraft, [tRen]), 'ren-k1', tRen);
+    assert.equal(dedupedRename.length, 1);
+    assert.equal(dedupedRename[0].rowKey, 'ren-k1');
   } finally {
+    cCopy();
     cleanup();
   }
 });
@@ -435,12 +532,60 @@ test('L-35 & I-04 copy.ts EN/ZH symmetry, no unused multimodal key, 25s timeout,
     assert.match(COPY.en.cliFormHint, /PowerShell/i);
     assert.match(COPY.en.cliFormHint, /argv\[\]/);
 
-    // Ensure no English copy string carries full-width Chinese punctuation.
+    // Ensure no English copy string OR function return carries full-width CJK punctuation.
+    const FULLWIDTH_RE = /[\uFF01-\uFF5E\u3001-\u3011]/;
+    const fnSamples = {
+      confirmRestore: ['Codex'],
+      timeoutInvalid: [60, 7200],
+      loadPartialError: ['/config'],
+      saveFailed: ['err'],
+      probeSaveFailed: ['err'],
+      cmdInvalidJson: ['vision', 'bad'],
+      countParens: [3],
+      emptyResponse: ['/config', 500],
+      badJson: ['/jobs', 'html'],
+      presetDefault: ['standard'],
+      progressTip: ['5s', 1, 2, 3],
+      confirmDeleteProvider: ['my-prov'],
+      tierModelDefault: ['deepseek-v4-flash'],
+      providersLoadFailed: ['err'],
+      probeFailed: ['err'],
+      customTiersLimitHint: [64],
+      customTierConfirmDelete: ['tier-a'],
+      customTierIdTooLong: [128],
+      customTierIdDuplicate: ['tier-a'],
+      customTierMaxExceeded: [64],
+      hubDiscoveryHint: ['http://127.0.0.1:3080'],
+      statusTitle: ['running'],
+      orphanWriterGone: ['hub-1'],
+      orphanVanished: ['5s'],
+      procAliveBadgeTip: [1234],
+      procKillTip: [1234],
+      lockBadgeTip: [{ cwd: '/w', jobId: 'j1', backend: 'hub', startedAt: '2026-01-01' }],
+      shardStale: [6],
+      stalledTip: ['2m'],
+      agyMigrationBadge: [2],
+      agyMigrationHint: [['mcp(dsh-crew/dsh_run_worker)']],
+      persistentIdleInvalid: [1, 1440],
+      sessionsLoadFailed: ['err'],
+      sessionTurns: [2],
+      sessionWorktreeTip: ['/tmp/wt', '/repo'],
+      sessionCloseConfirm: ['session-1'],
+      sessionCloseDone: ['session-1'],
+      sessionCloseFailed: ['err'],
+      sessionTagTip: ['session-1', 1],
+      sessionGroupTurns: [2],
+      hubIdleInvalid: [0, 86400],
+      hubBootInvalid: [1, 120],
+    };
     function checkEnPunct(obj, prefix = '') {
       for (const [k, v] of Object.entries(obj)) {
         const p = prefix ? `${prefix}.${k}` : k;
         if (typeof v === 'string') {
-          assert.equal(/[（）；]/.test(v), false, `EN copy ${p} has full-width punctuation: ${v}`);
+          assert.equal(FULLWIDTH_RE.test(v), false, `EN copy ${p} has full-width punctuation: ${v}`);
+        } else if (typeof v === 'function') {
+          const sample = v(...(fnSamples[k] ?? ['x']));
+          assert.equal(FULLWIDTH_RE.test(sample), false, `EN copy fn ${p}() has full-width punctuation: ${sample}`);
         } else if (v && typeof v === 'object' && !Array.isArray(v)) {
           checkEnPunct(v, p);
         }
@@ -559,6 +704,70 @@ test('H-17 / L-30 / M-45 / I-04 useCrewConfig validates drafts before clearing, 
     await api.configSaveChainRef.current;
     api = harness.render();
     assert.equal(api.config.mode, 'hub');
+    assert.equal(api.committedConfigRef.current.mode, 'hub');
+
+    // H-17: commitHubProfile accepts leading underscore (matching src/hub-profile.mjs SSOT)
+    // and rejects '..' without clearing the user's draft.
+    postQueue.push(async (body) => ({ ok: true, config: { ...api.committedConfigRef.current, ...body } }));
+    api.setHubProfileDraft('_valid_prof.1');
+    api = harness.render();
+    api.commitHubProfile();
+    await api.configSaveChainRef.current;
+    api = harness.render();
+    assert.equal(api.hubProfileError, '');
+    assert.equal(api.config.hub_profile, '_valid_prof.1');
+
+    // H-17 same-field sequence: Patch A succeeds ('pro'), then Patch B fails ('flash')
+    // -> rolls back to Patch A's committed value ('pro'), NOT original 'flash'!
+    let resA;
+    let rejB;
+    postQueue.push(
+      (body) => new Promise((res) => { resA = () => res({ ok: true, config: { ...api.committedConfigRef.current, ...body } }); }),
+      () => new Promise((_, rej) => { rejB = () => rej(new Error('HTTP 500: boom')); }),
+    );
+    api.field('default_tier', 'pro');
+    api.field('default_tier', 'flash');
+    api = harness.render();
+    assert.equal(api.config.default_tier, 'flash', 'optimistic value reflects latest patch B');
+    const pendingBeforeSettle = api.getPendingFieldSeqs(['default_tier']);
+    assert.ok(typeof pendingBeforeSettle.default_tier === 'number');
+
+    await Promise.resolve();
+    resA();
+    await new Promise((r) => setTimeout(r, 15));
+    api = harness.render();
+    assert.equal(api.committedConfigRef.current.default_tier, 'pro');
+    assert.equal(api.config.default_tier, 'flash', 'pending patch B stays visible until settled');
+
+    await Promise.resolve();
+    rejB();
+    await api.configSaveChainRef.current;
+    api = harness.render();
+    assert.equal(api.config.default_tier, 'pro', 'patch B failure rolls back to patch A committed value');
+    assert.equal(api.getFailedFieldErrorForSeqs(pendingBeforeSettle), 'HTTP 500: boom');
+    assert.deepEqual(api.getPendingFieldSeqs(['default_tier']), {});
+
+    // H-17 same-field sequence: Patch A fails, Patch B succeeds -> Patch A failure must NOT revert Patch B!
+    let rejSameA;
+    let resSameB;
+    postQueue.push(
+      () => new Promise((_, rej) => { rejSameA = () => rej(new Error('HTTP 400: rejected A')); }),
+      (body) => new Promise((res) => { resSameB = () => res({ ok: true, config: { ...api.committedConfigRef.current, ...body } }); }),
+    );
+    api.field('default_effort', 'off');
+    api.field('default_effort', 'max');
+    api = harness.render();
+    await Promise.resolve();
+    rejSameA();
+    await new Promise((r) => setTimeout(r, 15));
+    api = harness.render();
+    assert.equal(api.config.default_effort, 'max', 'superseded patch A failure must not revert patch B');
+    assert.equal(api.getFieldSaveError(['default_effort']), null);
+    await Promise.resolve();
+    resSameB();
+    await api.configSaveChainRef.current;
+    api = harness.render();
+    assert.equal(api.config.default_effort, 'max');
 
     // M-45: unmount clears pending saved notice timer cleanly.
     harness.unmount();
@@ -807,4 +1016,590 @@ test('Static invariants: explicit type="button" (M-46), no <button> inside <labe
   assert.equal(/fetch\(\s*hubUrl/.test(indexSrc), false);
   const wgSrc = readFileSync(join(ROOT, 'src', 'client', 'components', 'WorkspaceGroup.tsx'), 'utf8');
   assert.match(wgSrc, /session-head:\$\{sliceKey\}:\$\{sid\}/);
+});
+
+test('M-38 & M-44 CustomSelect real capture-phase Escape blocks row revert, trigger/label toggle has no bounce, keyboard nav, scroll/resize close, and disabled', async () => {
+  const mockReactPlugin = {
+    name: 'mock-react-select',
+    setup(b) {
+      b.onResolve({ filter: /^react$/ }, () => ({ path: 'mock-react-select', namespace: 'mock-react-select' }));
+      b.onLoad({ filter: /.*/, namespace: 'mock-react-select' }, () => ({
+        contents: `
+          export const useState = (...a) => globalThis.__t3aSelectHarness.fakeReact.useState(...a);
+          export const useRef = (...a) => globalThis.__t3aSelectHarness.fakeReact.useRef(...a);
+          export const useCallback = (...a) => globalThis.__t3aSelectHarness.fakeReact.useCallback(...a);
+          export const useEffect = (...a) => globalThis.__t3aSelectHarness.fakeReact.useEffect(...a);
+          export const useId = (...a) => globalThis.__t3aSelectHarness.fakeReact.useId(...a);
+        `,
+        loader: 'js',
+      }));
+      b.onResolve({ filter: /^react-dom$/ }, () => ({ path: 'mock-react-dom-select', namespace: 'mock-react-dom-select' }));
+      b.onLoad({ filter: /.*/, namespace: 'mock-react-dom-select' }, () => ({
+        contents: `
+          export const createPortal = (node) => ({ __portal: true, children: node });
+        `,
+        loader: 'js',
+      }));
+    },
+  };
+  const { mod, cleanup } = await bundleAndImport('src/client/components/CustomSelect.tsx', {
+    plugins: [mockReactPlugin],
+  });
+
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  try {
+    const winListeners = { capture: new Map(), bubble: new Map() };
+    const docListeners = { capture: new Map(), bubble: new Map() };
+    const addL = (bucket, type, fn, cap) => {
+      const m = cap ? bucket.capture : bucket.bubble;
+      if (!m.has(type)) m.set(type, new Set());
+      m.get(type).add(fn);
+    };
+    const remL = (bucket, type, fn, cap) => {
+      const m = cap ? bucket.capture : bucket.bubble;
+      m.get(type)?.delete(fn);
+    };
+
+    let triggerFocused = false;
+    const labelTextNode = { kind: 'label-text' };
+    const labelEl = { contains: (n) => n === labelTextNode || n === triggerEl };
+    const outsideNode = { kind: 'outside' };
+    const optionNode = { kind: 'option' };
+    const menuEl = { contains: (n) => n === menuEl || n === optionNode };
+    const triggerEl = {
+      contains: (n) => n === triggerEl,
+      closest: (sel) => (sel === 'label' ? labelEl : null),
+      labels: [labelEl],
+      getBoundingClientRect: () => ({ left: 100, top: 200, bottom: 230, width: 160 }),
+      focus: () => { triggerFocused = true; },
+    };
+
+    globalThis.window = {
+      innerWidth: 1024,
+      innerHeight: 768,
+      addEventListener: (t, fn, cap) => addL(winListeners, t, fn, Boolean(cap)),
+      removeEventListener: (t, fn, cap) => remL(winListeners, t, fn, Boolean(cap)),
+    };
+    globalThis.document = {
+      body: { kind: 'body' },
+      addEventListener: (t, fn, cap) => addL(docListeners, t, fn, Boolean(cap)),
+      removeEventListener: (t, fn, cap) => remL(docListeners, t, fn, Boolean(cap)),
+    };
+
+    const changes = [];
+    const options = [
+      { value: 'a', label: 'Alpha' },
+      { value: 'b', label: 'Beta' },
+      { value: 'c', label: 'Gamma' },
+    ];
+    let currentProps = { value: 'a', options, onChange: (v) => changes.push(v), disabled: false };
+    const harness = createHookHarness((p) => mod.CustomSelect(p), currentProps);
+    globalThis.__t3aSelectHarness = harness;
+
+    const getParts = (tree) => {
+      const kids = tree.props.children;
+      const btn = kids[0];
+      const portal = kids[1] || null;
+      const btnRef = btn?.props?.ref;
+      const menuRef = portal?.children?.props?.ref;
+      if (btnRef && typeof btnRef === 'object') btnRef.current = triggerEl;
+      if (menuRef && typeof menuRef === 'object') menuRef.current = menuEl;
+      return { btn, portal };
+    };
+
+    // 1. Open menu via trigger click.
+    let tree = harness.render(currentProps);
+    let { btn, portal } = getParts(tree);
+    assert.equal(portal, null);
+    btn.props.onClick();
+    tree = harness.render(currentProps);
+    ({ btn, portal } = getParts(tree));
+    assert.ok(portal !== null, 'menu should open on trigger click');
+    assert.equal(btn.props['aria-expanded'], true);
+
+    // 2. M-38 CRITICAL: real DOM capture Escape on window stops propagation BEFORE row onKeyDown revert!
+    let rowReverted = false;
+    let escStopped = false;
+    let escPrevented = false;
+    const escEvent = {
+      key: 'Escape',
+      preventDefault: () => { escPrevented = true; },
+      stopPropagation: () => { escStopped = true; },
+    };
+    for (const fn of [...(winListeners.capture.get('keydown') ?? [])]) fn(escEvent);
+    if (!escStopped) {
+      // Simulates React root -> CustomTiersSection row onKeyDown bubble phase
+      rowReverted = true;
+    }
+    tree = harness.render(currentProps);
+    ({ btn, portal } = getParts(tree));
+    assert.equal(escPrevented, true);
+    assert.equal(escStopped, true);
+    assert.equal(rowReverted, false, 'Escape inside open CustomSelect must NEVER trigger CustomTiersSection row revert');
+    assert.equal(portal, null, 'menu must close on Escape');
+    assert.equal(triggerFocused, true, 'Escape must refocus trigger');
+
+    // 3. M-44 trigger re-click toggles closed without bounce (mousedown + click).
+    btn.props.onClick(); // open
+    tree = harness.render(currentProps);
+    ({ btn, portal } = getParts(tree));
+    assert.ok(portal !== null);
+    for (const fn of [...(docListeners.bubble.get('mousedown') ?? [])]) fn({ target: triggerEl });
+    btn.props.onClick();
+    tree = harness.render(currentProps);
+    ({ btn, portal } = getParts(tree));
+    assert.equal(portal, null, 'clicking trigger while open must toggle closed with zero bounce');
+
+    // 4. M-44 wrapping <label> click also toggles closed without bounce!
+    btn.props.onClick(); // open
+    tree = harness.render(currentProps);
+    ({ btn, portal } = getParts(tree));
+    assert.ok(portal !== null);
+    for (const fn of [...(docListeners.bubble.get('mousedown') ?? [])]) fn({ target: labelTextNode });
+    btn.props.onClick(); // native <label> click forwards to trigger <button>
+    tree = harness.render(currentProps);
+    ({ btn, portal } = getParts(tree));
+    assert.equal(portal, null, 'clicking wrapping <label> while open must toggle closed without bounce');
+
+    // 5. M-44 keyboard navigation: ArrowDown opens, ArrowDown/End/Home/ArrowUp move activeIndex, Enter selects.
+    const mkKey = (key) => {
+      let stopped = false;
+      let prevented = false;
+      return {
+        key,
+        preventDefault: () => { prevented = true; },
+        stopPropagation: () => { stopped = true; },
+        get stopped() { return stopped; },
+        get prevented() { return prevented; },
+      };
+    };
+    btn.props.onKeyDown(mkKey('ArrowDown'));
+    tree = harness.render(currentProps);
+    ({ btn, portal } = getParts(tree));
+    assert.ok(portal !== null, 'ArrowDown opens closed menu');
+    assert.match(btn.props['aria-activedescendant'], /-opt-0$/);
+
+    btn.props.onKeyDown(mkKey('ArrowDown'));
+    tree = harness.render(currentProps);
+    ({ btn } = getParts(tree));
+    assert.match(btn.props['aria-activedescendant'], /-opt-1$/);
+
+    btn.props.onKeyDown(mkKey('End'));
+    tree = harness.render(currentProps);
+    ({ btn } = getParts(tree));
+    assert.match(btn.props['aria-activedescendant'], /-opt-2$/);
+
+    btn.props.onKeyDown(mkKey('Home'));
+    tree = harness.render(currentProps);
+    ({ btn } = getParts(tree));
+    assert.match(btn.props['aria-activedescendant'], /-opt-0$/);
+
+    btn.props.onKeyDown(mkKey('ArrowUp'));
+    tree = harness.render(currentProps);
+    ({ btn } = getParts(tree));
+    assert.match(btn.props['aria-activedescendant'], /-opt-2$/);
+
+    btn.props.onKeyDown(mkKey('Enter'));
+    tree = harness.render(currentProps);
+    ({ btn, portal } = getParts(tree));
+    assert.deepEqual(changes, ['c']);
+    assert.equal(portal, null);
+
+    // 6. Scroll inside menu keeps menu open; external scroll & resize close it.
+    btn.props.onClick();
+    tree = harness.render(currentProps);
+    ({ btn, portal } = getParts(tree));
+    assert.ok(portal !== null);
+    for (const fn of [...(winListeners.capture.get('scroll') ?? [])]) fn({ target: optionNode });
+    tree = harness.render(currentProps);
+    ({ portal } = getParts(tree));
+    assert.ok(portal !== null, 'scrolling inside listbox must keep menu open');
+
+    for (const fn of [...(winListeners.capture.get('scroll') ?? [])]) fn({ target: outsideNode });
+    tree = harness.render(currentProps);
+    ({ btn, portal } = getParts(tree));
+    assert.equal(portal, null, 'scrolling outside listbox must close menu');
+
+    btn.props.onClick();
+    tree = harness.render(currentProps);
+    ({ portal } = getParts(tree));
+    assert.ok(portal !== null);
+    for (const fn of [...(winListeners.bubble.get('resize') ?? [])]) fn();
+    tree = harness.render(currentProps);
+    ({ btn, portal } = getParts(tree));
+    assert.equal(portal, null, 'window resize must close menu');
+
+    // 7. Disabled closes open menu and blocks reopening.
+    btn.props.onClick();
+    tree = harness.render(currentProps);
+    ({ portal } = getParts(tree));
+    assert.ok(portal !== null);
+    currentProps = { ...currentProps, disabled: true };
+    tree = harness.render(currentProps);
+    tree = harness.render(currentProps);
+    ({ btn, portal } = getParts(tree));
+    assert.equal(portal, null, 'switching to disabled must close open menu');
+    btn.props.onClick();
+    tree = harness.render(currentProps);
+    ({ portal } = getParts(tree));
+    assert.equal(portal, null, 'disabled select must not open');
+
+    harness.unmount();
+  } finally {
+    delete globalThis.__t3aSelectHarness;
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+    cleanup();
+  }
+});
+
+test('M-43 apply(ctx) guards post-dispose fetch (zero zombie slot) and defers badge re-registration while WorkersPanel is mounted', async () => {
+  const { mod, cleanup } = await bundleAndImport('src/client/index.tsx');
+  const prevFetch = globalThis.fetch;
+  const prevDocument = globalThis.document;
+  try {
+    globalThis.document = { visibilityState: 'visible' };
+
+    // Case 1: in-flight fetch settles AFTER plugin teardown -> NEVER re-registers zombie slot.
+    let resolveLateFetch;
+    let abortedSignal = null;
+    globalThis.fetch = (_url, init) => {
+      abortedSignal = init?.signal ?? null;
+      return new Promise((res) => {
+        resolveLateFetch = () => res(new Response(JSON.stringify({
+          ok: true,
+          jobs: [{ id: 'j1', status: 'running', originWriterAlive: true }],
+        }), { status: 200 }));
+      });
+    };
+
+    let registerCalls = 0;
+    let disposeCalls = 0;
+    let slotCleanup = null;
+    const mockCtx1 = {
+      on: () => () => {},
+      locale: { getLocale: () => ({ active: 'en' }) },
+      slots: {
+        inject: (_name, cb) => { slotCleanup = cb(); },
+        register: () => {
+          registerCalls += 1;
+          return () => { disposeCalls += 1; };
+        },
+      },
+    };
+    mod.apply(mockCtx1);
+    assert.equal(registerCalls, 1);
+    slotCleanup(); // plugin teardown while fetch is still in flight
+    assert.equal(disposeCalls, 1);
+    assert.equal(abortedSignal?.aborted, true, 'teardown must abort in-flight badge poll');
+    resolveLateFetch();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(registerCalls, 1, 'late fetch after teardown must NEVER register a zombie slot');
+
+    // Case 2: live badge update when panel is NOT mounted vs deferred while panel IS mounted.
+    let fetchCount = 0;
+    globalThis.fetch = async () => {
+      fetchCount += 1;
+      return new Response(JSON.stringify({
+        ok: true,
+        jobs: [
+          { id: 'j1', status: 'running', originWriterAlive: true },
+          { id: 'j2', status: 'running', originWriterAlive: true },
+          { id: 'j3', status: 'running', originWriterAlive: false }, // orphan: excluded
+        ],
+      }), { status: 200 });
+    };
+    let latestSpec = null;
+    let latestRender = null;
+    let reg2 = 0;
+    let disp2 = 0;
+    let cleanup2 = null;
+    const mockCtx2 = {
+      on: () => () => {},
+      locale: { getLocale: () => ({ active: 'en' }) },
+      slots: {
+        inject: (_name, cb) => { cleanup2 = cb(); },
+        register: (spec, render) => {
+          reg2 += 1;
+          latestSpec = spec;
+          latestRender = render;
+          return () => { disp2 += 1; };
+        },
+      },
+    };
+    mod.apply(mockCtx2);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(fetchCount, 1);
+    assert.equal(reg2, 2, 'when panel is unmounted, runningCount change updates sidebar badge');
+    assert.equal(disp2, 1);
+    assert.equal(latestSpec.label(), 'DSH Crew X ❷');
+
+    // Simulate WorkersPanel mounted -> runningCount changes MUST NOT trigger dispose()/register() mid-edit!
+    const el = latestRender();
+    const badgeBridge = el.props.badgeBridge;
+    assert.ok(badgeBridge, 'WorkersPanel receives badgeBridge');
+    const detach = badgeBridge.onPanelMount();
+    badgeBridge.reportRunningCount(3);
+    assert.equal(reg2, 2, 'slot must NOT re-register while WorkersPanel is mounted');
+    assert.equal(disp2, 1);
+
+    // Once WorkersPanel unmounts, deferred badge sync flushes via microtask.
+    detach();
+    await Promise.resolve();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(reg2, 3, 'deferred badge sync flushes cleanly after WorkersPanel unmounts');
+    assert.equal(latestSpec.label(), 'DSH Crew X ❸');
+
+    cleanup2();
+  } finally {
+    globalThis.fetch = prevFetch;
+    globalThis.document = prevDocument;
+    cleanup();
+  }
+});
+
+test('H-19 & H-17 concurrent custom_tiers rollback + probeBinding commit-aware gating', async () => {
+  const { mod: copyMod, cleanup: c1 } = await bundleAndImport('src/client/copy.ts');
+  const { mod: tbMod, cleanup: c2 } = await bundleAndImport('src/client/tier-binding-view.ts');
+  const mockReactPlugin = {
+    name: 'mock-react-h19',
+    setup(b) {
+      b.onResolve({ filter: /^react$/ }, () => ({ path: 'mock-react-h19', namespace: 'mock-react-h19' }));
+      b.onLoad({ filter: /.*/, namespace: 'mock-react-h19' }, () => ({
+        contents: `
+          export const useState = (...a) => globalThis.__t3aH19Harness.fakeReact.useState(...a);
+          export const useRef = (...a) => globalThis.__t3aH19Harness.fakeReact.useRef(...a);
+          export const useCallback = (...a) => globalThis.__t3aH19Harness.fakeReact.useCallback(...a);
+          export const useEffect = (...a) => globalThis.__t3aH19Harness.fakeReact.useEffect(...a);
+        `,
+        loader: 'js',
+      }));
+    },
+  };
+  const { mod: hookMod, cleanup: c3 } = await bundleAndImport('src/client/hooks/useCrewConfig.ts', {
+    plugins: [mockReactPlugin],
+  });
+  try {
+    const postQueue = [];
+    const post = async (_path, body) => postQueue.shift()(body);
+    const harness = createHookHarness(hookMod.useCrewConfig, {
+      copy: copyMod.COPY.en,
+      post,
+      setNotice: () => {},
+    });
+    globalThis.__t3aH19Harness = harness;
+    let api = harness.render();
+    api.setCommittedConfig({ ...SAMPLE_CONFIG, custom_tiers: [] });
+    api = harness.render();
+
+    // Simulate concurrent saveCustomTiers (Call 1 succeeds saving tierA; Call 2 fails HTTP 500):
+    // config.custom_tiers MUST reconcile to [tierA] (committedConfigRef), never stay stuck at [].
+    const tierA = { id: 'tier-a', provider: 'p1', model: 'm1', preset: 'default' };
+    const tierB = { id: 'tier-b', provider: 'p2', model: 'm2', preset: 'default' };
+    let resolveCall1;
+    let rejectCall2;
+    postQueue.push(
+      (body) => new Promise((res) => { resolveCall1 = () => res({ ok: true, config: { ...api.committedConfigRef.current, ...body } }); }),
+      () => new Promise((_, rej) => { rejectCall2 = () => rej(new Error('HTTP 500: disk full')); }),
+    );
+
+    const runSerializedCustomTier = (builder) => {
+      const seq = ++api.patchSeqRef.current;
+      api.fieldSeqRef.current.custom_tiers = seq;
+      api.inFlightSeqsRef.current.add(seq);
+      const run = api.configSaveChainRef.current.then(async () => {
+        try {
+          const built = builder(api.committedConfigRef.current?.custom_tiers ?? []);
+          if (!built.ok) {
+            if (api.fieldSeqRef.current.custom_tiers === seq) {
+              api.failedFieldErrorsRef.current.custom_tiers = { seq, error: built.error };
+            }
+            api.rollbackFields({ custom_tiers: [] }, seq);
+            return;
+          }
+          const r = await post('/config', { custom_tiers: built.payload });
+          if (r.ok && r.config) {
+            if (api.fieldSeqRef.current.custom_tiers === seq) {
+              delete api.failedFieldErrorsRef.current.custom_tiers;
+            }
+            api.setCommittedConfig(r.config, seq);
+          }
+        } catch (e) {
+          if (api.fieldSeqRef.current.custom_tiers === seq) {
+            api.failedFieldErrorsRef.current.custom_tiers = { seq, error: e.message };
+          }
+          api.rollbackFields({ custom_tiers: [] }, seq);
+        } finally {
+          api.inFlightSeqsRef.current.delete(seq);
+        }
+      });
+      api.configSaveChainRef.current = run;
+      return run;
+    };
+
+    const p1 = runSerializedCustomTier((c) => tbMod.applyCustomTierUpsert(c, tierA, null));
+    const p2 = runSerializedCustomTier((c) => tbMod.applyCustomTierUpsert(c, tierB, null));
+    await Promise.resolve();
+    resolveCall1();
+    await p1;
+    api = harness.render();
+    assert.deepEqual(api.committedConfigRef.current.custom_tiers, [tierA]);
+
+    await Promise.resolve();
+    rejectCall2();
+    await p2;
+    api = harness.render();
+    assert.deepEqual(api.committedConfigRef.current.custom_tiers, [tierA]);
+    assert.deepEqual(api.config.custom_tiers, [tierA], 'failed concurrent Call 2 must reconcile config.custom_tiers to Call 1 committed state');
+
+    // H-17 probe gating: after Call 2 failed, no save is in flight (getPendingFieldSeqs === {}).
+    // Tier A IS in committedConfig -> probing Tier A is allowed; Tier B is NOT in committedConfig -> blocked!
+    assert.deepEqual(api.getPendingFieldSeqs(['custom_tiers']), {});
+    assert.equal(api.getFieldSaveError(['custom_tiers']), 'HTTP 500: disk full');
+    assert.equal(api.committedConfigRef.current.custom_tiers.some((t) => t.provider === 'p1' && t.model === 'm1'), true);
+    assert.equal(api.committedConfigRef.current.custom_tiers.some((t) => t.provider === 'p2' && t.model === 'm2'), false);
+
+    harness.unmount();
+  } finally {
+    delete globalThis.__t3aH19Harness;
+    c1();
+    c2();
+    c3();
+  }
+});
+
+test('M-41 & M-46 MultimodalCard argv[] edit/save preserves spaces & commas, reconciles orphaned vision_provider, and keeps refresh local without touching global busy', async () => {
+  const { mod: copyMod, cleanup: c1 } = await bundleAndImport('src/client/copy.ts');
+  const mockReactPlugin = {
+    name: 'mock-react-mm',
+    setup(b) {
+      b.onResolve({ filter: /^react$/ }, () => ({ path: 'mock-react-mm', namespace: 'mock-react-mm' }));
+      b.onLoad({ filter: /.*/, namespace: 'mock-react-mm' }, () => ({
+        contents: `
+          export const useState = (...a) => globalThis.__t3aMmHarness.fakeReact.useState(...a);
+          export const useRef = (...a) => globalThis.__t3aMmHarness.fakeReact.useRef(...a);
+          export const useCallback = (...a) => globalThis.__t3aMmHarness.fakeReact.useCallback(...a);
+          export const useEffect = (...a) => globalThis.__t3aMmHarness.fakeReact.useEffect(...a);
+          export const useId = (...a) => globalThis.__t3aMmHarness.fakeReact.useId(...a);
+        `,
+        loader: 'js',
+      }));
+      b.onResolve({ filter: /^react-dom$/ }, () => ({ path: 'mock-react-dom-mm', namespace: 'mock-react-dom-mm' }));
+      b.onLoad({ filter: /.*/, namespace: 'mock-react-dom-mm' }, () => ({
+        contents: 'export const createPortal = (node) => node;',
+        loader: 'js',
+      }));
+    },
+  };
+  const { mod: mmMod, cleanup: c2 } = await bundleAndImport('src/client/components/MultimodalCard.tsx', {
+    plugins: [mockReactPlugin],
+  });
+
+  function findButtons(node, out = []) {
+    if (!node || typeof node !== 'object') return out;
+    if (Array.isArray(node)) {
+      for (const n of node) findButtons(n, out);
+      return out;
+    }
+    if (node.type === 'button') out.push(node);
+    if (node.props?.children) findButtons(node.props.children, out);
+    if (node.props?.fields) findButtons(node.props.fields, out);
+    return out;
+  }
+
+  function findInputs(node, out = []) {
+    if (!node || typeof node !== 'object') return out;
+    if (Array.isArray(node)) {
+      for (const n of node) findInputs(n, out);
+      return out;
+    }
+    if (node.type === 'input') out.push(node);
+    if (node.props?.children) findInputs(node.props.children, out);
+    if (node.props?.fields) findInputs(node.props.fields, out);
+    return out;
+  }
+
+  try {
+    const argvVision = ['C:\\Program Files\\my cli\\see.exe', '--tags,a,b', '{image}', '{question}'];
+    const argvImg = ['my cli', '--out,png', '{prompt}', '{output}'];
+    let configState = {
+      ...SAMPLE_CONFIG,
+      vision_provider: 'argv-cli',
+      vision_model: 'm1',
+      imagegen_provider: 'argv-cli',
+      custom_providers: [{
+        id: 'argv-cli',
+        name: 'Argv CLI',
+        type: 'cli',
+        models: ['m1'],
+        vision_command: argvVision,
+        imagegen_command: argvImg,
+      }],
+    };
+    const patches = [];
+    let globalSetBusyCalls = 0;
+    const cfg = {
+      get config() { return configState; },
+      setConfig: (updater) => { configState = typeof updater === 'function' ? updater(configState) : updater; },
+      applyPatch: async (p) => { patches.push(p); return { ok: true, config: configState }; },
+      field: () => {},
+    };
+
+    const props = {
+      copy: copyMod.COPY.en,
+      cfg,
+      busy: false,
+      setBusy: () => { globalSetBusyCalls += 1; },
+      setNotice: () => {},
+      get: async () => ({ ok: true, models: [{ value: 'grok-v1' }] }),
+      post: async () => ({ ok: true, result: { ok: true, steps: [] } }),
+    };
+    const harness = createHookHarness((p) => mmMod.MultimodalCard(p), props);
+    globalThis.__t3aMmHarness = harness;
+
+    // 1. Open Edit on argv-cli -> inputs preserve exact JSON argv[] without lossy comma join!
+    let tree = harness.render(props);
+    let buttons = findButtons(tree);
+    const editBtn = buttons.find((b) => b.props.children === copyMod.COPY.en.edit);
+    assert.ok(editBtn);
+    editBtn.props.onClick();
+    tree = harness.render(props);
+
+    let inputs = findInputs(tree);
+    const visionInput = inputs.find((i) => i.props.value === JSON.stringify(argvVision));
+    const imgInput = inputs.find((i) => i.props.value === JSON.stringify(argvImg));
+    assert.ok(visionInput, 'Edit must populate vision_command as JSON argv[]');
+    assert.ok(imgInput, 'Edit must populate imagegen_command as JSON argv[]');
+
+    // 2. Remove vision_command while keeping argv[] imagegen_command -> Save reconciles vision_provider to 'off'!
+    visionInput.props.onChange({ target: { value: '' } });
+    tree = harness.render(props);
+    buttons = findButtons(tree);
+    const saveBtn = buttons.find((b) => b.props.children === copyMod.COPY.en.saveProvider);
+    assert.ok(saveBtn);
+    saveBtn.props.onClick();
+    tree = harness.render(props);
+
+    assert.equal(patches.length, 1);
+    assert.equal(patches[0].vision_provider, 'off', 'removing vision capability must reconcile active vision_provider');
+    assert.equal(patches[0].vision_model, '');
+    assert.deepEqual(patches[0].custom_providers[0].imagegen_command, argvImg, 'argv[] imagegen_command preserved intact with spaces and commas');
+
+    // 3. Switch to grok and click Refresh (↻) -> must NEVER touch global setBusy!
+    configState = { ...configState, vision_provider: 'grok', vision_model: 'default' };
+    tree = harness.render(props);
+    buttons = findButtons(tree);
+    const refreshBtn = buttons.find((b) => b.props.children === '↻');
+    assert.ok(refreshBtn);
+    refreshBtn.props.onClick();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(globalSetBusyCalls, 0, 'MultimodalCard model refresh must use local state and never touch global busy');
+
+    harness.unmount();
+  } finally {
+    delete globalThis.__t3aMmHarness;
+    c1();
+    c2();
+  }
 });

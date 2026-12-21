@@ -84,16 +84,19 @@ function isStrictLoopbackIpv4(host: string): boolean {
   return Number(m[1]) <= 255 && Number(m[2]) <= 255 && Number(m[3]) <= 255;
 }
 
+export const CONTROL_CHARS_RE = /[\u0000-\u001F\u007F-\u009F]/u;
+
 /**
  * Validate `hub_url` for the client panel (matching backend M-26 rules):
  * empty string clears the pinned URL; otherwise requires credential-free
  * `http:`/`https:` loopback (`localhost`, strict `127.x.x.x`, or `[::1]`)
- * with no wildcard hosts (`0.0.0.0`, `::`, `[::]`), no port `:0`, and no
- * query string, fragment, or backslash.
+ * with no control characters, no wildcard hosts (`0.0.0.0`, `::`, `[::]`),
+ * no port `:0`, and no query string, fragment, or backslash.
  */
 export function isValidClientHubUrl(value: string): boolean {
   if (typeof value !== 'string') return false;
   if (value === '') return true;
+  if (CONTROL_CHARS_RE.test(value)) return false;
   if (value !== value.trim()) return false;
   if (/[\\?#]/.test(value)) return false;
   const protoMatch = /^https?:\/\//i.exec(value);
@@ -181,7 +184,13 @@ export function parseCommandFromInput(
     ) {
       return { ok: false, error: 'argv[] must be a non-empty array of strings' };
     }
+    if ((parsed as string[]).some((part) => CONTROL_CHARS_RE.test(part))) {
+      return { ok: false, error: 'argv[] must not contain control characters' };
+    }
     return { ok: true, value: parsed as string[] };
+  }
+  if (CONTROL_CHARS_RE.test(trimmed)) {
+    return { ok: false, error: 'command must not contain control characters' };
   }
   return { ok: true, value: trimmed };
 }
