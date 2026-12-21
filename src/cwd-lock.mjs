@@ -80,6 +80,11 @@ export class CwdLockError extends Error {
   }
 }
 
+/** Internal Map key: fold case on Windows so mid-flight directory creation with mixed casing shares the exact lock entry (M-09). */
+function lockKeyOf(canonical) {
+  return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
+}
+
 /**
  * Acquire the advisory lock for one cwd. Returns { holder, release } where
  * release() is idempotent and safe to call from any settle path. With
@@ -87,10 +92,11 @@ export class CwdLockError extends Error {
  */
 export function acquireCwdLock({ cwd, jobId, backend, mode, startedAt, allowConcurrent = false }) {
   if (allowConcurrent) return { holder: null, release() {} };
-  const key = normalizeCwd(cwd);
+  const canonical = normalizeCwd(cwd);
+  const key = lockKeyOf(canonical);
   const existing = locks.get(key);
   if (existing) throw new CwdLockError(existing);
-  const holder = { jobId, backend, mode, startedAt, cwd: key };
+  const holder = { jobId, backend, mode, startedAt, cwd: canonical };
   locks.set(key, holder);
   let released = false;
   return {
@@ -168,7 +174,7 @@ export async function acquireCwdLockWithSelfHeal({
       // CwdLockError is rethrown (conservative, never an eviction).
       const stale = await BooleanPromise(isHolderStale(err.holder));
       if (!stale) throw err;
-      const key = normalizeCwd(cwd);
+      const key = lockKeyOf(normalizeCwd(cwd));
       const current = locks.get(key);
       // 仅驱逐同一 holder（按 jobId + startedAt 核对），避免并发误删刚上位的新锁
       if (current && current.jobId === err.holder.jobId && current.startedAt === err.holder.startedAt) {
@@ -180,7 +186,7 @@ export async function acquireCwdLockWithSelfHeal({
 
 /** Backfill the real job id after a spawn whose id was unknown at acquire time (hub path). */
 export function updateCwdLockHolder({ cwd, jobId, expectedHolder }) {
-  const holder = locks.get(normalizeCwd(cwd));
+  const holder = locks.get(lockKeyOf(normalizeCwd(cwd)));
   if (!holder) return false;
   // C-01: never let a non-owner (e.g. a concurrent read-only dispatch) or a
   // stale caller overwrite an active lock holder's jobId.
@@ -203,5 +209,5 @@ export function releaseCwdLockByJobId(jobId) {
 
 /** Current lock table for dsh_worker_status: which cwd is held by whom. */
 export function getCwdLocks() {
-  return [...locks.entries()].map(([cwd, holder]) => ({ cwd, holder: { ...holder } }));
+  return [...locks.values()].map((holder) => ({ cwd: holder.cwd, holder: { ...holder } }));
 }

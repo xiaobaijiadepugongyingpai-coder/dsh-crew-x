@@ -710,6 +710,28 @@ test('Audit H-01, H-03, M-04, M-09, M-26, L-01: extra adversarial inputs', async
     const nonExistA = join(TMP_BASE, 'NonExistLevel1', 'SubDir');
     const nonExistB = join(TMP_BASE, 'nonexistlevel1', 'SUBDIR');
     assert.equal(normalizeCwd(nonExistA), normalizeCwd(nonExistB));
+
+    // M-09 mid-flight directory creation: acquiring before mkdirSync and backfilling /
+    // re-acquiring after mixed-case directory creation must map to the SAME lock entry.
+    const midFlightDir = join(TMP_BASE, 'MidFlightMixedCase');
+    const midLock = acquireCwdLock({ cwd: midFlightDir, jobId: null, backend: 'hub', mode: 'hub', startedAt: 't-mid' });
+    try {
+      mkdirSync(midFlightDir, { recursive: true });
+      assert.equal(
+        updateCwdLockHolder({ cwd: midFlightDir, jobId: 'hub-mid-1', expectedHolder: midLock.holder }),
+        true,
+        'updateCwdLockHolder must match the lock after mixed-case directory is created on disk',
+      );
+      assert.equal(midLock.holder.jobId, 'hub-mid-1');
+      assert.throws(
+        () => acquireCwdLock({ cwd: midFlightDir, jobId: 'hub-mid-2', backend: 'hub', mode: 'hub', startedAt: 't-mid-2' }),
+        /already held/,
+        'second concurrent writer must be refused after mid-flight directory creation',
+      );
+    } finally {
+      midLock.release();
+    }
+    assert.equal(releaseCwdLockByJobId('hub-mid-1'), false, 'mid-flight lock must be fully released');
   }
 
   // H-03: batch tasks[] with worker: "agy" and "grok" blocked under read-only & workspace-write

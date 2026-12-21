@@ -185,8 +185,8 @@ test('Windows escalation sweeps the tree with the injected taskkill stub', async
 
 test('isWorkerCommand rejects workspace-path false positives, PowerShell abbreviations/positionals, and accepts cmd.exe workers (H-13)', () => {
   // 1. Workspace path containing "AGY" must NOT make Claude Code / arbitrary node look like agy worker.
-  assert.equal(isWorkerCommand('node d:\\AI_workspace\\AGY\\crew\\claude-code.js --output-format stream-json'), false);
-  assert.equal(isWorkerCommand('node d:\\AI_workspace\\AGY\\crew\\node_modules\\@anthropic-ai\\claude-code\\cli.js --output-format stream-json'), false);
+  assert.equal(isWorkerCommand('node d:\\workspace\\AGY\\crew\\claude-code.js --output-format stream-json'), false);
+  assert.equal(isWorkerCommand('node d:\\workspace\\AGY\\crew\\node_modules\\@anthropic-ai\\claude-code\\cli.js --output-format stream-json'), false);
   // 2. Arbitrary node script mentioning grok in an arg must NOT match.
   assert.equal(isWorkerCommand('node my-app.js --include-partial-messages --note grok'), false);
   // 3. Abbreviated PowerShell inline flags (-ec/-enc/-co/-e/-c and slash forms) must be rejected.
