@@ -162,6 +162,20 @@ test('updateCwdLockHolder backfills the hub job id and releaseCwdLockByJobId fre
   lock.release(); // already gone: still safe
 });
 
+// M-09 & M-49: Windows non-existent path case-insensitivity & 8.3 short-path parent resolution.
+test('normalizeCwd resolves non-existent paths case-insensitively on Windows', { skip: process.platform !== 'win32' }, () => {
+  const existing = tempCwd('win-case');
+  const lower = join(existing, 'nonexist-sub', 'LeafDir').toLowerCase();
+  const upper = join(existing, 'NONEXIST-SUB', 'LEAFDIR').toUpperCase();
+  assert.equal(normalizeCwd(lower), normalizeCwd(upper));
+  // Root-relative non-existent sibling on the same drive.
+  const drive = existing.slice(0, 2);
+  assert.equal(
+    normalizeCwd(`${drive.toLowerCase()}\\nonexistent-dsh-crew-verify-xyz`),
+    normalizeCwd(`${drive.toUpperCase()}\\NONEXISTENT-DSH-CREW-VERIFY-XYZ`),
+  );
+});
+
 // ---------- 2. acquireCwdLockWithSelfHeal ----------
 
 test('a holder the probe proves dead is evicted once and the acquire is retried', async () => {

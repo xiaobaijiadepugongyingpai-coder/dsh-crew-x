@@ -205,6 +205,26 @@ function isIdempotentMethod(method) {
 }
 
 /**
+ * M-26: Normalize an explicit client-configured hub URL (`DSHPLUGIN_CREW_HUB`
+ * or `config.hub_url`). Rejects credentials, non-loopback hosts, AND wildcard
+ * bind addresses (`0.0.0.0`, `::`) which are only valid as server bind hosts
+ * in discovery files.
+ */
+function normalizeClientHubUrl(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (trimmed === '') return null;
+  try {
+    const parsed = new URL(trimmed);
+    const bare = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (bare === '0.0.0.0' || bare === '::') return null;
+  } catch {
+    return null;
+  }
+  return normalizeLoopbackHubUrl(trimmed);
+}
+
+/**
  * Resolve ordered candidate hub base URLs for the current lookup.
  * - Explicit `DSHPLUGIN_CREW_HUB` (or legacy `DSH_CREW_HUB`) wins exclusively.
  * - Custom `config.hub_url` (anything other than default `:3080`) is tried
@@ -219,7 +239,8 @@ function isIdempotentMethod(method) {
 export function resolveHubCandidates({ env, config, discovery } = {}) {
   const envRaw = pluginEnv('CREW_HUB', env ? { env } : undefined);
   if (typeof envRaw === 'string' && envRaw.trim() !== '') {
-    const cleaned = stripTrailingSlash(envRaw);
+    // M-26: enforce loopback-only (no credentials, no non-loopback or wildcard bind hosts).
+    const cleaned = normalizeClientHubUrl(envRaw);
     return cleaned ? [cleaned] : [];
   }
 
@@ -227,7 +248,7 @@ export function resolveHubCandidates({ env, config, discovery } = {}) {
   if (cfg === undefined) {
     try { cfg = readGlobalConfig(); } catch { cfg = null; }
   }
-  const configUrl = stripTrailingSlash(cfg?.hub_url ?? '');
+  const configUrl = normalizeClientHubUrl(cfg?.hub_url ?? '') ?? '';
 
   let disc = discovery;
   if (disc === undefined) {
@@ -333,6 +354,7 @@ export function createHubClient({
   let inFlightProbe = null;
   let stateEpoch = 0;
   let probeSeq = 0;
+  let diagSeq = 0;
   /** @type {HubProbeDiagnostic[]} */
   let lastProbeDiagnostics = [];
 
@@ -341,22 +363,51 @@ export function createHubClient({
   };
 
   /** @param {HubProbeDiagnostic} diagnostic */
-  const recordProbeDiagnostic = (diagnostic) => {
+  const formatDiagnostic = (diagnostic) => {
     const rawStatus = diagnostic.status;
     const status = rawStatus === null || rawStatus === undefined
       ? null
       : (Number.isFinite(Number(rawStatus)) ? Number(rawStatus) : null);
-    lastProbeDiagnostics.push({
+    return {
       url: redactProbeUrl(diagnostic.url),
       status,
       reason: String(diagnostic.reason),
       detail: redactProbeText(diagnostic.detail),
-    });
-    if (lastProbeDiagnostics.length > MAX_PROBE_DIAGNOSTICS) {
-      lastProbeDiagnostics = lastProbeDiagnostics.slice(-MAX_PROBE_DIAGNOSTICS);
-    }
+    };
   };
-  const clearProbeDiagnostics = () => { lastProbeDiagnostics = []; };
+  const createDiagRound = () => {
+    const seq = ++diagSeq;
+    /** @type {HubProbeDiagnostic[]} */
+    const entries = [];
+    return {
+      record(diagnostic) {
+        entries.push(formatDiagnostic(diagnostic));
+        if (entries.length > MAX_PROBE_DIAGNOSTICS) entries.splice(0, entries.length - MAX_PROBE_DIAGNOSTICS);
+        if (seq === diagSeq) lastProbeDiagnostics = entries.slice();
+      },
+      clear() {
+        entries.length = 0;
+        if (seq === diagSeq) lastProbeDiagnostics = [];
+      },
+      get length() { return entries.length; },
+      snapshot() { return entries.map((d) => ({ ...d })); },
+    };
+  };
+  const clearProbeDiagnostics = () => {
+    diagSeq += 1;
+    lastProbeDiagnostics = [];
+  };
+  const defaultDiagSink = {
+    record(diagnostic) {
+      lastProbeDiagnostics.push(formatDiagnostic(diagnostic));
+      if (lastProbeDiagnostics.length > MAX_PROBE_DIAGNOSTICS) {
+        lastProbeDiagnostics = lastProbeDiagnostics.slice(-MAX_PROBE_DIAGNOSTICS);
+      }
+    },
+    clear() {
+      lastProbeDiagnostics = [];
+    },
+  };
   const getLastProbeDiagnostics = () => lastProbeDiagnostics.map((d) => ({ ...d }));
 
   const getCandidates = () => resolveHubCandidates({
@@ -445,13 +496,14 @@ export function createHubClient({
    * @returns {Promise<{ok: true, url: string, managed: boolean, draining: boolean,
    *   kind: string|null, profile: string|null}|null>}
    */
-  async function probeBaseInfo(base) {
+  async function probeBaseInfo(base, diagSink = null) {
+    const diag = diagSink ?? defaultDiagSink;
     const baseUrl = stripTrailingSlash(base);
     if (baseUrl === '') return null;
     const answer = await pingWithRetry(baseUrl);
     if (!answer.res) {
       const err = answer.error ?? new Error('hub probe failed');
-      recordProbeDiagnostic({
+      diag.record({
         url: baseUrl,
         status: null,
         reason: isConnRefused(err) ? 'connection_refused' : 'transport_error',
@@ -464,7 +516,7 @@ export function createHubClient({
     const hasStatus = Number.isFinite(rawStatus) && rawStatus > 0;
     const status = hasStatus ? rawStatus : 200;
     if (!res?.ok || (hasStatus && rawStatus !== 200)) {
-      recordProbeDiagnostic({
+      diag.record({
         url: baseUrl,
         status,
         reason: httpProbeErrorReason(status),
@@ -473,7 +525,7 @@ export function createHubClient({
       return null;
     }
     if (parseError || body?.service !== 'dsh-crew-hub') {
-      recordProbeDiagnostic({
+      diag.record({
         url: baseUrl,
         status,
         reason: parseError ? 'invalid_json' : 'non_hub_service',
@@ -482,7 +534,7 @@ export function createHubClient({
       return null;
     }
     if (body?.draining) {
-      recordProbeDiagnostic({
+      diag.record({
         url: baseUrl,
         status,
         reason: 'draining',
@@ -491,7 +543,7 @@ export function createHubClient({
     } else {
       // A healthy non-draining answer is positive evidence: discard whatever
       // earlier candidates/rounds failed before it.
-      clearProbeDiagnostics();
+      diag.clear();
     }
     return {
       ok: true,
@@ -510,8 +562,8 @@ export function createHubClient({
    * reports it) but every dispatch would be refused, so callers must treat it
    * as unavailable and route elsewhere.
    */
-  async function pingBase(base) {
-    const info = await probeBaseInfo(base);
+  async function pingBase(base, diagSink = null) {
+    const info = await probeBaseInfo(base, diagSink);
     return Boolean(info && info.ok && !info.draining);
   }
 
@@ -552,14 +604,14 @@ export function createHubClient({
     const entry = { candidatesKey, startedEpoch: epochAtStart, promise: null };
 
     const runProbe = async () => {
-      clearProbeDiagnostics();
+      const diag = createDiagRound();
       for (const candidate of candidates) {
-        if (await pingBase(candidate)) {
+        if (await pingBase(candidate, diag)) {
           if (stateEpoch === epochAtStart && probeSeq === seqAtStart) {
             activeBase = candidate;
             lastProbe = { at: Date.now(), ok: true, base: candidate, candidatesKey };
           }
-          clearProbeDiagnostics();
+          diag.clear();
           return true;
         }
       }
@@ -806,16 +858,21 @@ export function createHubClient({
     providers: () => request('/providers').then((b) => ({
       providers: b.providers ?? [],
       bindings: b.bindings ?? null,
-    })).catch(() => ({ providers: [], bindings: null })),
+      unavailable: false,
+    })).catch(() => ({ providers: [], bindings: null, unavailable: true })),
     // `waitSeconds = 0` keeps the plain "read it now" semantics; anything longer
     // is served by repeated short waits until the job settles or the budget ends.
     get: async (id, waitSeconds = 0) => {
-      const deadline = Date.now() + waitSeconds * 1000;
+      // L-19: sanitize non-finite / negative waitSeconds so `?wait=NaN` is never sent.
+      const rawWait = Number(waitSeconds);
+      const effectiveWait = Number.isFinite(rawWait) && rawWait > 0 ? rawWait : 0;
+      const deadline = Date.now() + effectiveWait * 1000;
+      const encodedId = encodeURIComponent(String(id));
       for (;;) {
         const remaining = Math.ceil((deadline - Date.now()) / 1000);
-        const slice = waitSeconds <= 0 ? 0 : Math.max(1, Math.min(MAX_POLL_SLICE_SECONDS, remaining));
-        const job = await request(`/jobs/${id}?wait=${slice}`, { timeoutMs: (slice + 30) * 1000 }).then((b) => b.job);
-        if (job.status !== 'running' || waitSeconds <= 0 || Date.now() >= deadline) return job;
+        const slice = effectiveWait <= 0 ? 0 : Math.max(1, Math.min(MAX_POLL_SLICE_SECONDS, remaining));
+        const job = await request(`/jobs/${encodedId}?wait=${slice}`, { timeoutMs: (slice + 30) * 1000 }).then((b) => b.job);
+        if (!job || job.status !== 'running' || effectiveWait <= 0 || Date.now() >= deadline) return job;
       }
     },
     // The hub's state-mutating POST guard (src/hub/index.mjs,
@@ -826,7 +883,7 @@ export function createHubClient({
     // (spawn / sessionTurn / closeSession / probe). Sending neither made every
     // MCP `dsh_worker_cancel` fail with 415 — a client-side regression, not a
     // guard bug.
-    cancel: (id) => request(`/jobs/${id}/cancel`, {
+    cancel: (id) => request(`/jobs/${encodeURIComponent(String(id))}/cancel`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({}),
@@ -921,14 +978,22 @@ export function createHubClient({
     const managedDisc = managedDiscovery !== undefined ? managedDiscovery : safeRead(readManagedDiscovery);
 
     const envRaw = pluginEnv('CREW_HUB', effectiveEnv ? { env: effectiveEnv } : undefined);
-    const explicitEnvUrl = typeof envRaw === 'string' && stripTrailingSlash(envRaw) !== ''
-      ? stripTrailingSlash(envRaw)
-      : null;
+    const hasEnvOverride = typeof envRaw === 'string' && stripTrailingSlash(envRaw) !== '';
+    const explicitEnvUrl = hasEnvOverride ? normalizeClientHubUrl(envRaw) : null;
 
     const candidates = resolveHubCandidates({ env: effectiveEnv, config: cfg, discovery: disc });
-    // Diagnostics describe THIS resolution round only. Old failures from a
-    // previous caller must never be mixed into the next refusal/answer.
-    clearProbeDiagnostics();
+    // Diagnostics describe THIS resolution round only (L-19: isolated per round
+    // so concurrent probes never interleave).
+    const diag = createDiagRound();
+    if (hasEnvOverride && explicitEnvUrl === null) {
+      diag.record({
+        url: envRaw,
+        status: null,
+        reason: 'invalid_hub_url',
+        detail: 'DSHPLUGIN_CREW_HUB must be a loopback http(s) URL with an explicit port and no credentials',
+      });
+      return null;
+    }
 
     /** The managed hub's own record, but only while its owner is alive. */
     const managedRecordUrl = () => {
@@ -946,8 +1011,8 @@ export function createHubClient({
      */
     const launch = async () => {
       if (!(allowAutoStart && autoStart)) {
-        if (lastProbeDiagnostics.length === 0) {
-          recordProbeDiagnostic({
+        if (diag.length === 0) {
+          diag.record({
             url: null,
             status: null,
             reason: autoStart ? 'no_managed_hub_record' : 'auto_start_disabled',
@@ -962,7 +1027,7 @@ export function createHubClient({
         const launched = await ensureManaged({ profile, bootTimeoutSec, idleShutdownSec, env: effectiveEnv });
         const url = stripTrailingSlash(launched?.url);
         if (url === '') {
-          recordProbeDiagnostic({
+          diag.record({
             url: null,
             status: null,
             reason: 'auto_start_failed',
@@ -970,7 +1035,7 @@ export function createHubClient({
           });
           return null;
         }
-        clearProbeDiagnostics();
+        diag.clear();
         return {
           url,
           kind: launched.kind ?? 'web-managed',
@@ -978,7 +1043,7 @@ export function createHubClient({
           reused: Boolean(launched.reused),
         };
       } catch (err) {
-        recordProbeDiagnostic({
+        diag.record({
           url: null,
           status: Number.isFinite(Number(err?.status)) ? Number(err.status) : null,
           reason: 'auto_start_failed',
@@ -992,9 +1057,9 @@ export function createHubClient({
       // Non-managed only, and never a cold start: a managed web hub is NOT what
       // `hub_target: 'desktop'` asked for.
       for (const candidate of candidates) {
-        const info = await probeBaseInfo(candidate);
+        const info = await probeBaseInfo(candidate, diag);
         if (info?.ok && info.managed) {
-          recordProbeDiagnostic({
+          diag.record({
             url: candidate,
             status: 200,
             reason: 'managed_hub_rejected',
@@ -1003,7 +1068,7 @@ export function createHubClient({
           continue;
         }
         if (info?.ok && !info.draining) {
-          clearProbeDiagnostics();
+          diag.clear();
           return { url: candidate, kind: info.kind ?? 'desktop', managed: false };
         }
       }
@@ -1014,9 +1079,9 @@ export function createHubClient({
       // An explicit DSHPLUGIN_CREW_HUB is a complete answer: probing anything
       // else would silently ignore what the user pinned.
       if (explicitEnvUrl) {
-        const info = await probeBaseInfo(explicitEnvUrl);
+        const info = await probeBaseInfo(explicitEnvUrl, diag);
         if (info?.ok && !info.draining) {
-          clearProbeDiagnostics();
+          diag.clear();
           return {
             url: explicitEnvUrl,
             kind: info.managed ? 'web-managed' : 'web-manual',
@@ -1027,9 +1092,9 @@ export function createHubClient({
       }
       const discUrl = managedRecordUrl();
       if (discUrl) {
-        const info = await probeBaseInfo(discUrl);
+        const info = await probeBaseInfo(discUrl, diag);
         if (info?.ok && !info.draining) {
-          clearProbeDiagnostics();
+          diag.clear();
           return { url: discUrl, kind: 'web-managed', managed: true };
         }
       }
@@ -1040,9 +1105,9 @@ export function createHubClient({
     const probedUrls = new Set();
     for (const candidate of candidates) {
       probedUrls.add(candidate);
-      const info = await probeBaseInfo(candidate);
+      const info = await probeBaseInfo(candidate, diag);
       if (info?.ok && !info.draining) {
-        clearProbeDiagnostics();
+        diag.clear();
         return {
           url: candidate,
           kind: info.kind ?? (info.managed ? 'web-managed' : 'desktop'),
@@ -1058,9 +1123,9 @@ export function createHubClient({
 
     const discUrl = managedRecordUrl();
     if (discUrl && !probedUrls.has(discUrl)) {
-      const info = await probeBaseInfo(discUrl);
+      const info = await probeBaseInfo(discUrl, diag);
       if (info?.ok && !info.draining) {
-        clearProbeDiagnostics();
+        diag.clear();
         return { url: discUrl, kind: 'web-managed', managed: true };
       }
     }

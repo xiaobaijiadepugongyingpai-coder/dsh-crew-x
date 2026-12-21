@@ -30,11 +30,13 @@ import {
   PERSISTENT_STANDALONE_UNSUPPORTED,
   codedRefusal,
   createSwarmDispatcher,
+  errorText,
   finalizeWorkerResult,
   modelNotAllowedRefusal,
   sessionIdArgOf,
   text,
 } from './mcp/swarm-dispatch.mjs';
+import { isValidHubJobId, validateReportDir } from './mcp/dispatch-helpers.mjs';
 
 /** @typedef {import('./types.d.ts').GlobalConfig} GlobalConfig */
 /** @typedef {import('./types.d.ts').SessionConfig} SessionConfig */
@@ -132,8 +134,9 @@ const swarmSharedShape = {
   max_output_tokens: maxOutputTokensSchema,
 };
 
-// Passthrough is intentional: persistent/session_id on a child item must reach
-// the handler so it can be refused by PRESENCE rather than stripped by zod.
+// Keep .passthrough() so persistent/session_id reach Phase 0 and are refused
+// by presence rather than stripped by Zod. Undocumented provider/model overrides
+// are explicitly rejected in Phase 0 (M-03).
 const swarmTaskItemSchema = z.object({
   task: z.string().min(1).describe('Self-contained task for this worker'),
   ...swarmSharedShape,
@@ -169,42 +172,47 @@ server.registerTool('dsh_worker_probe', {
   description: 'Explicitly test one provider/model pair already configured in dsh-crew-x with a small no-op tool-call request. provider/model overrides are resolved together with the selected tier and must exactly match an allowed_bindings pair; unconfigured combinations are refused before any hub request. Requires the hub. Does not start a worker or change bindings; it may consume one model request.',
   inputSchema: { tier: z.string().min(1).optional(), provider: z.string().optional(), model: z.string().optional() },
 }, async ({ tier, provider, model }) => {
-  syncSessionConfig();
-  const globalConfig = readGlobalConfig();
-  const requestedTier = tier ?? sessionConfig.default_tier;
-  if (!isKnownTier(requestedTier, globalConfig)) {
-    return {
-      ...text({
-        error: `unknown tier ${JSON.stringify(requestedTier)} (expected: ${listKnownTiers(globalConfig).join(', ')})`,
-        code: 'INVALID_TIER',
-        requested_tier: requestedTier,
-        available_tiers: listKnownTiers(globalConfig),
-        custom_tiers: describeCustomTiers(globalConfig),
+  try {
+    syncSessionConfig();
+    const globalConfig = readGlobalConfig();
+    const requestedTier = tier ?? sessionConfig.default_tier;
+    if (!isKnownTier(requestedTier, globalConfig)) {
+      return codedRefusal(
+        `unknown tier ${JSON.stringify(requestedTier)} (expected: ${listKnownTiers(globalConfig).join(', ')})`,
+        'INVALID_TIER',
+        {
+          requested_tier: requestedTier,
+          available_tiers: listKnownTiers(globalConfig),
+          custom_tiers: describeCustomTiers(globalConfig),
+          tool_call_verified: false,
+        },
+      );
+    }
+    const bound = resolveTierBinding(requestedTier, sessionConfig);
+    const target = { provider: provider?.trim() || bound.provider, model: model?.trim() || bound.model };
+    // Gate precedes any hub resolution or network request.
+    if (!isBindingAllowed(target, globalConfig)) {
+      return errorText(modelNotAllowedRefusal(target, globalConfig, { tool_call_verified: false }));
+    }
+    // H-02: dsh_worker_probe is a read-only safe tool — NEVER trigger managed Hub cold boot!
+    let activeHub = await hubRouter.resolveTarget(false);
+    if (!activeHub) {
+      const diagnostics = getLastProbeDiagnostics();
+      return text({
+        status: 'hub_unavailable',
         tool_call_verified: false,
-      }),
-      isError: true,
-    };
+        ...(diagnostics.length > 0 ? { hub_diagnostics: diagnostics } : {}),
+      });
+    }
+    const result = await hubRouter.runWithDrainingRetry(
+      { initialHub: activeHub, onRebind: (fresh) => { activeHub = fresh; }, allowAutoStart: false },
+      (client) => client.probe(target),
+    );
+    return text({ ...result, hub_target: activeHub?.kind ?? null, hub_url: activeHub ? redactHubUrl(activeHub.url) : null });
+  } catch (err) {
+    // L-06: wrap dsh_worker_probe so unexpected errors return a clean MCP error payload.
+    return codedRefusal(err?.message ?? String(err), err?.code ?? 'PROBE_FAILED', { tool_call_verified: false });
   }
-  const bound = resolveTierBinding(requestedTier, sessionConfig);
-  const target = { provider: provider?.trim() || bound.provider, model: model?.trim() || bound.model };
-  // Gate precedes any hub resolution, cold start, or network request.
-  if (!isBindingAllowed(target, globalConfig)) {
-    return text(modelNotAllowedRefusal(target, globalConfig, { tool_call_verified: false }));
-  }
-  let activeHub = await hubRouter.resolveTarget(true);
-  if (!activeHub) {
-    const diagnostics = getLastProbeDiagnostics();
-    return text({
-      status: 'hub_unavailable',
-      tool_call_verified: false,
-      ...(diagnostics.length > 0 ? { hub_diagnostics: diagnostics } : {}),
-    });
-  }
-  const result = await hubRouter.runWithDrainingRetry(
-    { initialHub: activeHub, onRebind: (fresh) => { activeHub = fresh; } },
-    (client) => client.probe(target),
-  );
-  return text({ ...result, hub_target: activeHub?.kind ?? null, hub_url: activeHub ? redactHubUrl(activeHub.url) : null });
 });
 
 const BINDING_OVERRIDE_KEYS = ['flash_provider', 'flash_model', 'pro_provider', 'pro_model'];
@@ -250,14 +258,24 @@ server.registerTool('dsh_worker_config', {
     if (key === 'custom_tiers') continue;
     if (value !== undefined) draftOverrides[key] = value;
   }
+  // M-04: validate report_dir before committing session overrides.
+  if (Object.hasOwn(patch, 'report_dir') && patch.report_dir !== undefined) {
+    const checked = validateReportDir(patch.report_dir);
+    if (!checked.ok) {
+      return codedRefusal(checked.error, 'INVALID_REPORT_DIR');
+    }
+    draftOverrides.report_dir = checked.value;
+  }
   const globalConfig = readGlobalConfig();
   const candidateConfig = buildSessionConfig(globalConfig, draftOverrides);
   const touchesBindings = reset === true || BINDING_OVERRIDE_KEYS.some((key) => Object.hasOwn(patch, key));
   if (touchesBindings) {
+    // M-03: prevent binding an explicit_opt_in custom tier's model to default flash/pro.
+    const defaultTierConfig = { ...globalConfig, custom_tiers: [] };
     const rejectedBindings = TIERS.map((tier) => ({ tier, ...resolveTierBinding(tier, candidateConfig) }))
-      .filter((binding) => !isBindingAllowed(binding, globalConfig));
+      .filter((binding) => !isBindingAllowed(binding, defaultTierConfig));
     if (rejectedBindings.length > 0) {
-      return text(modelNotAllowedRefusal(rejectedBindings[0], globalConfig, {
+      return errorText(modelNotAllowedRefusal(rejectedBindings[0], defaultTierConfig, {
         rejected_bindings: rejectedBindings,
         bindings: describeBindings(sessionConfig),
       }));
@@ -272,7 +290,10 @@ server.registerTool('dsh_worker_config', {
   const reachable = Boolean(resolved);
   const hubDiagnostics = reachable ? [] : getLastProbeDiagnostics();
   const activeHubUrl = reachable ? redactHubUrl(resolved.url) : null;
-  const available = reachable ? (await hub.forBase(resolved.url).providers()).providers : null;
+  // L-06: distinguish transient /providers failure from an empty provider list.
+  const providersRes = reachable ? await hub.forBase(resolved.url).providers() : null;
+  const available = providersRes && !providersRes.unavailable ? providersRes.providers : null;
+  const providersUnavailable = Boolean(reachable && providersRes?.unavailable);
   const bindings = describeBindings(sessionConfig);
   const customTiers = describeCustomTiers(sessionConfig);
   const customRoutes = [
@@ -286,6 +307,14 @@ server.registerTool('dsh_worker_config', {
     : customRoutes.filter((route) => !available.some((p) => p.id === route.provider));
   const unknownProviders = [...new Set(unknown.map((route) => JSON.stringify(route.provider)))];
   const unknownTiers = unknown.map((route) => route.tier);
+  // L-06: handle invalid DSH_CREW_MAX_PERMISSION gracefully in read-only config inspection.
+  let maxPermission = null;
+  let maxPermissionError = null;
+  try {
+    maxPermission = readMaxPermission() ?? null;
+  } catch (err) {
+    maxPermissionError = err?.message ?? String(err);
+  }
   return text({
     ...sessionConfig,
     custom_tiers: customTiers,
@@ -299,9 +328,11 @@ server.registerTool('dsh_worker_config', {
     bindings,
     allowed_bindings: configuredBindings(globalConfig),
     available_providers: available,
-    ...(available === null && customRoutes.length > 0
-      ? { providers_note: 'The hub is not reachable, so configured provider ids could not be checked against DSH. A route DSH does not know will fail at dispatch, not here.' }
-      : {}),
+    ...(providersUnavailable
+      ? { providers_note: 'The hub /providers endpoint failed transiently, so configured provider ids could not be verified.' }
+      : (available === null && customRoutes.length > 0
+        ? { providers_note: 'The hub is not reachable, so configured provider ids could not be checked against DSH. A route DSH does not know will fail at dispatch, not here.' }
+        : {})),
     ...(unknown.length > 0
       ? { providers_warning: `DSH has no provider route named ${unknownProviders.join(', ')} (bound to: ${unknownTiers.join(', ')}). Configure it in DSH first, or these dispatches will fail.` }
       : {}),
@@ -309,7 +340,8 @@ server.registerTool('dsh_worker_config', {
       ? { route_caveat: 'Appearing in available_providers only means an adapter is registered, NOT that it can run a worker. Measured: a route registered purely to re-route another provider fails a dispatch with "registration.adapter.prepareCall is not a function". Probe the configured route with dsh_worker_probe; a successful probe is one observation, not a permanent capability guarantee.' }
       : {}),
     worker_profiles: listProfiles(),
-    max_permission: readMaxPermission() ?? null,
+    max_permission: maxPermission,
+    ...(maxPermissionError ? { max_permission_warning: maxPermissionError } : {}),
     origin: { chain: INHERITED_ORIGIN.chain, depth: INHERITED_ORIGIN.depth, depth_limit: depthLimitNow() },
   });
 });
@@ -321,6 +353,10 @@ server.registerTool('dsh_worker_status', {
 }, async () => {
   const remoteJobs = await hubRouter.listAndReconcileStatus();
   const local = listJobs().map((j) => jobView(j));
+  // M-10: deduplicate local CLI jobs that also appear in merged hub/shard results
+  // (preferring the authoritative in-process local job view).
+  const localIds = new Set(local.map((j) => j.id));
+  const dedupedRemote = remoteJobs.filter((j) => !localIds.has(j?.id));
   const locks = getCwdLocks().map((l, i) => ({
     kind: 'cwd-lock',
     id: `cwd-lock-${i + 1}`,
@@ -328,7 +364,7 @@ server.registerTool('dsh_worker_status', {
     holder: l.holder,
     note: 'advisory workspace lock: a running worker holds this cwd, so a new dispatch to it is refused (unless allow_concurrent_cwd is set)',
   }));
-  return text([...remoteJobs, ...local, ...locks]);
+  return text([...dedupedRemote, ...local, ...locks]);
 });
 
 server.registerTool('dsh_worker_result', {
@@ -343,6 +379,10 @@ server.registerTool('dsh_worker_result', {
 }, async ({ job_id, inline_limit, inline_max_chars, full_reply }) => {
   syncSessionConfig();
   if (job_id.startsWith('hub-')) {
+    // H-01: strictly validate hub job_id at MCP boundary before any HTTP call.
+    if (!isValidHubJobId(job_id)) {
+      return codedRefusal(`invalid hub job_id ${JSON.stringify(job_id)}`, 'INVALID_JOB_ID');
+    }
     const res = await hubRouter.getHubJobResult(job_id);
     if (res.errorPayload) return text(res.errorPayload);
     const { view } = res;
@@ -351,7 +391,7 @@ server.registerTool('dsh_worker_result', {
     return text(finalizeWorkerResult(view, { inline_limit, inline_max_chars, full_reply, sessionConfig }));
   }
   const job = getJob(job_id);
-  if (!job) return text({ error: `no such job: ${job_id}` });
+  if (!job) return errorText({ error: `no such job: ${job_id}` });
   const view = jobView(job, { withResult: true });
   if (view.status === 'running') return text(view);
   return text(finalizeWorkerResult(view, { inline_limit, inline_max_chars, full_reply, sessionConfig }));
@@ -363,11 +403,15 @@ server.registerTool('dsh_worker_cancel', {
   inputSchema: { job_id: z.string() },
 }, async ({ job_id }) => {
   if (job_id.startsWith('hub-')) {
+    // H-01: strictly validate hub job_id at MCP boundary before any HTTP call.
+    if (!isValidHubJobId(job_id)) {
+      return codedRefusal(`invalid hub job_id ${JSON.stringify(job_id)}`, 'INVALID_JOB_ID');
+    }
     const res = await hubRouter.cancelHubJob(job_id);
     if (res.errorPayload) return text(res.errorPayload);
     return text(res.view);
   }
-  if (!getJob(job_id)) return text({ error: `no such job: ${job_id}` });
+  if (!getJob(job_id)) return errorText({ error: `no such job: ${job_id}` });
   return text(jobView(await cancelJob(job_id), { withResult: true }));
 });
 
@@ -383,8 +427,8 @@ server.registerTool('dsh_session_close', {
   const sessionId = sessionIdArgOf(session_id);
   if (sessionId === null) return codedRefusal('session_id is required', 'INVALID_PERSISTENT_ARGS');
   const res = await hubRouter.closePinnedSession(sessionId, PERSISTENT_STANDALONE_UNSUPPORTED);
-  if (res.refusal) return text(res.refusal);
-  return text(res.payload);
+  if (res.refusal) return errorText(res.refusal);
+  return res.payload?.closed === false && res.payload?.error ? errorText(res.payload) : text(res.payload);
 });
 
 await server.connect(new StdioServerTransport());

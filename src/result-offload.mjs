@@ -6,7 +6,8 @@
 // host-realm SDK modules.
 
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import * as nodeFs from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { parseWorkerSummary } from './summary-parser.mjs';
@@ -34,7 +35,7 @@ const DEFAULT_FS_OPS = {
   writeFileSync,
 };
 
-const FALLBACK_ERROR_CODES = new Set(['EACCES', 'EPERM', 'EROFS', 'ENOTDIR', 'EBADF', 'EIO']);
+const FALLBACK_ERROR_CODES = new Set(['EACCES', 'EPERM', 'EROFS', 'ENOTDIR', 'ENOENT', 'EINVAL', 'EBADF', 'EIO']);
 
 /**
  * Resolve effective offload thresholds.
@@ -130,21 +131,30 @@ export function buildReportIndex(markdown, reportPath) {
 
   const allHeadings = [];
   let fenceChar = null;
+  let fenceLen = 0;
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
-    const fenceMatch = /^\s*(```|~~~)/.exec(line);
-    if (fenceMatch) {
-      const marker = fenceMatch[1][0];
-      if (fenceChar === null) {
-        fenceChar = marker;
+    if (fenceChar === null) {
+      const openMatch = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
+      if (openMatch) {
+        const marker = openMatch[1];
+        const rest = openMatch[2] ?? '';
+        // L-02: single-line inline fence (e.g. ```code```) opens and closes on the same line.
+        const closesSameLine = marker[0] === '`' && rest.includes(marker);
+        if (!closesSameLine) {
+          fenceChar = marker[0];
+          fenceLen = marker.length;
+        }
         continue;
       }
-      if (marker === fenceChar) {
+    } else {
+      const closeMatch = /^\s*(`{3,}|~{3,})\s*$/.exec(line);
+      if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
         fenceChar = null;
-        continue;
+        fenceLen = 0;
       }
+      continue; // inside a fence: headings are literal text
     }
-    if (fenceChar !== null) continue; // inside a fence: headings are literal text
     const headingMatch = /^(#{1,3})\s+(.+?)\s*#*$/.exec(line);
     if (!headingMatch) continue;
     allHeadings.push({
@@ -264,25 +274,67 @@ export function resolveFallbackReportsRoot({ fallbackRoot, env, homeDir } = {}) 
 }
 
 /**
- * Idempotently ensure `<workDir>/.gitignore` ignores `.dsh-reports/`.
- * Never throws if `.gitignore` itself cannot be updated.
+ * Check whether `workDir` (or an ancestor directory) contains a `.git` entry.
  */
-export function ensureGitignoreHasReports(workDir, fsOps = DEFAULT_FS_OPS) {
+export function isGitWorkspace(workDir, fsOps = DEFAULT_FS_OPS) {
+  let cur = resolve(String(workDir || process.cwd()));
+  for (;;) {
+    try {
+      if (fsOps.existsSync(join(cur, '.git'))) return true;
+    } catch {
+      return false;
+    }
+    const parent = dirname(cur);
+    if (parent === cur) return false;
+    cur = parent;
+  }
+}
+
+/**
+ * Idempotently ensure `<workDir>/.gitignore` ignores `.dsh-reports/`.
+ * L-02: never creates/modifies `.gitignore` in non-Git directories or for
+ * read-only tasks, refuses `.gitignore` symlinks, and uses atomic writes.
+ * Never throws if `.gitignore` itself cannot be updated.
+ *
+ * @param {string} workDir
+ * @param {any} [fsOps]
+ * @param {{ permission?: string | null }} [options]
+ */
+export function ensureGitignoreHasReports(workDir, fsOps = DEFAULT_FS_OPS, { permission = null } = {}) {
   const gitignorePath = join(workDir, '.gitignore');
+  if (permission === 'read-only') return { updated: false, path: gitignorePath };
+  if (!isGitWorkspace(workDir, fsOps)) return { updated: false, path: gitignorePath };
+  const lstat = fsOps.lstatSync ?? nodeFs['lstatSync'];
+  const renameFn = fsOps.renameSync ?? renameSync;
+  const tmpPath = join(workDir, `.gitignore.dsh-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.tmp`);
   try {
     if (fsOps.existsSync(gitignorePath)) {
+      const st = lstat(gitignorePath);
+      if (st.isSymbolicLink() || !st.isFile()) return { updated: false, path: gitignorePath };
       const existing = fsOps.readFileSync(gitignorePath, 'utf8');
       const lines = existing.split(/\r?\n/).map((line) => line.trim());
       if (lines.some((line) => /^\/?\.dsh-reports\/?$/.test(line))) {
         return { updated: false, path: gitignorePath };
       }
       const prefix = existing.length === 0 || existing.endsWith('\n') ? '' : '\n';
-      fsOps.writeFileSync(gitignorePath, `${existing}${prefix}.dsh-reports/\n`, 'utf8');
+      const next = `${existing}${prefix}.dsh-reports/\n`;
+      if (fsOps === DEFAULT_FS_OPS || typeof fsOps.renameSync === 'function') {
+        fsOps.writeFileSync(tmpPath, next, 'utf8');
+        renameFn(tmpPath, gitignorePath);
+      } else {
+        fsOps.writeFileSync(gitignorePath, next, 'utf8');
+      }
       return { updated: true, path: gitignorePath };
     }
-    fsOps.writeFileSync(gitignorePath, '.dsh-reports/\n', 'utf8');
-    return { updated: true, path: gitignorePath };
+    try {
+      fsOps.writeFileSync(gitignorePath, '.dsh-reports/\n', { encoding: 'utf8', flag: 'wx' });
+      return { updated: true, path: gitignorePath };
+    } catch (err) {
+      if (err?.code === 'EEXIST') return { updated: false, path: gitignorePath };
+      throw err;
+    }
   } catch {
+    try { fsOps.unlinkSync(tmpPath); } catch {}
     return { updated: false, path: gitignorePath };
   }
 }
@@ -419,7 +471,7 @@ export function writeReportWithFallback({
   try {
     assertDirWritable(targetDir, fsOps);
     fsOps.writeFileSync(primaryPath, markdown, 'utf8');
-    if (isDefaultDotReports) ensureGitignoreHasReports(workDir, fsOps);
+    if (isDefaultDotReports) ensureGitignoreHasReports(workDir, fsOps, { permission: job?.permission ?? null });
     return { reportPath: primaryPath, usedFallback: false };
   } catch (err) {
     if (!isWriteFallbackError(err)) throw err;

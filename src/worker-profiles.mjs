@@ -39,6 +39,7 @@ export const WORKER_PROFILES = {
     effortMap: { off: 'low', high: 'medium', max: 'high' },
     permission:
       '--dangerously-skip-permissions + --mode accept-edits (FULL approval: auto-approves all tool permission requests; agy 1.1.16 offers no workspace-scoped permission mode)',
+    bypassesPermissions: true,
     notes:
       'output: stream-json NDJSON (init / step_update / result). Activity signal: step_update events (text_delta + usage) while generating.',
   },
@@ -67,19 +68,19 @@ export const WORKER_PROFILES = {
     effortMap: null,
     permission:
       '--permission-mode bypassPermissions (always-approve; docs.x.ai recommends always-approve for headless automation; deny rules/hooks still apply)',
+    bypassesPermissions: true,
     notes:
       'output: streaming-messages-json NDJSON (system init / stream_event Anthropic wire events / whole assistant message / result). Activity signal: content_block_delta + thinking_delta stream events.',
   },
 };
 
 export function resolveProfile(name) {
-  const p = WORKER_PROFILES[name];
-  if (!p) {
+  if (typeof name !== 'string' || !Object.hasOwn(WORKER_PROFILES, name)) {
     throw new Error(
       `unknown worker profile "${name}" (available: ${Object.keys(WORKER_PROFILES).join(', ')})`,
     );
   }
-  return p;
+  return WORKER_PROFILES[name];
 }
 
 /** Descriptors for dsh_worker_config output: name, backend, label, pins. */
