@@ -65,5 +65,4 @@ jobs:
         run: pnpm run smoke:mcp
 
       - name: Smoke-test packed tarball
-        if: runner.os == 'Linux'
         run: pnpm run smoke:pack

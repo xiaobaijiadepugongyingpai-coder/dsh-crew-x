@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <sub><strong>v0.6.2</strong> — 打包产物零 <code>dynamic-code</code>、Windows CI 转绿、商店展示素材焕新 · <a href="CHANGELOG.md">更新日志</a></sub>
+  <sub><strong>v0.7.0</strong> — 108 项安全与稳定性全面审计加固、社区 PR #7/#8/#10（@Minervaowl7）、Windows 派生与 ACL 隔离加固、React 19 面板修复 · <a href="CHANGELOG.md">更新日志</a></sub>
 </p>
 
 <p align="center">
@@ -217,7 +217,7 @@ dsh web
   <tr>
     <td width="50%" valign="top">
       <strong>统一正交派发与零轮询监听</strong><br />
-      单一工具 <code>dsh_swarm_worker</code> 覆盖单任务与原子批量扇出（<code>task</code> vs <code>tasks[]</code>）；<code>wait: false</code> 配合 <code>scripts/dsh-watch.mjs</code> 消费 <code>GET /jobs/wait</code> 长轮询，结算瞬间仅以单行 <code>&lt; 150</code> 字符 JSON 唤醒宿主。
+      单一工具 <code>dsh_swarm_worker</code> 覆盖单任务与原子批量扇出（<code>task</code> vs <code>tasks[]</code>）；<code>wait: false</code> 配合 <code>scripts/dsh-watch.mjs</code> 消费 <code>GET /jobs/wait</code> 长轮询，结算瞬间以单行紧凑 JSON 唤醒宿主（自适应预算 <code>max(8192, jobs * 512)</code> 字符；<code>MIN_LINE_CHARS = 8192</code>）。
     </td>
     <td width="50%" valign="top">
       <strong>可选持久会话（Persistent Sessions）</strong><br />
@@ -241,7 +241,7 @@ dsh web
     </td>
     <td width="50%" valign="top">
       <strong>严格类型工程护栏与双端 CI</strong><br />
-      前端全量严格 TypeScript（<code>0</code> 处 <code>any</code>），后端 <code>// @ts-check</code> 模块，4 份四端 Playbook 单源模板校验，接入 Ubuntu + Windows 双平台 CI（<code>578</code> 条单测 + tarball 冒烟门禁）。
+      前端全量严格 TypeScript（<code>0</code> 处 <code>any</code>），后端 <code>// @ts-check</code> 模块，4 份四端 Playbook 单源模板校验，接入 Ubuntu + Windows 双平台 CI（<code>737+</code> 条单测 + 双端 tarball 冒烟门禁）。
     </td>
   </tr>
 </table>
@@ -271,7 +271,7 @@ dsh web
 | **模型档位与路由** | 绑定宿主默认模型 | 仅固定 `flash` / `pro` | 兼容 DSH 已注册模型路由（内置及其他 Provider 插件），`flash` / `pro` + 最多 64 个 `custom_tiers` 与探针 |
 | **Hub 生命周期** | 不适用（宿主内） | 固定 Desktop 回环端口（`3080`） | 原子 `hub.json` + 托管无头 Web Hub（`hub-boot.lock`、`300s` 空闲自退、`503` 重试） |
 | **会话生命周期** | 因宿主而异 | 纯无状态（One-shot） | 可选持久会话（`persistent: true`），1:1 绑定、空闲回收与 `turnEpoch` 看门狗 |
-| **派发与等待模型** | 因宿主而异 | 多工具重叠 + 手动轮询 `status` | 统一 `dsh_swarm_worker` + 事件驱动 `/jobs/wait` 与 `dsh-watch.mjs`（`< 150` 字符唤醒） |
+| **派发与等待模型** | 因宿主而异 | 多工具重叠 + 手动轮询 `status` | 统一 `dsh_swarm_worker` + 事件驱动 `/jobs/wait` 与 `dsh-watch.mjs`（单行 JSON 唤醒，`MIN_LINE_CHARS = 8192`） |
 | **沙盒与 Windows ACL** | 仅宿主沙盒 | 全局模式，受限目录报 `Win32 5` | 4 档逐任务权限 + 权限天花板 + `%TEMP%\dsh-crew-worktrees` 降级 + `win-spawn.mjs` |
 | **结果输出管理** | 直接进主上下文 / 截断 | 大段原始报告全量回传 | 双模式可选：摘要 + 1-based `report_index` 落档（默认 `inline_max_chars: 50000` / `0`）**或**全量直回（`-1` / `full_reply: true`） |
 | **并发与目录锁** | 因宿主而异 | 同工作区严格串行 | 反查自愈排他写锁 + `allow_concurrent_cwd` 并行只读扇出 + 搭配 Git Worktree 并发读写 |
@@ -378,7 +378,7 @@ node scripts/dsh-watch.mjs --job <id1[,id2...]> --mode any|all --coalesce <sec> 
 1. **派发报 `HUB_UNAVAILABLE`**
    先在 `dsh_worker_config({})` 或 `dsh_worker_probe` 里查看脱敏后的 `hub_diagnostics`。通常是因为没有可达的 DSH Desktop / Web Hub 且关闭了 `hub_auto_start`（或目标 `hub_profile` 没装 `dsh-crew-x`）。开启 `hub_auto_start: true`、手动启动 `dsh web`，或改用无需 Hub 的 `worker: "agy"` / `"grok"`。
 2. **版本不匹配（DSH `0.2.x` / Node `< 24.22.3` / React）**
-   `v0.6.x` 要求 DSH `0.3.0-rc.3 ~ 0.3.x`、Node.js `^24.22.3 || >=26.13.1` 与 React `^19.3.1`。仍需使用 DSH `0.2.x` 请锁定 `dsh-crew-x@0.5.0`。
+   `v0.6+` 要求 DSH `0.3.0-rc.3 ~ 0.3.x`、Node.js `^24.22.3 || >=26.13.1` 与 React `^19.3.1`。仍需使用 DSH `0.2.x` 请锁定 `dsh-crew-x@0.5.0`。
 3. **切勿与 `@zseven-w/dsh-crew` 共存**
    两者注册的 MCP 工具名相同（如 `dsh_swarm_worker`），同时启用会冲突。请先停用或卸载原版插件。
 4. **如何在托管无头 Web Hub 中使用其他 DSH Provider 插件接入的模型？**
@@ -471,12 +471,12 @@ node scripts/dsh-watch.mjs --job <id1[,id2...]> [--mode all|any] [--coalesce <se
 | `hub_target` | `auto` | `auto` 先看 DSH Desktop 的发现记录（`hub.json` / `hub_url`），找不到再按需拉起托管的 Web Hub；`desktop` 只钉 Desktop / 手动起的 Hub，永不自动启动；`web` 仅使用托管无头 Web Hub（`managed-hub.json` / 按需冷启）或显式 `DSHPLUGIN_CREW_HUB` 覆盖，绝不路由到 Desktop（`hub.json`）或 `hub_url`。 |
 | `hub_auto_start` | `true` | 权限位：派发是否允许冷启一个托管的 `dsh --profile <profile> --no-open --port 0`。关闭后只用已运行的 Hub，且没有任何可达 Hub 时报以 `HUB_UNAVAILABLE` 失败关闭。 |
 | `hub_idle_shutdown_sec` | `300` | 自动拉起的托管 Hub 空闲多少秒后自行退出；仅在无活跃等待者、无运行中任务且无活跃持久会话时计时。填 `0` 永不自动关停。 |
-| `hub_profile` | `web` | 冷启托管 Hub 时传给 `dsh --profile <name> --no-open --port 0` 的 profile 名；须为 1..64 位、匹配 `[A-Za-z0-9_][A-Za-z0-9._-]*` 且不得包含 `..`。 |
+| `hub_profile` | `web` | 冷启托管 Hub 时传给 `dsh --profile <name> --no-open --port 0` 的 profile 名；须为 1..64 位、匹配 `^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$` 且不得包含 `..`。 |
 | `hub_boot_timeout_sec` | `60` | 等待托管 Hub 就绪的最长秒数，超时按「Hub 不可达」（`retryable`）上报。 |
 
 #### 关键环境变量
 
-- `DSH_CREW_MAX_PERMISSION` — 强制锁定权限天花板（`read-only` | `workspace-write` | `auto` | `full-access`）。
+- `DSH_CREW_MAX_PERMISSION` — 强制锁定权限天花板（`read-only` | `workspace-write` | `auto` | `full-access`）。请在 MCP 宿主配置或 Shell 环境中导出（切勿写入 `.env`，DSH 会拒绝加载 `.env` 中的 `DSH_*` 键）。
 - `DSHPLUGIN_CREW_HUB` — 覆盖 `hub.json` / `hub_url` 动态发现，固定回环 Hub 地址（也是 `hub_target: "web"` 唯一接受的显式地址）。
 - `DSH_CREW_ORIGIN_CHAIN` / `DSH_CREW_DEPTH` — 跨进程调用链环路拦截与最大嵌套深度（默认 `3`）。
 

@@ -7,7 +7,7 @@ input=$(cat)
 model=$(echo "$input" | jq -r '.model.display_name // .model.id // "?"')
 dir=$(basename "$(echo "$input" | jq -r '.workspace.current_dir // "."')")
 
-segment=$("$(dirname "$0")/worker-segment.sh")
+segment=$(bash "$(dirname "$0")/worker-segment.sh")
 
 line="[$model] $dir"
 [ -n "$segment" ] && line="$segment | $line"

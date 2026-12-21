@@ -23,10 +23,34 @@ async function loadPlaywright() {
   }
 }
 
+import { build as esbuildBundle } from 'esbuild';
+
 const { chromium } = await loadPlaywright();
 
-const reactCode = fs.readFileSync(path.join(ROOT, 'node_modules/react/umd/react.production.min.js'), 'utf8');
-const reactDomCode = fs.readFileSync(path.join(ROOT, 'node_modules/react-dom/umd/react-dom.production.min.js'), 'utf8');
+// React 19 removed node_modules/react/umd and react-dom/umd; bundle the
+// installed CJS/ESM React 19 packages in-memory for the offline screenshot harness.
+const reactBundleResult = await esbuildBundle({
+  stdin: {
+    contents: [
+      "import * as React from 'react';",
+      "import * as ReactDOM from 'react-dom';",
+      "import * as ReactDOMClient from 'react-dom/client';",
+      "import * as JsxRuntime from 'react/jsx-runtime';",
+      'window.React = React;',
+      'window.ReactDOM = Object.assign({}, ReactDOM, ReactDOMClient);',
+      'window.__ReactDOMClient = ReactDOMClient;',
+      'window.__jsx_runtime = JsxRuntime;',
+    ].join('\n'),
+    resolveDir: ROOT,
+    loader: 'js',
+  },
+  bundle: true,
+  write: false,
+  format: 'iife',
+  platform: 'browser',
+  define: { 'process.env.NODE_ENV': '"production"' },
+});
+const reactBundleCode = reactBundleResult.outputFiles[0].text;
 const clientBundleCode = fs.readFileSync(path.join(ROOT, 'lib/client.js'), 'utf8');
 
 const now = Date.now();
@@ -334,21 +358,10 @@ function renderShell(lang) {
     </div>
   </div>
 
-  <script>${reactCode}</script>
-  <script>${reactDomCode}</script>
+  <script>${reactBundleCode}</script>
   <script>
     localStorage.setItem('dsh-crew.settings.collapse.integrations', '1');
     localStorage.setItem('dsh-crew.settings.collapse.global-config', '0');
-
-    window.__jsx_runtime = {
-      jsx: function(type, props, key) {
-        return React.createElement(type, key !== undefined ? Object.assign({}, props, { key: key }) : props);
-      },
-      jsxs: function(type, props, key) {
-        return React.createElement(type, key !== undefined ? Object.assign({}, props, { key: key }) : props);
-      },
-      Fragment: React.Fragment
-    };
 
     let registeredComponent = null;
     window.__ModuleLoader__ = {
@@ -356,6 +369,7 @@ function renderShell(lang) {
         const exports = def.factory(function(mod) {
           if (mod === 'react') return window.React;
           if (mod === 'react-dom') return window.ReactDOM;
+          if (mod === 'react-dom/client') return window.__ReactDOMClient;
           if (mod === 'react/jsx-runtime') return window.__jsx_runtime;
           throw new Error('Unknown module ' + mod);
         });
@@ -374,7 +388,7 @@ function renderShell(lang) {
   <script>${clientBundleCode}</script>
   <script>
     if (registeredComponent) {
-      const root = ReactDOM.createRoot(document.getElementById('root'));
+      const root = window.__ReactDOMClient.createRoot(document.getElementById('root'));
       root.render(registeredComponent());
     }
   </script>
