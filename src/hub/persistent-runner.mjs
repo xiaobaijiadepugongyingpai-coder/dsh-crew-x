@@ -178,7 +178,7 @@ export async function openAgentHandle(registry, rec, { attemptCwd, attemptSessio
       installModelSelection(agentCtx, rec.selectionRef);
       const presets = registry.ctx.get('agentPresets');
       if (presets !== undefined) await presets.mount(agentCtx, presetId);
-      const job = () => rec.activeJob;
+      const job = () => (handleRef.current !== null && rec.handle === handleRef.current ? rec.activeJob : null);
       installWorkerQuestionHandoff(agentCtx, job, () => registry.publish());
       registry.installRecordEventListeners(
         rec,
@@ -831,7 +831,7 @@ export async function recoverPersistentSessionOnce(registry, sessionId, spec = {
         if (presets !== undefined && persistedPreset !== undefined && persistedPreset !== null) {
           await presets.mount(agentCtx, persistedPreset);
         }
-        const jobOrGetter = () => rec.activeJob;
+        const jobOrGetter = () => (handleRef.current !== null && rec.handle === handleRef.current ? rec.activeJob : null);
         installWorkerQuestionHandoff(agentCtx, jobOrGetter, () => registry.publish());
         registry.installRecordEventListeners(
           rec,

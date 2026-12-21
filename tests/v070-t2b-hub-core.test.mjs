@@ -816,3 +816,184 @@ test('L-20 + I-07: strict host+port loopback origin match, localhost. normalizat
     headers: { host: '127.0.0.1:3080' }, // Desktop bridge strips Origin (I-07)
   }), true);
 });
+
+// ---------- Wave 2 Adversarial Audit Regression Tests ----------
+
+test('Audit H-08/H-10: late user-questions/request from Turn 1 during Turn 2 drain or from stale handle never corrupts Turn 2', async () => {
+  let turn1Started;
+  const turn1InFlight = new Promise((r) => { turn1Started = r; });
+  const fake = makeFakeCtx({
+    onFollowup: () => {
+      turn1Started?.();
+      turn1Started = null;
+      return new Promise(() => {});
+    },
+  });
+  const reg = makeRegistry(fake);
+  const turn1 = await reg.spawn({ task: 'turn 1', cwd: WORKSPACE, persistent: true });
+  await turn1InFlight;
+  const rec = reg.persistentSessions.get(turn1.sessionId);
+  const agent1 = fake.agents.get(rec.dshSessionId);
+  const qHandler = agent1.listeners['user-questions/request']?.[0];
+  assert.equal(typeof qHandler, 'function');
+
+  await reg.cancel(turn1.id);
+  const turn2 = await reg.spawn({ task: 'turn 2', sessionId: turn1.sessionId, cwd: WORKSPACE });
+  assert.equal(turn2._drainingPriorTurn, true);
+
+  // Late question from Turn 1 while Turn 2 is draining Turn 1 must reject without touching Turn 2.
+  await assert.rejects(() => qHandler({ questions: [{ id: 'q1', question: 'stale?' }] }), { name: 'UserQuestionError' });
+  assert.equal(turn2.status, 'running');
+  assert.equal(turn2.questions, undefined);
+
+  // Even after _drainingPriorTurn clears, if rec.handle moved to a new handle, the old handle's question handler must ignore Turn 2.
+  turn2._drainingPriorTurn = false;
+  rec.handle = { id: 'newer-handle', agent: agent1.agent, async dispose() {} };
+  await assert.rejects(() => qHandler({ questions: [{ id: 'q2', question: 'orphan?' }] }), { name: 'UserQuestionError' });
+  assert.equal(turn2.status, 'running');
+  assert.equal(turn2.questions, undefined);
+
+  await reg.cancel(turn2.id);
+  await reg.dispose();
+});
+
+test('Audit H-08: slow Turn 1 agents.create resolving after Turn 2 owns rec.handle disposes handle1 without leaking or overwriting handle2', async () => {
+  let resolveCreate1;
+  let createCalls = 0;
+  const disposedIds = [];
+  const fake = makeFakeCtx({
+    onCreate: async (options, buildAgent) => {
+      createCalls += 1;
+      const built = buildAgent(options);
+      const id = `handle-${createCalls}`;
+      built.handle.id = id;
+      const origDispose = built.handle.dispose.bind(built.handle);
+      built.handle.dispose = async () => {
+        disposedIds.push(id);
+        return origDispose();
+      };
+      await options.setup({
+        agent: { session: built.session, id: options.sessionId },
+        on(ev, fn) { (built.listeners[ev] ??= []).push(fn); },
+      });
+      if (createCalls === 1) {
+        await new Promise((r) => { resolveCreate1 = r; });
+      }
+      return built.handle;
+    },
+  });
+  const reg = makeRegistry(fake);
+  const turn1 = await reg.spawn({ task: 'slow create 1', cwd: WORKSPACE, persistent: true });
+  while (!resolveCreate1) await new Promise((r) => setImmediate(r));
+
+  await reg.cancel(turn1.id);
+  const turn2 = await reg.spawn({ task: 'fast turn 2', sessionId: turn1.sessionId, cwd: WORKSPACE });
+  await turn2.promise;
+  const rec = reg.persistentSessions.get(turn1.sessionId);
+  assert.equal(rec.handle?.id, 'handle-2');
+
+  // Now Turn 1's slow create resolves: handle-1 must be disposed and rec.handle must remain handle-2.
+  resolveCreate1();
+  await turn1.promise;
+  assert.equal(rec.handle?.id, 'handle-2');
+  assert.ok(disposedIds.includes('handle-1'), 'stale Turn 1 handle must be disposed instead of leaked');
+  assert.equal(disposedIds.includes('handle-2'), false, 'Turn 2 live handle must not be disposed');
+
+  await reg.dispose();
+});
+
+test('Audit M-17: acquireBootLock cleans up orphaned stale quarantine files from dead PIDs', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-crew-m17-q-'));
+  try {
+    const lockFile = join(dir, 'hub-boot.lock');
+    const orphanFile = `${lockFile}.stale-999999999-deadbeef-0`;
+    writeFileSync(orphanFile, '{"pid":999999999}\n');
+    writeFileSync(lockFile, JSON.stringify({ pid: 999999999, createdAtMs: 1, token: 'old' }));
+    const lock = acquireBootLock({ file: lockFile, staleMs: 135_000 });
+    assert.equal(lock.acquired, true);
+    assert.equal(existsSync(orphanFile), false, 'orphan quarantine from dead PID must be pruned');
+    lock.release();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Audit M-19: throwing route handler still calls leaveRequest so inFlightRequests never leaks', async () => {
+  const lc = createManagedHubLifecycle({ enabled: true, idleShutdownSec: 10 });
+  const specs = mountAllRoutes({
+    hub: {
+      jobs: new Map(),
+      shard: { writer: 'hub-test' },
+      view: (j) => j,
+      getConfig: () => ({}),
+      async spawn() { throw new Error('boom'); },
+    },
+    lifecycle: lc,
+  });
+  const jobsSpec = specs.find((s) => s.path === `${ROUTE_BASE}/jobs`);
+  const res = await invokeRoute(jobsSpec, { method: 'POST', path: `${ROUTE_BASE}/jobs`, body: { task: 'x', cwd: WORKSPACE } });
+  assert.equal(res.status, 500);
+  assert.equal(lc.getStatus().inFlightRequests, 0, 'inFlightRequests must return to 0 after handler error');
+});
+
+test('Audit M-22: closePersistentSession keeps status=closing visible during async dispose and rejects concurrent turns with 409 SESSION_CLOSED', async () => {
+  let releaseDispose;
+  const fake = makeFakeCtx({
+    onDispose: async () => {
+      await new Promise((r) => { releaseDispose = r; });
+    },
+  });
+  const reg = makeRegistry(fake);
+  const turn = await reg.spawn({ task: 'hi', cwd: WORKSPACE, persistent: true });
+  await turn.promise;
+
+  const closeP = reg.closePersistentSession(turn.sessionId, { reason: 'audit-close' });
+  while (!releaseDispose) await new Promise((r) => setImmediate(r));
+
+  const visible = reg.listPersistentSessions().find((s) => s.session_id === turn.sessionId);
+  assert.equal(visible?.status, 'closing', 'session must remain visible with status=closing during async dispose');
+  await assert.rejects(
+    () => reg.spawn({ task: 'race', sessionId: turn.sessionId, cwd: WORKSPACE }),
+    (err) => err.status === 409 && err.code === 'SESSION_CLOSED',
+  );
+
+  releaseDispose();
+  await closeP;
+  assert.equal(reg.listPersistentSessions().length, 0);
+});
+
+test('Audit M-25: applyJobEvent detects ACL text in tool/result content when meta.sandbox.runnerFailed is true even without isError', () => {
+  const job = { status: 'running', _pendingWriteCalls: new Map(), _modifiedFilesSet: new Set(), modifiedFiles: [], _activeTools: new Map() };
+  let aclMarked = false;
+  applyJobEvent(job, {
+    type: 'tool/result',
+    data: {
+      message: { content: [{ type: 'tool-result', content: 'SetNamedSecurityInfoW failed: Win32Error 5' }] },
+      meta: { sandbox: { runnerFailed: true } },
+    },
+  }, () => { aclMarked = true; });
+  assert.equal(aclMarked, true);
+});
+
+test('Audit L-28: exact auth table invariant (5 anonymous, 8 host-required)', () => {
+  const specs = mountAllRoutes();
+  const anonymous = specs.filter((s) => s.auth === 'anonymous').map((s) => s.path).sort();
+  const required = specs.filter((s) => s.auth !== 'anonymous').map((s) => s.path).sort();
+  assert.deepEqual(anonymous, [
+    `${ROUTE_BASE}/jobs`,
+    `${ROUTE_BASE}/ping`,
+    `${ROUTE_BASE}/providers`,
+    `${ROUTE_BASE}/sessions`,
+    `${ROUTE_BASE}/worker-probe`,
+  ]);
+  assert.deepEqual(required, [
+    `${ROUTE_BASE}/config`,
+    `${ROUTE_BASE}/install`,
+    `${ROUTE_BASE}/install/status`,
+    `${ROUTE_BASE}/presets`,
+    `${ROUTE_BASE}/proc-alive`,
+    `${ROUTE_BASE}/proc-kill`,
+    `${ROUTE_BASE}/provider-test`,
+    `${ROUTE_BASE}/vision-models`,
+  ]);
+});

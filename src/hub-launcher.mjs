@@ -650,7 +650,7 @@ export function ensureManagedWebHub(options = {}) {
         if (entry) {
           if (entryMatchesBoot(entry, child, exitInfo, bootStartedAtMs, profile)) {
             const info = await effectivePing(entry.url);
-            if (info && info.ok && !info.draining) {
+            if (info && info.ok && !info.draining && (info.profile === undefined || info.profile === profile)) {
               handedOff = true;
               return hubResult(entry, info, profile, false);
             }

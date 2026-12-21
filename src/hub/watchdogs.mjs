@@ -211,11 +211,9 @@ export function applyJobEvent(job, event, markAcl) {
       // DSH 0.3 may report Windows ACL failures solely via `isError: true` +
       // `resultBlock` text / `meta.sandbox.runnerFailed` without top-level `data.error` (M-25).
       // Still strictly gated on failure so successful read_file/grep output never matches.
-      if (failed) {
+      if (failed || event.data?.meta?.sandbox?.runnerFailed === true) {
         const blocks = Array.isArray(event.data?.message?.content) ? event.data.message.content : [];
         if (detectWindowsAclFailure([error, ...blocks, event.data?.meta])) markAcl();
-      } else if (event.data?.meta?.sandbox?.runnerFailed === true && detectWindowsAclFailure(event.data?.meta)) {
-        markAcl();
       }
       let pendingPath = null;
       if (job._pendingWriteCalls instanceof Map && callId !== null) {

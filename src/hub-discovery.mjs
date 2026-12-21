@@ -7,9 +7,9 @@
 // dynamically whenever probing or reconnecting after a restart.
 
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 
 export const DEFAULT_DISCOVERY_FILE = join(homedir(), '.config', 'dsh-crew', 'hub.json');
 
@@ -339,12 +339,32 @@ function isHolderStale(holder, nowMs, staleMs) {
   return (nowMs - holder.createdAtMs) >= staleMs;
 }
 
+function pruneOrphanQuarantines(file) {
+  try {
+    const dir = dirname(file);
+    const prefix = `${basename(file)}.stale-`;
+    for (const name of readdirSync(dir)) {
+      if (!name.startsWith(prefix)) continue;
+      const rest = name.slice(prefix.length);
+      const pidMatch = /^(\d+)-/.exec(rest);
+      if (!pidMatch) continue;
+      const ownerPid = Number(pidMatch[1]);
+      if (isPidAlive(ownerPid) === false) {
+        try { rmSync(join(dir, name), { force: true }); } catch {}
+      }
+    }
+  } catch {
+    // Best-effort orphan cleanup must never block lock acquisition.
+  }
+}
+
 /**
  * Atomically move a suspected stale/corrupt lock aside, verify the quarantined
  * file still matches the inspected stale holder (restoring it if a fresh winner
  * raced in between read and rename), and only then delete it.
  */
 function tryStealStaleLock(file, expectedHolder, pid, token, attempt, nowMs, staleMs) {
+  pruneOrphanQuarantines(file);
   const quarantine = `${file}.stale-${pid}-${token}-${attempt}`;
   try {
     renameSync(file, quarantine);

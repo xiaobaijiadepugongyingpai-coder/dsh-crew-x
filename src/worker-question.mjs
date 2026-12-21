@@ -22,9 +22,10 @@ export function installWorkerQuestionHandoff(agentCtx, jobOrGetter, publish) {
   const resolveJob = typeof jobOrGetter === 'function' ? jobOrGetter : () => jobOrGetter;
   agentCtx.on('user-questions/request', (request) => {
     const job = resolveJob();
-    // Guard idle persistent sessions (null activeJob) and terminal/aborting
-    // jobs so late questions never throw TypeError or overwrite done/cancelled.
-    if (!job || job.settled || job._aborting || job.status !== 'running') {
+    // Guard idle persistent sessions (null activeJob), draining prior turns,
+    // and terminal/aborting jobs so late questions never throw TypeError or
+    // overwrite done/cancelled/successor turns (H-08/H-10).
+    if (!job || job.settled || job._aborting || job._drainingPriorTurn === true || job.status !== 'running') {
       return Promise.reject(unattendedError());
     }
     const questions = Array.isArray(request?.questions)
