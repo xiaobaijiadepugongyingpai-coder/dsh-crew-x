@@ -130,9 +130,14 @@ await (async () => {
   catch (e) { check('pgid mismatch refuses', e instanceof ProcKillRefused && e.code === 'pgid-mismatch'); }
 })();
 check('sleep survives all refusals', procAlive(s1.pid));
-// worker-shaped fake ps: SIGTERM actually lands on the sleep and kills it.
+// worker-shaped fake ps: on POSIX SIGTERM kills directly; on Windows (H-14)
+// killWorkerProcess runs graceful `taskkill /T` first and escalates to
+// `taskkill /T /F` (reported as 'SIGKILL') for headless processes without a window.
 const r1 = await killWorkerProcess({ pid: s1.pid, ps: () => REAL_SHAPES.agy });
-check('worker-shaped ps kills via SIGTERM', r1.ok === true && r1.killed === true && r1.signal === 'SIGTERM');
+const r1SignalOk = process.platform === 'win32'
+  ? (r1.signal === 'SIGTERM' || r1.signal === 'SIGKILL')
+  : r1.signal === 'SIGTERM';
+check('worker-shaped ps kills via verified termination path', r1.ok === true && r1.killed === true && r1SignalOk, JSON.stringify(r1));
 check('the killed process is gone', await waitDead(s1.pid));
 // With an injected ps the command check cannot see the death; the kill path
 // then reports alreadyGone instead of refusing (real ps produces the
@@ -307,27 +312,75 @@ console.log('== 4. hub route handlers driven through apply(ctx) with a mock webS
 
 // ------------------------------------------------------- live hub endpoints
 console.log('== 5. live hub endpoints (' + HUB + ') ==');
+const authHeaders = {};
+if (process.env.DSH_CREW_AUTH_COOKIE) {
+  authHeaders.cookie = process.env.DSH_CREW_AUTH_COOKIE;
+}
+if (process.env.DSH_CREW_AUTH_HEADER) {
+  const sep = process.env.DSH_CREW_AUTH_HEADER.indexOf(':');
+  if (sep > 0) {
+    authHeaders[process.env.DSH_CREW_AUTH_HEADER.slice(0, sep).trim().toLowerCase()] =
+      process.env.DSH_CREW_AUTH_HEADER.slice(sep + 1).trim();
+  } else {
+    authHeaders.authorization = process.env.DSH_CREW_AUTH_HEADER;
+  }
+}
+const hasAuth = Object.keys(authHeaders).length > 0;
 let routesLive = false;
+let authProtected = false;
 try {
   const ping = await fetch(HUB + '/ping', { signal: AbortSignal.timeout(1500) });
   const pingBody = await ping.json();
   note('hub ping: ' + JSON.stringify(pingBody));
-  const probe = await fetch(HUB + '/proc-alive?pid=' + process.pid, { signal: AbortSignal.timeout(1500) });
-  const probeText = await probe.text();
-  try {
-    const probeBody = JSON.parse(probeText);
-    if (probe.ok && typeof probeBody?.alive === 'boolean') routesLive = true;
-  } catch { /* empty/HTML 404 from a pre-WPC14 instance */ }
-  if (!routesLive) {
-    note('the running hub does not have the WPC14 routes yet (HTTP ' + probe.status + ', body: ' + JSON.stringify(probeText.slice(0, 120)) + ')');
-    note('-> live endpoint tests SKIPPED: the instance was booted before this change; restart DSH to activate the routes (module tests above cover the logic)');
+  const probeUnauth = await fetch(HUB + '/proc-alive?pid=' + process.pid, { signal: AbortSignal.timeout(1500) });
+  const probeUnauthText = await probeUnauth.text();
+  if (probeUnauth.status === 401) {
+    // DSH 0.3 auth: 'required' route IS mounted and properly rejects unauthenticated callers (M-47).
+    authProtected = true;
+    note('live proc-alive unauthenticated returned HTTP 401 (DSH 0.3 auth: required route IS mounted)');
+    check('live proc-alive (unauthenticated): returns 401', probeUnauth.status === 401);
+    const killUnauth = await fetch(HUB + '/proc-kill', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ pid: 'x' }),
+      signal: AbortSignal.timeout(1500),
+    });
+    check('live proc-kill (unauthenticated): returns 401', killUnauth.status === 401);
+    if (hasAuth) {
+      const probeAuth = await fetch(HUB + '/proc-alive?pid=' + process.pid, {
+        headers: authHeaders,
+        signal: AbortSignal.timeout(1500),
+      });
+      const probeAuthText = await probeAuth.text();
+      try {
+        const probeAuthBody = JSON.parse(probeAuthText);
+        if (probeAuth.ok && typeof probeAuthBody?.alive === 'boolean') routesLive = true;
+        else note('authenticated probe returned HTTP ' + probeAuth.status + ' (' + JSON.stringify(probeAuthText.slice(0, 120)) + ') -> authenticated live tests SKIPPED');
+      } catch {
+        note('authenticated probe returned non-JSON HTTP ' + probeAuth.status + ' -> authenticated live tests SKIPPED');
+      }
+    } else {
+      note('-> set DSH_CREW_AUTH_COOKIE or DSH_CREW_AUTH_HEADER to also run authenticated live endpoint tests');
+    }
+  } else if (probeUnauth.status === 404) {
+    note('the running hub does not have the WPC14 routes yet (HTTP 404, body: ' + JSON.stringify(probeUnauthText.slice(0, 120)) + ')');
+    note('-> live endpoint tests SKIPPED: legacy hub without WPC14 routes; restart DSH to activate (module tests above cover the logic)');
+  } else {
+    try {
+      const probeBody = JSON.parse(probeUnauthText);
+      if (probeUnauth.ok && typeof probeBody?.alive === 'boolean') routesLive = true;
+    } catch { /* non-JSON unexpected response */ }
+    if (!routesLive) {
+      note('unexpected /proc-alive probe response (HTTP ' + probeUnauth.status + ', body: ' + JSON.stringify(probeUnauthText.slice(0, 120)) + ') -> live endpoint tests SKIPPED');
+    }
   }
 } catch (e) {
   note('hub unreachable (' + String(e?.message ?? e) + ') -> live endpoint tests SKIPPED');
 }
 if (routesLive) {
   const getJson = async (path, init = {}) => {
-    const res = await fetch(HUB + path, { signal: AbortSignal.timeout(15000), ...init });
+    const headers = { ...authHeaders, ...(init.headers ?? {}) };
+    const res = await fetch(HUB + path, { signal: AbortSignal.timeout(15000), ...init, headers });
     let body = null;
     try { body = await res.json(); } catch {}
     return { res, body };
@@ -361,4 +414,4 @@ for (const child of spawned) {
 await sleep(300);
 
 if (failures > 0) { console.error('\nWPC14 ENDPOINT CHECKS FAILED: ' + failures); process.exit(1); }
-console.log('\nALL_WPC14_ENDPOINT_CHECKS_PASSED (grace = ' + PROC_KILL_GRACE_MS + 'ms, real-ps = ' + psAvailable + ', real-pgrep = ' + pgrepAvailable + ', mock-routes = true, live-routes = ' + routesLive + ')');
+console.log('\nALL_WPC14_ENDPOINT_CHECKS_PASSED (grace = ' + PROC_KILL_GRACE_MS + 'ms, real-ps = ' + psAvailable + ', real-pgrep = ' + pgrepAvailable + ', mock-routes = true, live-routes = ' + routesLive + ', auth-protected = ' + authProtected + ')');

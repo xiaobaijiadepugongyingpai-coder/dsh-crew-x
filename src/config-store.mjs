@@ -133,7 +133,7 @@ export const GLOBAL_CONFIG_DEFAULTS = {
   hub_auto_start: true,
   // Seconds an idle managed hub waits before shutting itself down.
   hub_idle_shutdown_sec: 300,
-  // DSH profile a managed hub boots with (`dsh --profile <hub_profile> web`).
+  // DSH profile a managed hub boots with (`dsh --profile <hub_profile> --no-open --port 0`).
   hub_profile: 'web',
   // Seconds a managed-hub boot may take before it is reported as timed out.
   hub_boot_timeout_sec: 60,

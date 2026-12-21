@@ -27,15 +27,19 @@ assert.equal(resolveWorkerCwd('.', base), base);
 assert.equal(resolveWorkerCwd('current', base), base);
 assert.equal(resolveWorkerCwd('', base), base);
 assert.equal(resolveWorkerCwd('sub/dir', base), resolve(base, 'sub/dir'));
-assert.equal(resolveWorkerCwd('/abs', base), resolve('/abs'));
+assert.equal(resolveWorkerCwd('/abs', base), '/abs');
 
 // Canonical form never re-roots a foreign-platform absolute path under
-// process.cwd(): a Windows path on a POSIX hub is only normalized.
+// process.cwd() or the current Windows drive letter (M-37 / M-49).
+assert.equal(canonicalCwd('/tmp/foo'), '/tmp/foo');
+assert.equal(canonicalCwd('D:/AI/../floorplan'), 'D:\\floorplan');
+assert.equal(canonicalCwd('\\\\srv\\share\\p\\.'), '\\\\srv\\share\\p');
 if (process.platform !== 'win32') {
-  assert.equal(canonicalCwd('D:/AI/../floorplan'), 'D:\\floorplan');
-  assert.equal(canonicalCwd('\\\\srv\\share\\p\\.'), '\\\\srv\\share\\p');
   assert.equal(canonicalCwd('/a/../b'), '/b');
   assert.equal(resolveWorkerCwd('D:\\AI\\floorplan', base), 'D:\\AI\\floorplan');
+} else {
+  assert.equal(canonicalCwd('/a/../b'), '/b');
+  assert.equal(resolveWorkerCwd('/tmp/foo', base), '/tmp/foo');
 }
 
 console.log('smoke-cwd: all assertions passed');

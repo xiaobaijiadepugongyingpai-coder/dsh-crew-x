@@ -1,10 +1,10 @@
 {
   "name": "dsh-crew-x",
-  "version": "0.6.2",
+  "version": "0.7.0",
   "type": "module",
   "main": "./src/hub/index.mjs",
   "icon": "./docs/assets/icon-180.png",
-  "description": "Production-grade DeepSeek Harness (DSH) worker orchestrator: read/write & Git-worktree parallel dispatch, custom named model tiers, managed headless Web Hub & orthogonal routing, persistent sessions, 5 resilience guards, zero-polling watcher, per-task permissions, Windows ACL worktree isolation, and dual report return modes (summary offload or full inline)",
+  "description": "DSH worker orchestrator: read/write & Git-worktree parallel dispatch, custom model tiers, managed Web Hub, persistent sessions, zero-polling watcher, Windows ACL fallback, and offload/inline reports.",
   "author": "xiaobaijiadepugongyingpai-coder <xiaobaijiadepugongyingpai@gmail.com>",
   "homepage": "https://github.com/xiaobaijiadepugongyingpai-coder/dsh-crew-x#readme",
   "bugs": {
@@ -52,7 +52,7 @@
     "smoke:pack": "node scripts/smoke-pack.mjs",
     "prepack": "npm run smoke:cwd && npm run smoke:mcp",
     "prepublishOnly": "npm run smoke:mcp && npm run smoke:pack",
-    "test": "node --test tests/*.test.mjs"
+    "test": "node --test --test-isolation=none tests/*.test.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.17.5",
@@ -103,8 +103,13 @@
     "lib",
     "src",
     "scripts",
+    "!scripts/build-*.mjs",
     "!scripts/capture-ui.mjs",
     "!scripts/demo-persistent.tape",
+    "!scripts/fake-agy.sh",
+    "!scripts/smoke*.mjs",
+    "!scripts/sync-host-docs.mjs",
+    "!scripts/verify-*.mjs",
     "commands",
     "codex",
     "agy",
@@ -121,9 +126,8 @@
     "!docs/assets/hero-banner.jpg",
     "!docs/assets/mascot-comic.jpg",
     "!docs/assets/mascot-emblem.jpg",
-    "!docs/assets/hero-hub-routing.png",
+    "!docs/assets/hero-*.png",
     "!docs/assets/demo-*.gif",
-    "!docs/assets/market-*.png",
     "screenshots.json",
     "LICENSE"
   ],

@@ -1,122 +1,376 @@
-// The tier binding has to REACH a dispatch, in both backends.
+// Behavioral + invariant tests proving tier bindings reach both dispatch backends
+// (MCP swarm dispatcher -> real loopback HTTP Hub payloads, and Hub apply(ctx)
+// -> agents.create / agent.model.select), replacing brittle source-substring
+// matching (M-50).
 //
-// tier-binding.test.mjs proves the resolver is correct; it proves nothing
-// about whether anything calls it. These checks read the dispatch sites
-// themselves, so a new call site added later without the binding — which
-// would silently pin that path back to DeepSeek while the config claims
-// otherwise — fails here instead of in production. Issue #10.
+// Essential static guardrails retained:
+//   - Realm isolation: zero @deepseek-ai/* imports in src/jobs.mjs
+//   - No startJob / resolveRuntimeLaunch export or reference in MCP dispatch path
+//   - No TIER_MODELS hard-coded table in src/hub/*
 
-import { test } from 'node:test';
+import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import http from 'node:http';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+const ORIG_HOME = process.env.HOME;
+const ORIG_USERPROFILE = process.env.USERPROFILE;
+const ORIG_XDG = process.env.XDG_CONFIG_HOME;
+const TMP_HOME = mkdtempSync(join(tmpdir(), 'dsh-crew-tbw-home-'));
+const CONFIG_DIR = join(TMP_HOME, '.config', 'dsh-crew');
+mkdirSync(CONFIG_DIR, { recursive: true });
+process.env.HOME = TMP_HOME;
+process.env.USERPROFILE = TMP_HOME;
+delete process.env.XDG_CONFIG_HOME;
+
+writeFileSync(
+  join(CONFIG_DIR, 'config.json'),
+  JSON.stringify({
+    mode: 'hub',
+    default_tier: 'flash',
+    default_effort: 'high',
+    flash_provider: 'deepseek-official',
+    flash_model: 'deepseek-chat',
+    pro_provider: 'workbuddy',
+    pro_model: 'glm-5.4',
+    custom_tiers: [
+      { id: 'coder', provider: 'custom-gw', model: 'coder-v2', preset: 'standard' },
+    ],
+  }, null, 2),
+  'utf8',
+);
+
+const { createSwarmDispatcher } = await import('../src/mcp/swarm-dispatch.mjs');
+const { buildHubPayload } = await import('../src/mcp/dispatch-helpers.mjs');
+const { isBindingAllowed, resolveTierBinding } = await import('../src/tier-binding.mjs');
+const { readGlobalConfig } = await import('../src/config-store.mjs');
+const { apply } = await import('../src/hub/index.mjs');
+const { hub } = await import('../src/hub-client.mjs');
+const jobsMod = await import('../src/jobs.mjs');
+
+after(() => {
+  if (ORIG_HOME === undefined) delete process.env.HOME;
+  else process.env.HOME = ORIG_HOME;
+  if (ORIG_USERPROFILE === undefined) delete process.env.USERPROFILE;
+  else process.env.USERPROFILE = ORIG_USERPROFILE;
+  if (ORIG_XDG === undefined) delete process.env.XDG_CONFIG_HOME;
+  else process.env.XDG_CONFIG_HOME = ORIG_XDG;
+  rmSync(TMP_HOME, { recursive: true, force: true });
+});
+
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const read = (p) => readFileSync(join(root, p), 'utf8');
-const server = [
-  read('src/server.mjs'),
-  read('src/mcp/swarm-dispatch.mjs'),
-  read('src/mcp/dispatch-helpers.mjs'),
-  read('src/mcp/dispatch-validate.mjs'),
-  read('src/mcp/dispatch-runners.mjs'),
-  read('src/mcp/hub-router.mjs'),
-].join('\n');
-const hub = [
-  read('src/hub/index.mjs'),
-  read('src/hub/one-shot-runner.mjs'),
-  read('src/hub/persistent-runner.mjs'),
-  read('src/hub/routes.mjs'),
-  read('src/hub/routes-jobs.mjs'),
-  read('src/hub/routes-sessions.mjs'),
-  read('src/hub/routes-admin.mjs'),
-  read('src/hub/watchdogs.mjs'),
-  read('src/hub/http-helpers.mjs'),
-].join('\n');
-const jobs = read('src/jobs.mjs');
 
-test('the shared hub and batch payload carries the validated tier binding', () => {
-  assert.ok(server.includes('resolveTierBinding(tier, sessionConfig)'));
-  assert.ok(server.includes('isBindingAllowed(binding, globalConfig)'));
-  assert.ok(server.includes('...item.binding,'));
-  // v0.4.0 routes every dispatch through the hub this call resolved, so the
-  // spawn sites take the PINNED client rather than the dynamic singleton — and
-  // L-28 keeps the shared payload builder in dispatch-helpers.mjs (`buildHubPayload`).
-  assert.ok(server.includes('client.spawnBatch(prepared.map((item) => buildHubPayload(item,'));
-  assert.ok(server.includes('client.spawn(buildHubPayload('));
-  assert.ok(server.includes('export function buildHubPayload('));
+function makeSessionConfig() {
+  const g = readGlobalConfig();
+  return { ...g, enabled: true, mode: 'hub', hub_auto_start: false, report_dir: '' };
+}
+
+function makeMockRouter(hubInfo) {
+  const registered = [];
+  return {
+    registered,
+    hasSessionRoute() { return false; },
+    async resolveDispatchHub() { return hubInfo; },
+    async resolveTarget() { return hubInfo; },
+    async runWithDrainingRetry({ initialHub }, fn) {
+      if (!initialHub) {
+        const err = new Error('no hub');
+        err.code = 'HUB_UNAVAILABLE';
+        throw err;
+      }
+      return fn(hub.forBase(initialHub.url), initialHub);
+    },
+    holderIsStale: async () => false,
+    releaseLocksForNoJobId() {},
+    getJobRouteUrl() { return hubInfo?.url; },
+    registerHubJob(item, view, info) { registered.push({ item, view, info }); return view; },
+    recordSessionRoute() {},
+    attachOrigin(view) { return view; },
+    pinHubInfo(info) { return info; },
+  };
+}
+
+function parseToolText(res) {
+  return JSON.parse(res.content[0].text);
+}
+
+async function startFakeHubServer() {
+  const spawnPayloads = [];
+  const batchPayloads = [];
+  let seq = 0;
+  const srv = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const bodyStr = Buffer.concat(chunks).toString('utf8');
+      let json = null;
+      try { json = bodyStr ? JSON.parse(bodyStr) : null; } catch {}
+      res.setHeader('content-type', 'application/json');
+      if (req.method === 'POST' && req.url === '/_dsh/dsh-crew/jobs') {
+        spawnPayloads.push(json);
+        res.end(JSON.stringify({ ok: true, job: { id: `hub-tbw-${++seq}`, status: 'running', cwd: json?.cwd } }));
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/_dsh/dsh-crew/jobs/batch') {
+        batchPayloads.push(json?.jobs ?? []);
+        const jobs = (json?.jobs ?? []).map((p) => ({ id: `hub-tbw-${++seq}`, status: 'running', cwd: p?.cwd }));
+        res.end(JSON.stringify({ ok: true, jobs }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end(JSON.stringify({ ok: false, error: 'not found' }));
+    });
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const { port } = srv.address();
+  return {
+    url: `http://127.0.0.1:${port}`,
+    spawnPayloads,
+    batchPayloads,
+    close: () => new Promise((r) => srv.close(r)),
+  };
+}
+
+const SHARED_KEYS = [
+  'tier',
+  'effort',
+  'worker',
+  'cwd',
+  'timeout_seconds',
+  'allow_concurrent_cwd',
+  'permission',
+  'preset',
+  'inline_limit',
+  'full_reply',
+  'stall_timeout_sec',
+  'on_approval',
+  'max_steps',
+  'max_output_tokens',
+  'inline_max_chars',
+];
+
+test('createSwarmDispatcher sends validated flash/pro/custom_tiers bindings over HTTP to Hub spawn and spawnBatch', async () => {
+  const fakeHub = await startFakeHubServer();
+  try {
+    const router = makeMockRouter({ url: fakeHub.url, kind: 'desktop' });
+    const dispatch = createSwarmDispatcher({
+      getSessionConfig: makeSessionConfig,
+      syncSessionConfig: makeSessionConfig,
+      hubRouter: router,
+      sharedKeys: SHARED_KEYS,
+    });
+
+    // Single dispatch with custom tier binding.
+    const singleRes = await dispatch({ task: 'implement X', tier: 'coder', cwd: TMP_HOME, wait: false });
+    assert.equal(Boolean(singleRes.isError), false, singleRes.content[0].text);
+    assert.equal(fakeHub.spawnPayloads.length, 1);
+    assert.equal(fakeHub.spawnPayloads[0].tier, 'coder');
+    assert.equal(fakeHub.spawnPayloads[0].provider, 'custom-gw');
+    assert.equal(fakeHub.spawnPayloads[0].model, 'coder-v2');
+
+    // Batch dispatch carrying both flash and pro bindings.
+    const batchRes = await dispatch({
+      tasks: [
+        { task: 'a', tier: 'flash', cwd: join(TMP_HOME, 'a') },
+        { task: 'b', tier: 'pro', cwd: join(TMP_HOME, 'b') },
+      ],
+      wait: false,
+    });
+    assert.equal(Boolean(batchRes.isError), false, batchRes.content[0].text);
+    assert.equal(fakeHub.batchPayloads.length, 1);
+    assert.equal(fakeHub.batchPayloads[0][0].provider, 'deepseek-official');
+    assert.equal(fakeHub.batchPayloads[0][0].model, 'deepseek-chat');
+    assert.equal(fakeHub.batchPayloads[0][1].provider, 'workbuddy');
+    assert.equal(fakeHub.batchPayloads[0][1].model, 'glm-5.4');
+
+    // buildHubPayload preserves resolved binding fields verbatim.
+    const g = readGlobalConfig();
+    const binding = resolveTierBinding('coder', g);
+    assert.equal(isBindingAllowed(binding, g), true);
+    const built = buildHubPayload(
+      {
+        taskWithContract: 't',
+        tier: 'coder',
+        effort: 'high',
+        workDir: TMP_HOME,
+        timeout: 60,
+        binding,
+        perm: { permission: 'read-only', sandboxMode: 'read-only', allowConcurrent: false },
+        merged: { stallTimeoutSec: 180, onApproval: 'abort', maxSteps: null, maxOutputTokens: null, inlineMaxChars: 50000 },
+        presetExplicit: null,
+        effectivePreset: 'standard',
+        origin: { chain: [], depth: 0 },
+      },
+      { orchestrator: 'test', cfg: g, persistent: false },
+    );
+    assert.equal(built.provider, 'custom-gw');
+    assert.equal(built.model, 'coder-v2');
+  } finally {
+    await fakeHub.close();
+  }
 });
 
-test('v0.6.0 retired standalone execution: no startJob anywhere in the dispatch path', async () => {
-  // The standalone DSH runtime was removed. The local CLI job registry in
-  // src/jobs.mjs is view/wait/cancel only, and swarm-dispatch dispatches DSH
-  // model routes exclusively to a Hub (external CLI workers use startCliJob).
-  const jobsMod = await import('../src/jobs.mjs');
+test('createSwarmDispatcher fails closed on unknown tier and unreachable Hub (no startJob fallback)', async () => {
+  const router = makeMockRouter(null);
+  const dispatch = createSwarmDispatcher({
+    getSessionConfig: makeSessionConfig,
+    syncSessionConfig: makeSessionConfig,
+    hubRouter: router,
+    sharedKeys: SHARED_KEYS,
+  });
+
+  const badTier = await dispatch({ task: 'hi', tier: 'nonexistent-tier', cwd: TMP_HOME, wait: false });
+  assert.equal(badTier.isError, true);
+  assert.equal(parseToolText(badTier).code, 'INVALID_TIER');
+
+  const noHub = await dispatch({ task: 'hi', tier: 'flash', cwd: TMP_HOME, wait: false });
+  assert.equal(noHub.isError, true);
+  const body = parseToolText(noHub);
+  assert.equal(body.code, 'HUB_UNAVAILABLE');
+  assert.match(body.error, /no DSH hub is reachable/i);
+});
+
+test('Hub apply(ctx) validates tier bindings and forwards resolved provider/model/reasoningEffort to agents.create & model.select', async () => {
+  const handlers = new Map();
+  const createCalls = [];
+  const selectCalls = [];
+  const mockWebServer = { register: (spec) => { handlers.set(spec.path, spec.handler); return () => {}; } };
+  const fakeSession = {
+    id: 'sess-tbw-1',
+    append() {},
+    snapshotEvents() { return []; },
+  };
+  const fakeAgent = {
+    session: fakeSession,
+    model: {
+      async select(sel) { selectCalls.push(sel); },
+      current() { return selectCalls[selectCalls.length - 1] ?? null; },
+    },
+    async followup() { return undefined; },
+    async whenIdle() {},
+    async cancel() {},
+  };
+  const fakeCtx = {
+    inject: (deps, cb) => { if (deps?.includes?.('webServer')) cb({ webServer: mockWebServer }); },
+    get: () => undefined,
+    settings: { get: () => undefined },
+    logger: { info: () => {}, warn: () => {} },
+    agents: {
+      async create(opts) {
+        createCalls.push(opts);
+        return {
+          agent: fakeAgent,
+          session: fakeSession,
+          async dispose() {},
+        };
+      },
+    },
+    sessions: {
+      async create() { return fakeSession; },
+      async flush() {},
+    },
+    agentDefaultModel: { current: () => null },
+  };
+
+  const dispose = await apply(fakeCtx);
+  try {
+    const jobsHandler = handlers.get('/_dsh/dsh-crew/jobs');
+    assert.equal(typeof jobsHandler, 'function');
+
+    const postJson = async (bodyObj) => {
+      const body = JSON.stringify(bodyObj);
+      const req = {
+        method: 'POST',
+        url: '/_dsh/dsh-crew/jobs',
+        socket: { remoteAddress: '127.0.0.1' },
+        headers: { host: '127.0.0.1:3080', 'content-type': 'application/json' },
+        async *[Symbol.asyncIterator]() { yield Buffer.from(body); },
+      };
+      const res = { out: null, writableEnded: false };
+      res.writeHead = (status, hdrs) => { res.out = { status, hdrs, body: '' }; };
+      res.end = (data) => { res.out.body = String(data); res.writableEnded = true; };
+      await jobsHandler(req, res);
+      return { status: res.out.status, json: JSON.parse(res.out.body) };
+    };
+
+    // Unconfigured route pair must be rejected before agents.create.
+    const rejected = await postJson({
+      task: 'bad route',
+      tier: 'flash',
+      provider: 'deepseek-official',
+      model: 'glm-5.4',
+      cwd: TMP_HOME,
+    });
+    assert.equal(rejected.status, 403);
+    assert.equal(rejected.json.code, 'MODEL_NOT_ALLOWED');
+    assert.equal(createCalls.length, 0);
+
+    // Unknown custom tier must be rejected before agents.create.
+    const unknownTier = await postJson({ task: 'bad tier', tier: 'missing-tier', cwd: TMP_HOME });
+    assert.equal(unknownTier.status, 400);
+    assert.equal(createCalls.length, 0);
+
+    // Valid custom tier reaches agents.create (agentOptions) & model.select with exact route.
+    const ok = await postJson({ task: 'valid route', tier: 'coder', effort: 'high', cwd: TMP_HOME });
+    assert.equal(ok.status, 200, JSON.stringify(ok.json));
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(createCalls.length, 1);
+    assert.equal(createCalls[0].agentOptions?.provider, 'custom-gw');
+    assert.equal(createCalls[0].agentOptions?.model, 'coder-v2');
+    assert.equal(createCalls[0].agentOptions?.reasoningEffort, 'high');
+    if (selectCalls.length > 0) {
+      assert.equal(selectCalls[0].provider, 'custom-gw');
+      assert.equal(selectCalls[0].model, 'coder-v2');
+      assert.equal(selectCalls[0].reasoningEffort, 'high');
+    }
+  } finally {
+    await dispose().catch(() => {});
+  }
+});
+
+test('static guardrails: strict Realm isolation in src/jobs.mjs, no startJob export/ref, no TIER_MODELS in Hub', () => {
   assert.equal(jobsMod.startJob, undefined, 'src/jobs.mjs must not export startJob');
   assert.equal(jobsMod.resolveRuntimeLaunch, undefined, 'src/jobs.mjs must not export resolveRuntimeLaunch');
-  assert.equal(/\bexport\s+(?:async\s+)?function\s+startJob\b/.test(jobs), false, 'src/jobs.mjs must not export startJob');
-  assert.equal(/\bstartJob\b/.test(server), false, 'src/server.mjs and src/mcp/* must not reference startJob');
-  assert.ok(server.includes('startCliJob('), 'external CLI workers still dispatch through startCliJob');
-  // A Hub-less DSH dispatch fails closed with guidance instead of falling back.
-  assert.ok(server.includes('HUB_UNAVAILABLE'));
-  assert.ok(server.includes('no DSH hub is reachable'));
-});
 
-test('the hub no longer keeps its own tier -> model table', () => {
-  assert.equal(hub.includes('TIER_MODELS'), false);
-  assert.ok(hub.includes('resolveTierBinding'));
-});
-
-test('the hub hands the resolved route to the model selection and to agents.create', () => {
-  assert.ok(/provider:\s*resolvedProvider,\s*model:\s*resolvedModel,\s*reasoningEffort:\s*(?:effort|resolvedEffort)/.test(hub));
-  assert.ok(hub.includes('provider: selection.provider,'));
-  assert.ok(hub.includes('model: selection.model,'));
-  assert.ok(hub.includes('reasoningEffort: selection.reasoningEffort'));
-});
-
-test('src/jobs.mjs keeps strict Realm isolation and holds no DSH runtime launch', () => {
-  // Static imports in src/jobs.mjs must remain strictly relative or node:* builtins.
+  const jobs = read('src/jobs.mjs');
   const staticImports = [...jobs.matchAll(/^\s*import\s+(?:[^'"]*?\sfrom\s+)?['"]([^'"]+)['"]/gm)].map((m) => m[1]);
   const dynamicImports = [...jobs.matchAll(/import\(\s*['"]([^'"]+)['"]\s*\)/g)].map((m) => m[1]);
   for (const spec of [...staticImports, ...dynamicImports]) {
     assert.equal(spec.startsWith('@deepseek-ai/'), false, `src/jobs.mjs must not import ${spec}`);
-    assert.ok(spec.startsWith('node:') || spec.startsWith('./') || spec.startsWith('../'),
-      `src/jobs.mjs has non-builtin, non-relative import: ${spec}`);
+    assert.ok(
+      spec.startsWith('node:') || spec.startsWith('./') || spec.startsWith('../'),
+      `src/jobs.mjs has non-builtin, non-relative import: ${spec}`,
+    );
   }
   for (const banned of ['resolveRuntimeLaunch', 'loadDotEnv', 'RUNTIME_BIN', 'CORDIS', 'DeepSeekHarness', 'worker.cordis.yml', 'dsh-jsonrpc-agent']) {
     assert.equal(jobs.includes(banned), false, `src/jobs.mjs must not contain standalone runtime symbol ${banned}`);
   }
+  assert.equal(/\bexport\s+(?:async\s+)?function\s+startJob\b/.test(jobs), false, 'src/jobs.mjs must not export startJob');
+
+  const mcpFiles = [
+    'src/server.mjs',
+    'src/mcp/swarm-dispatch.mjs',
+    'src/mcp/dispatch-helpers.mjs',
+    'src/mcp/dispatch-validate.mjs',
+    'src/mcp/dispatch-runners.mjs',
+    'src/mcp/hub-router.mjs',
+  ].map(read).join('\n');
+  assert.equal(/\bstartJob\b/.test(mcpFiles), false, 'src/server.mjs and src/mcp/* must not reference startJob');
+
+  const hubFiles = [
+    'src/hub/index.mjs',
+    'src/hub/one-shot-runner.mjs',
+    'src/hub/persistent-runner.mjs',
+    'src/hub/routes.mjs',
+    'src/hub/routes-jobs.mjs',
+    'src/hub/routes-sessions.mjs',
+    'src/hub/routes-admin.mjs',
+    'src/hub/watchdogs.mjs',
+    'src/hub/http-helpers.mjs',
+  ].map(read).join('\n');
+  assert.equal(hubFiles.includes('TIER_MODELS'), false, 'src/hub/* must not keep a hard-coded TIER_MODELS table');
 });
-
-test('the config tool can enumerate what the host has, and says so when it cannot', () => {
-  // available_providers must be null (not []) when no hub is reachable: "we cannot
-  // see them" is not "there are none".
-  assert.ok(server.includes('available_providers: available'));
-  assert.ok(server.includes('const providersRes = reachable ? await hub.forBase(resolved.url).providers() : null;'));
-  assert.ok(server.includes('const available = providersRes && !providersRes.unavailable ? providersRes.providers : null;'));
-  assert.ok(server.includes(': null;'));
-});
-
-test('a tier bound to a custom route carries the unverified-route caveat', () => {
-  // Being listed by listProviders() means an adapter is registered, not that
-  // it can serve an agent call: dispatching to the vision re-routing adapter
-  // fails with "registration.adapter.prepareCall is not a function" (measured
-  // on a live host). Neither does DSH report tool-calling support anywhere.
-  // The caveat stands until a real probe exists (#10).
-  assert.ok(server.includes('route_caveat'));
-  assert.ok(server.includes('prepareCall'));
-});
-
-test('hub runners and routes wire custom_tiers validation, metadata, and realm isolation', () => {
-  const routes = read('src/hub/routes.mjs');
-  const oneShot = read('src/hub/one-shot-runner.mjs');
-  const persistent = read('src/hub/persistent-runner.mjs');
-
-  assert.ok(routes.includes('ConfigValidationError'));
-  assert.ok(routes.includes('describeCustomTiers'));
-  assert.ok(oneShot.includes('isKnownTier'));
-  assert.equal(oneShot.includes('TIERS.includes'), false);
-  assert.ok(persistent.includes('isKnownTier'));
-  assert.equal(persistent.includes('TIERS.includes'), false);
-});
-

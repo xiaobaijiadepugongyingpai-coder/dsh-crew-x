@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <sub><strong>v0.6.2</strong> — zero <code>dynamic-code</code> in bundled MCP server, green Windows CI, refreshed storefront assets · <a href="CHANGELOG.md">Changelog</a></sub>
+  <sub><strong>v0.7.0</strong> — 108-item security &amp; reliability audit overhaul, community PRs #7/#8/#10 (@Minervaowl7), Windows spawn &amp; ACL hardening, React 19 panel fixes · <a href="CHANGELOG.md">Changelog</a></sub>
 </p>
 
 <p align="center">
@@ -219,7 +219,7 @@ dsh web
   <tr>
     <td width="50%" valign="top">
       <strong>Unified Dispatch &amp; Zero-Polling Fan-Out</strong><br />
-      One orthogonal <code>dsh_swarm_worker</code> handles single or atomic batch dispatch (<code>task</code> vs <code>tasks[]</code>). Pair <code>wait: false</code> with <code>scripts/dsh-watch.mjs</code> consuming <code>GET /jobs/wait</code> long-polls to wake on settlement with one <code>&lt; 150</code>-char JSON line.
+      One orthogonal <code>dsh_swarm_worker</code> handles single or atomic batch dispatch (<code>task</code> vs <code>tasks[]</code>). Pair <code>wait: false</code> with <code>scripts/dsh-watch.mjs</code> consuming <code>GET /jobs/wait</code> long-polls to wake on settlement with one compact JSON line (adaptive budget <code>max(8192, jobs * 512)</code> chars; <code>MIN_LINE_CHARS = 8192</code>).
     </td>
     <td width="50%" valign="top">
       <strong>Opt-In Persistent Sessions</strong><br />
@@ -243,7 +243,7 @@ dsh web
     </td>
     <td width="50%" valign="top">
       <strong>Strict-TS Modular Guardrails &amp; Cross-OS CI</strong><br />
-      Strict TypeScript frontend (<code>0</code> <code>any</code>), <code>// @ts-check</code> backend modules, SSOT template sync across all 4 host playbooks, and Ubuntu + Windows CI gates running <code>578</code> unit tests plus live tarball pack smoke tests.
+      Strict TypeScript frontend (<code>0</code> <code>any</code>), <code>// @ts-check</code> backend modules, SSOT template sync across all 4 host playbooks, and Ubuntu + Windows CI gates running <code>737+</code> unit tests plus live tarball pack smoke tests on both OSes.
     </td>
   </tr>
 </table>
@@ -273,7 +273,7 @@ dsh web
 | **Model Routing** | Locked to host provider/models | Fixed `flash` / `pro` only | DSH-registered routes (built-in or other provider plugins), `flash` / `pro` + up to 64 `custom_tiers` with live probe |
 | **Hub Lifecycle** | N/A (in-host) | Static Desktop loopback (`3080`) | Atomic `hub.json` + Managed Headless Web Hub (`hub-boot.lock`, `300s` idle shutdown, `503` drain retry) |
 | **Multi-Turn Sessions** | Varies by host | Strictly stateless (one-shot) | Opt-in persistent sessions (`persistent: true`), 1:1 binding, idle reaper, `turnEpoch` watchdog |
-| **Dispatch & Waiting** | Host-defined | Split tools + manual polling | Unified `dsh_swarm_worker` + event-driven `/jobs/wait` & `dsh-watch.mjs` (`< 150`-char wake) |
+| **Dispatch & Waiting** | Host-defined | Split tools + manual polling | Unified `dsh_swarm_worker` + event-driven `/jobs/wait` & `dsh-watch.mjs` (single-line JSON wake, `MIN_LINE_CHARS = 8192`) |
 | **Sandbox & Windows ACL** | Host sandbox only | Global mode; fails on `Win32 5` | 4-tier per-task permissions + ceiling + `%TEMP%\dsh-crew-worktrees` fallback + `win-spawn.mjs` |
 | **Output Management** | Host context / truncation | Full raw output inlined | Two selectable modes: summary + 1-based `report_index` offload (`inline_max_chars: 50000` default / `0`) **or** full inline return (`-1` / `full_reply: true`) |
 | **Workspace Concurrency** | Varies | Strict single worker per CWD | Self-healing exclusive write lock per CWD + `allow_concurrent_cwd` parallel reads + parallel read/write across Git worktrees |
@@ -473,17 +473,17 @@ Exit codes: `0` settled · `1` bad arguments or unreachable Hub · `2` deadline 
 | `hub_target` | `auto` | `auto` follows the DSH Desktop discovery record (`hub.json` / `hub_url`) first, then a managed web hub; `desktop` pins the Desktop / manual record and never auto-starts; `web` uses the managed headless Web Hub (`managed-hub.json` / on-demand cold start) or `DSHPLUGIN_CREW_HUB` only — never routes to a Desktop hub (`hub.json`) or `hub_url`. |
 | `hub_auto_start` | `true` | Permission bit: may a dispatch cold-start a managed `dsh --profile <profile> --no-open --port 0`? While `false`, only an already-running hub is used, and dispatches fail closed with `HUB_UNAVAILABLE` when no hub is reachable. |
 | `hub_idle_shutdown_sec` | `300` | Idle seconds before an auto-started managed hub exits, counted only while it has no active waiters, no running jobs and no active persistent sessions. `0` disables idle shutdown. |
-| `hub_profile` | `web` | DSH profile passed to `dsh --profile <name> --no-open --port 0`. 1..64 chars matching `[A-Za-z0-9_][A-Za-z0-9._-]*` and must not contain `..`. |
+| `hub_profile` | `web` | DSH profile passed to `dsh --profile <name> --no-open --port 0`. 1..64 chars matching `^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$` and must not contain `..`. |
 | `hub_boot_timeout_sec` | `60` | Seconds to wait for a managed hub to become ready before reporting it unreachable (`retryable`). |
 
-- **At most one managed hub per machine**: `hub-boot.lock` serialises concurrent cold-starts and `managed-hub.json` records the live `{ pid, url, profile, started_at }`.
+- **At most one managed hub per machine**: `hub-boot.lock` serialises concurrent cold-starts and `managed-hub.json` records the live `{ pid, url, profile, startedAt }`.
 - **Pinned routes**: once resolved, a job and its persistent-session follow-up turns stay on that hub URL.
 - **Draining guard**: a hub that has begun shutting down answers `503` with `code: "HUB_SHUTTING_DOWN"`; the client retries and re-resolves once the hub exits.
 - **Read-only means read-only**: `dsh_worker_status` / `dsh_worker_result` / `dsh_worker_config` / `dsh_worker_probe` always resolve with `allowAutoStart: false`.
 
 #### Environment Variables
 
-- `DSH_CREW_MAX_PERMISSION` — Non-escalating permission ceiling (`read-only` | `workspace-write` | `auto` | `full-access`).
+- `DSH_CREW_MAX_PERMISSION` — Non-escalating permission ceiling (`read-only` | `workspace-write` | `auto` | `full-access`). Export in the MCP host / shell environment (never in `.env`, as DSH rejects `DSH_*` keys in `.env`).
 - `DSHPLUGIN_CREW_HUB` — Override `hub.json` / `hub_url` discovery with a fixed loopback Hub URL (and the only explicit URL honored by `hub_target: "web"`).
 - `DSH_CREW_ORIGIN_CHAIN` / `DSH_CREW_DEPTH` — Cross-process dispatch cycle guard & recursion depth cap (default `3`).
 

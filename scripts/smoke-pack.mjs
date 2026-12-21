@@ -221,7 +221,33 @@ for (const field of ['peerDependencies', 'dependencies', 'devDependencies']) {
 if (installedPkg.dshHostRuntime !== undefined) {
   fail('dshHostRuntime is still present in package.json - standalone dispatch was retired in v0.6.0');
 }
-console.log('[smoke:pack] package.json guard OK: 0 @deepseek-ai/* in peer/dependencies/devDependencies, no dshHostRuntime; version=' + installedPkg.version);
+if (typeof installedPkg.description !== 'string' || installedPkg.description.length > 220) {
+  fail('package.json description must be <= 220 chars (npm truncates at 255), got ' + String(installedPkg.description?.length));
+}
+console.log('[smoke:pack] package.json guard OK: 0 @deepseek-ai/* in peer/dependencies/devDependencies, no dshHostRuntime, description=' + installedPkg.description.length + ' chars; version=' + installedPkg.version);
+
+// M-34 packaging hygiene: every screenshots.json entry must be packaged, and
+// internal dev/verification/build scripts must be excluded (keeping dsh-watch.mjs).
+const pkgRoot = join(installDir, 'node_modules', PKG_NAME);
+const screenshots = JSON.parse(readFileSync(join(pkgRoot, 'screenshots.json'), 'utf8'));
+if (!Array.isArray(screenshots) || screenshots.length === 0) {
+  fail('screenshots.json must be a non-empty array');
+}
+for (const rel of screenshots) {
+  if (!existsSync(join(pkgRoot, rel))) {
+    fail('screenshots.json references missing packaged file: ' + rel);
+  }
+}
+const packedScripts = readdirSync(join(pkgRoot, 'scripts'));
+if (!packedScripts.includes('dsh-watch.mjs')) {
+  fail('runtime script scripts/dsh-watch.mjs missing from packed tarball');
+}
+for (const forbidden of packedScripts) {
+  if (/^(verify-|smoke|build-|sync-host-docs\.mjs$|fake-agy\.sh$|capture-ui\.mjs$|demo-persistent\.tape$)/.test(forbidden)) {
+    fail('internal script must not be packed in npm tarball: scripts/' + forbidden);
+  }
+}
+console.log('[smoke:pack] packaging hygiene OK: ' + screenshots.length + ' screenshot(s) present, scripts/ clean (' + packedScripts.join(', ') + ')');
 
 // ---------------------------------------------------------------------------
 // 4+5. Both server entry points must serve the full roster. src/ needs the

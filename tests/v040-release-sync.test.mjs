@@ -30,7 +30,7 @@ import { GLOBAL_CONFIG_DEFAULTS } from '../src/config-store.mjs';
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const read = (...parts) => readFileSync(join(ROOT, ...parts), 'utf8');
 
-const EXPECTED_VERSION = '0.6.2';
+const EXPECTED_VERSION = '0.7.0';
 
 const HUB_CONFIG_KEYS = [
   'hub_target',
@@ -62,33 +62,82 @@ const DOGMAS = [
 // 1. version alignment
 // ---------------------------------------------------------------------------
 
-test('package.json, plugin.json, marketplace.json and server.mjs all report 0.6.2', () => {
+test('package.json, plugin.json, marketplace.json and server.mjs all report 0.7.0 and pass packaging hygiene', () => {
   const pkg = JSON.parse(read('package.json'));
   assert.equal(pkg.version, EXPECTED_VERSION, 'package.json version');
+  assert.ok(
+    typeof pkg.description === 'string' && pkg.description.length > 0 && pkg.description.length <= 220,
+    `package.json description must be 1..220 chars (npm truncates at 255), got ${pkg.description?.length}`,
+  );
+  for (const field of ['dependencies', 'peerDependencies', 'devDependencies']) {
+    for (const dep of Object.keys(pkg[field] ?? {})) {
+      assert.equal(dep.startsWith('@deepseek-ai/'), false, `package.json ${field} must not declare ${dep}`);
+    }
+  }
 
   const plugin = JSON.parse(read('.claude-plugin', 'plugin.json'));
   assert.equal(plugin.name, 'dsh-crew-x', 'plugin.json name');
   assert.equal(plugin.version, EXPECTED_VERSION, '.claude-plugin/plugin.json version');
+  assert.ok(
+    typeof plugin.description === 'string' && plugin.description.length > 0 && plugin.description.length <= 220,
+    `plugin.json description must be 1..220 chars, got ${plugin.description?.length}`,
+  );
 
   const marketplace = JSON.parse(read('.claude-plugin', 'marketplace.json'));
   assert.ok(Array.isArray(marketplace.plugins), 'marketplace.plugins is an array');
+  assert.ok(
+    typeof marketplace.description === 'string' && marketplace.description.length <= 220,
+    `marketplace.json description must be <= 220 chars, got ${marketplace.description?.length}`,
+  );
   const entry = marketplace.plugins.find((p) => p?.name === 'dsh-crew-x');
   assert.ok(entry, 'marketplace.json carries a dsh-crew-x plugin entry');
   assert.equal(entry.version, EXPECTED_VERSION, 'marketplace plugin version');
+  assert.ok(
+    typeof entry.description === 'string' && entry.description.length <= 220,
+    `marketplace plugin description must be <= 220 chars, got ${entry.description?.length}`,
+  );
+
+  // M-34: screenshots.json entries must NOT be excluded from package.json#files.
+  const screenshots = JSON.parse(read('screenshots.json'));
+  assert.ok(Array.isArray(screenshots) && screenshots.length > 0, 'screenshots.json must be non-empty');
+  assert.equal(
+    pkg.files.includes('!docs/assets/market-*.png'),
+    false,
+    'package.json#files must not exclude docs/assets/market-*.png referenced by screenshots.json',
+  );
+  for (const rel of screenshots) {
+    assert.ok(rel.startsWith('docs/assets/'), `screenshot path must live under docs/assets/: ${rel}`);
+    // Ensure it exists on disk.
+    readFileSync(join(ROOT, rel));
+  }
 
   // The MCP server's advertised version is a literal in the source; lib/server.mjs
   // is bundled from it, so only the source is pinned here.
   const server = read('src', 'server.mjs');
   assert.match(
     server,
-    /new McpServer\(\{\s*name:\s*'dsh-crew-x',\s*version:\s*'0\.6\.2'\s*\}\)/,
-    "src/server.mjs must declare new McpServer({ name: 'dsh-crew-x', version: '0.6.2' })",
+    /new McpServer\(\{\s*name:\s*'dsh-crew-x',\s*version:\s*'0\.7\.0'\s*\}\)/,
+    "src/server.mjs must declare new McpServer({ name: 'dsh-crew-x', version: '0.7.0' })",
   );
   assert.equal(
     /new McpServer\([^)]*version:\s*'0\.3\.\d'/.test(server),
     false,
     'src/server.mjs still advertises a 0.3.x version',
   );
+});
+
+test('CHANGELOG.md documents a bilingual 0.7.0 section crediting PRs #7/#8/#10 and @Minervaowl7', () => {
+  const changelog = read('CHANGELOG.md');
+  const unreleasedAt = changelog.indexOf('## [Unreleased]');
+  assert.ok(unreleasedAt >= 0, 'CHANGELOG.md has an [Unreleased] heading');
+  const at = changelog.indexOf('## [0.7.0] - 2026-12-21');
+  assert.ok(at > unreleasedAt, '## [0.7.0] - 2026-12-21 must sit under [Unreleased]');
+  const nextSection = changelog.indexOf('## [0.6.2]');
+  assert.ok(nextSection > at, 'the 0.7.0 section must precede [0.6.2]');
+  const section = changelog.slice(at, nextSection);
+  for (const required of ['@Minervaowl7', 'PR #7', 'PR #8', 'PR #10', 'R8-4', 'R10-2', 'R7-1..7', 'C-01', 'H-12', 'M-34', 'M-35', 'M-47', 'L-23']) {
+    assert.ok(section.includes(required), `the 0.7.0 changelog section must mention ${required}`);
+  }
 });
 
 test('CHANGELOG.md documents a 0.4.0 section between [Unreleased] and [0.3.1]', () => {
@@ -341,8 +390,10 @@ test('all four host config docs document every hub_* key and the routing guards'
     // R7-5 & R8-2: on_approval deny, preset_readonly, and hub_profile whitelist rule.
     assert.ok(text.includes('on_approval=abort|deny|wait'), `${label} must document on_approval=abort|deny|wait`);
     assert.ok(text.includes('preset_readonly'), `${label} must document preset_readonly`);
-    assert.ok(text.includes('[A-Za-z0-9_][A-Za-z0-9._-]*'), `${label} must document the hub_profile character whitelist`);
+    assert.ok(text.includes('^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$'), `${label} must document the exact hub_profile regex`);
     assert.ok(text.includes('..'), `${label} must state hub_profile forbids ".."`);
+    assert.ok(text.includes('startedAt'), `${label} must use startedAt (not started_at) for managed-hub.json`);
+    assert.equal(text.includes('started_at'), false, `${label} must not carry stale started_at`);
   }
 
   // grok's namespaced dialect: the tool keeps its dsh-crew__ prefix.
@@ -399,6 +450,9 @@ test('README.md and README.zh.md document the hub_* settings, --hub-url and the 
     assert.ok(text.includes('--hub-url'), `${file} must document the watcher's --hub-url flag`);
     assert.ok(text.includes('HUB_SHUTTING_DOWN'), `${file} must document the draining guard`);
     assert.ok(text.includes('hub-boot.lock'), `${file} must document the singleton boot fence`);
+    assert.ok(text.includes('^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$'), `${file} must document the exact hub_profile regex`);
+    assert.ok(text.includes('MIN_LINE_CHARS = 8192'), `${file} must document accurate dsh-watch MIN_LINE_CHARS = 8192`);
+    assert.equal(text.includes('started_at'), false, `${file} must not carry stale started_at`);
   }
 
   // The historical v0.3.1 note documents a default change, not the current
