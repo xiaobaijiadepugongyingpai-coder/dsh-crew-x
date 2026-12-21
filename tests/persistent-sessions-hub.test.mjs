@@ -86,6 +86,7 @@ function makeCtx({ onFollowup, onResume } = {}) {
       events,
       async append(type, data) {
         if (type === 'sandbox/mode') record.sandboxModes.push(data?.mode);
+        if (Array.isArray(events)) events.push({ type, data });
         log.appends.push({ type, mode: data?.mode, policy: data?.policy, sessionId: options.sessionId });
       },
     };
@@ -1699,25 +1700,26 @@ test('persistent session syncs approval/policy across deny -> deny -> abort -> w
   const t2 = await registry.spawn({ task: 't2 deny', sessionId, on_approval: 'deny' });
   await t2.promise;
   assert.equal(t2.status, 'done');
-  assert.deepEqual(policyAppends(), ['never', 'never']);
+  assert.equal(rec.approvalPolicy, 'never');
+  assert.deepEqual(policyAppends(), ['never']);
 
   const t3 = await registry.spawn({ task: 't3 abort', sessionId, on_approval: 'abort' });
   await t3.promise;
   assert.equal(t3.status, 'done');
   assert.equal(rec.approvalPolicy, 'ask');
-  assert.deepEqual(policyAppends(), ['never', 'never', 'ask']);
+  assert.deepEqual(policyAppends(), ['never', 'ask']);
 
   const t4 = await registry.spawn({ task: 't4 wait', sessionId, on_approval: 'wait' });
   await t4.promise;
   assert.equal(t4.status, 'done');
   assert.equal(rec.approvalPolicy, 'ask');
-  assert.deepEqual(policyAppends(), ['never', 'never', 'ask']);
+  assert.deepEqual(policyAppends(), ['never', 'ask']);
 
   const t5 = await registry.spawn({ task: 't5 deny again', sessionId, on_approval: 'deny' });
   await t5.promise;
   assert.equal(t5.status, 'done');
   assert.equal(rec.approvalPolicy, 'never');
-  assert.deepEqual(policyAppends(), ['never', 'never', 'ask', 'never']);
+  assert.deepEqual(policyAppends(), ['never', 'ask', 'never']);
 });
 
 test('recoverPersistentSessionOnce detects persisted approval/policy never and restores ask on the next abort turn', async () => {
@@ -1870,7 +1872,7 @@ test('recreated handle after abortForBudget re-appends approval/policy never on 
   );
 });
 
-test('cancelled abort turn awaiting approval/policy ask preserves rec.approvalPolicy, skips followup, and lets next deny turn append never', async () => {
+test('cancelled abort turn awaiting approval/policy ask syncs rec.approvalPolicy to ask, skips followup, and lets next deny turn append never', async () => {
   const fake = makeCtx();
   const registry = makeRegistry(fake);
 
@@ -1914,7 +1916,7 @@ test('cancelled abort turn awaiting approval/policy ask preserves rec.approvalPo
   releaseAskAppend();
   await t2.promise;
 
-  assert.equal(rec.approvalPolicy, 'never');
+  assert.equal(rec.approvalPolicy, 'ask');
   assert.equal(fake.log.followups.length, 1);
 
   const t3 = await registry.spawn({
@@ -1933,4 +1935,146 @@ test('cancelled abort turn awaiting approval/policy ask preserves rec.approvalPo
       .map((a) => a.policy),
     ['never', 'ask', 'never'],
   );
+});
+
+test('failed append(never) leaves rec.approvalPolicy clean and does not cause the next abort turn to append ask', async () => {
+  const fake = makeCtx();
+  const registry = makeRegistry(fake);
+
+  const t1 = await registry.spawn({
+    task: 't1 abort seed',
+    cwd: ISOLATED_HOME,
+    permission: 'read-only',
+    on_approval: 'abort',
+    persistent: true,
+  });
+  await t1.promise;
+  const sessionId = t1.sessionId;
+  const rec = registry.persistentSessions.get(sessionId);
+  assert.equal(rec.approvalPolicy, null);
+
+  let failNeverOnce = true;
+  const originalAppend = rec.handle.agent.session.append.bind(rec.handle.agent.session);
+  rec.handle.agent.session.append = async (type, data) => {
+    if (failNeverOnce && type === 'approval/policy' && data?.policy === 'never') {
+      failNeverOnce = false;
+      throw new Error('disk full during approval/policy append');
+    }
+    return originalAppend(type, data);
+  };
+
+  const t2 = await registry.spawn({
+    task: 't2 deny with failing append',
+    sessionId,
+    on_approval: 'deny',
+  });
+  await t2.promise;
+
+  assert.equal(t2.status, 'failed');
+  assert.match(t2.error, /disk full/);
+  assert.equal(rec.approvalPolicy, null);
+  assert.equal(fake.log.followups.length, 1);
+
+  const t3 = await registry.spawn({
+    task: 't3 abort after failed deny',
+    sessionId,
+    on_approval: 'abort',
+  });
+  await t3.promise;
+
+  assert.equal(t3.status, 'done');
+  assert.equal(rec.approvalPolicy, null);
+  assert.deepEqual(
+    fake.log.appends.filter((a) => a.sessionId === sessionId && a.type === 'approval/policy'),
+    [],
+  );
+});
+
+test('externally persisted approval/policy never overrides stale rec.approvalPolicy ask on the next abort turn', async () => {
+  const fake = makeCtx();
+  const registry = makeRegistry(fake);
+
+  const t1 = await registry.spawn({
+    task: 't1 deny',
+    cwd: ISOLATED_HOME,
+    permission: 'read-only',
+    on_approval: 'deny',
+    persistent: true,
+  });
+  await t1.promise;
+  const sessionId = t1.sessionId;
+  const rec = registry.persistentSessions.get(sessionId);
+
+  const t2 = await registry.spawn({ task: 't2 abort', sessionId, on_approval: 'abort' });
+  await t2.promise;
+  assert.equal(rec.approvalPolicy, 'ask');
+
+  rec.handle.agent.session.events.push({ type: 'approval/policy', data: { policy: 'never' } });
+
+  const appendsBefore = fake.log.appends.length;
+  const t3 = await registry.spawn({ task: 't3 abort restores ask', sessionId, on_approval: 'abort' });
+  await t3.promise;
+
+  assert.equal(t3.status, 'done');
+  assert.equal(rec.approvalPolicy, 'ask');
+  assert.deepEqual(
+    fake.log.appends
+      .slice(appendsBefore)
+      .filter((a) => a.sessionId === sessionId && a.type === 'approval/policy')
+      .map((a) => a.policy),
+    ['ask'],
+  );
+});
+
+test('openAgentHandle ignores dead jobs: skips turnJob.handle when cancelled and preserves rec.handle and rec.approvalPolicy on needs_input', async () => {
+  const fake = makeCtx();
+  const registry = makeRegistry(fake);
+
+  const existingHandle = { agent: { id: 'existing' }, async dispose() {} };
+  const rec = createPersistentSessionRecord({ sessionId: 's-open-guard', cwd: ISOLATED_HOME });
+  rec.status = 'running';
+  rec.handle = existingHandle;
+  rec.approvalPolicy = 'never';
+  rec.turnEpoch = 1;
+
+  const cancelledJob = {
+    id: 'job-cancelled',
+    turnEpoch: 1,
+    settled: false,
+    _aborting: false,
+    status: 'cancelled',
+    handle: null,
+  };
+  rec.activeJob = cancelledJob;
+  const openedCancelled = await registry.openAgentHandle(rec, {
+    attemptCwd: ISOLATED_HOME,
+    attemptSessionId: 's-open-guard',
+    presetId: undefined,
+    turnJob: cancelledJob,
+  });
+  assert.ok(openedCancelled);
+  assert.equal(cancelledJob.handle, null);
+  assert.equal(rec.handle, existingHandle);
+  assert.equal(rec.approvalPolicy, 'never');
+
+  rec.turnEpoch = 2;
+  const needsInputJob = {
+    id: 'job-needs-input',
+    turnEpoch: 2,
+    settled: false,
+    _aborting: false,
+    status: 'needs_input',
+    handle: null,
+  };
+  rec.activeJob = needsInputJob;
+  const openedNeedsInput = await registry.openAgentHandle(rec, {
+    attemptCwd: ISOLATED_HOME,
+    attemptSessionId: 's-open-guard',
+    presetId: undefined,
+    turnJob: needsInputJob,
+  });
+  assert.ok(openedNeedsInput);
+  assert.equal(needsInputJob.handle, null);
+  assert.equal(rec.handle, existingHandle);
+  assert.equal(rec.approvalPolicy, 'never');
 });

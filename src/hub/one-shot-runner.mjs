@@ -25,13 +25,13 @@ import {
   resolveTierBinding,
 } from '../tier-binding.mjs';
 import {
-  dshApprovalPolicyFor,
+  isJobLive,
   resolveOnApproval,
   resolveOptionalCount,
   resolveStallTimeoutSec,
   settleJob,
 } from './job-guards.mjs';
-import { HubRequestError } from './persistent-sessions.mjs';
+import { HubRequestError, syncApprovalPolicy } from './persistent-sessions.mjs';
 import { applyJobEvent } from './watchdogs.mjs';
 
 /** @typedef {import('../types.d.ts').DispatchSpec} DispatchSpec */
@@ -411,11 +411,14 @@ export async function spawnOneShot(registry, {
         }
       }
       await handle.agent.session.append('sandbox/mode', { mode: perm.effective_sandbox_mode });
-      if (dshApprovalPolicyFor(job.onApproval) === 'never') {
-        await handle.agent.session.append('approval/policy', { policy: 'never' });
-        if (job.settled || job._aborting || job.status === 'needs_input' || job.status === 'cancelled') {
-          return { aclFailed: false };
+      await syncApprovalPolicy(handle.agent.session, job.onApproval);
+      if (!isJobLive(job)) {
+        attemptActive = false;
+        if (job.handle === handle) {
+          job.handle = null;
+          await registry.disposeJobHandle(job, handle);
         }
+        return { aclFailed: false };
       }
       handle.agent.followup(userMessage(task));
       await handle.agent.whenIdle();

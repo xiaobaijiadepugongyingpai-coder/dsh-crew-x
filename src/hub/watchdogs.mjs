@@ -150,7 +150,7 @@ export function applyJobEvent(job, event, markAcl) {
       if (job.blockedAction != null) {
         const decidedId = event.data?.id;
         const blockedId = job.blockedAction.id;
-        if (decidedId == null || blockedId == null || decidedId === blockedId) {
+        if (blockedId == null || (decidedId != null && decidedId === blockedId)) {
           job.blockedAction = null;
         }
       }
@@ -353,14 +353,13 @@ export async function abortForBudget(registry, job, rec = null, reason = 'budget
  * merely denying the escalation.
  */
 export async function handleApprovalAsked(registry, job, event, rec = null) {
-  if (!job) return;
+  if (!job || job.settled || job._aborting || job._aclDegrading) return;
   const action = describeBlockedAction(job, event);
   job.blockedAction = action;
   if (job.onApproval === 'wait') {
     registry.publish();
     return;
   }
-  if (job.settled || job._aborting || job._aclDegrading) return;
   // The ACL-triggered case: evidence from THIS attempt (`aclDetected`, set by
   // applyJobEvent / agent/error) or from the escalation's own payload.
   const aclTriggered = job.aclDetected === true

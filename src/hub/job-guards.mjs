@@ -132,6 +132,26 @@ export function resolveStallTimeoutSec(candidates, fallback = DEFAULT_STALL_TIME
 }
 
 /**
+ * True while a turn job is still eligible to mutate runtime state or dispatch.
+ *
+ * @param {import('../types.d.ts').JobRecord | null | undefined} job
+ */
+export function isJobLive(job) {
+  return Boolean(job) && !job.settled && !job._aborting && job.status !== 'cancelled' && job.status !== 'needs_input';
+}
+
+/**
+ * True while a persistent turn still owns its session record and remains live.
+ *
+ * @param {any} registry
+ * @param {import('../types.d.ts').PersistentSessionRecord | null | undefined} rec
+ * @param {import('../types.d.ts').JobRecord | null | undefined} job
+ */
+export function isTurnLive(registry, rec, job) {
+  return Boolean(rec) && rec.status !== 'closed' && registry.stillOwnsTurn(rec, job) && isJobLive(job);
+}
+
+/**
  * Map a crew `on_approval` setting to DSH's durable `approval/policy` event value.
  *
  * @param {unknown} onApproval
@@ -322,7 +342,7 @@ export function settleJob(registry, job, { status, stopReason, error, result, re
   try { job._pendingWriteCalls?.clear?.(); } catch { /* not a Map yet */ }
 
   if (status !== undefined) job.status = status;
-  if (job.onApproval === 'deny' && job.status === 'done') job.blockedAction = null;
+  if (job.onApproval === 'deny') job.blockedAction = null;
   if (stopReason !== undefined) job.stopReason = stopReason;
   if (error !== undefined) job.error = error;
   // The transcript's last assistant message is the best answer the job had,
