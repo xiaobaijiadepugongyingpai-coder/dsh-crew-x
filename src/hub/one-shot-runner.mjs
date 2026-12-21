@@ -34,7 +34,7 @@ import {
   settleJob,
 } from './job-guards.mjs';
 import { HubRequestError, syncApprovalPolicy } from './persistent-sessions.mjs';
-import { applyJobEvent } from './watchdogs.mjs';
+import { installAgentEventListeners } from './watchdogs.mjs';
 
 /** @typedef {import('../types.d.ts').DispatchSpec} DispatchSpec */
 /** @typedef {import('../types.d.ts').JobRecord} JobRecord */
@@ -300,6 +300,7 @@ export async function spawnOneShot(registry, {
     lastEventAt: null,
     lastEventMs: Date.now(),
     lastTool: null,
+    streamState: 'idle',
     blockedAction: null,
     approvalDenials: 0,
     deniedApprovals: [],
@@ -333,29 +334,6 @@ export async function spawnOneShot(registry, {
     job._allowAutoDegrade = Boolean(allowAutoDegrade && perm.permission === 'auto');
     job._aclDegrading = /** @type {boolean} */ (false);
 
-    const onEvent = (session, event) => {
-      if (!attemptActive) return;
-      if (job.settled || job._aborting || job._aclDegrading) return;
-      applyJobEvent(job, event, () => { aclDetected = true; job.aclDetected = true; });
-      registry.touchStallWatchdog(job);
-      if (!job.settled && !job._aborting) {
-        if (job.maxSteps !== null && job.step > job.maxSteps) {
-          registry.abortForBudget(job, null, `max_steps exceeded (${job.step} > ${job.maxSteps})`).catch((err) => {
-            registry.ctx?.logger?.warn?.(`dsh-crew: budget abort failed for ${job.id}: ${err?.message ?? err}`);
-          });
-        } else if (job.maxOutputTokens !== null && job.tokens.output >= job.maxOutputTokens) {
-          registry.abortForBudget(job, null, `max_output_tokens exceeded (${job.tokens.output} >= ${job.maxOutputTokens})`).catch((err) => {
-            registry.ctx?.logger?.warn?.(`dsh-crew: budget abort failed for ${job.id}: ${err?.message ?? err}`);
-          });
-        } else if (event?.type === 'approval/asked') {
-          registry.handleApprovalAsked(job, event, null).catch((err) => {
-            registry.ctx?.logger?.warn?.(`dsh-crew: approval abort failed for ${job.id}: ${err?.message ?? err}`);
-          });
-        }
-      }
-      registry.publish();
-    };
-
     const bailIfAborted = async () => {
       if (isJobLive(job)) return false;
       attemptActive = false;
@@ -365,7 +343,6 @@ export async function spawnOneShot(registry, {
       }
       return true;
     };
-
     try {
       handle = await registry.ctx.agents.create({
         sessionId: attemptSessionId,
@@ -379,13 +356,9 @@ export async function spawnOneShot(registry, {
           installModelSelection(agentCtx, { current: selection, assembled: undefined });
           if (presets !== undefined) await presets.mount(agentCtx, presetId);
           installWorkerQuestionHandoff(agentCtx, job, () => registry.publish());
-          agentCtx.on('session/event', onEvent);
-          agentCtx.on('agent/error', (payload) => {
-            if (!attemptActive) return;
-            if (job.settled || job._aborting || job._aclDegrading) return;
-            const err = payload?.error;
-            if (detectWindowsAclFailure(err)) { aclDetected = true; job.aclDetected = true; }
-            if (job.status !== 'needs_input') job.error = err?.message ?? String(err);
+          installAgentEventListeners(registry, agentCtx, {
+            getJob: () => (attemptActive ? job : null),
+            onAclDetected: () => { aclDetected = true; },
           });
         },
       });
@@ -526,6 +499,7 @@ export async function spawnOneShot(registry, {
       job.reasonDetail = undefined;
       job.currentTool = null;
       job.lastTool = null;
+      job.streamState = 'idle';
       job.blockedAction = null;
       job.approvalDenials = 0;
       job.deniedApprovals = [];
@@ -533,6 +507,7 @@ export async function spawnOneShot(registry, {
       job._aclDegrading = false;
       job._allowAutoDegrade = false;
       job._pendingWriteCalls.clear();
+      job._activeTools?.clear?.();
       job.texts = [];
       registry.armStallWatchdog(job);
       registry.publish();

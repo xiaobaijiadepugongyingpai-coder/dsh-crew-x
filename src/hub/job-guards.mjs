@@ -22,6 +22,8 @@ export const DEFAULT_STALL_TIMEOUT_SEC = 180;
 /** Maximum denied-approval audit records retained per job. */
 export const MAX_DENIED_APPROVALS = 20;
 
+export const MAX_STALL_TIMEOUT_SEC = 86_400;
+
 /**
  * Operator-facing explanation for a dispose that overran its budget.
  *
@@ -148,7 +150,7 @@ export function resolveStallTimeoutSec(candidates, fallback = DEFAULT_STALL_TIME
   for (const { value } of candidates) {
     const n = numericCandidate(value);
     if (n === null || n < 0) continue;
-    return Math.floor(n);
+    return Math.min(Math.floor(n), MAX_STALL_TIMEOUT_SEC);
   }
   return fallback;
 }
@@ -342,6 +344,7 @@ export function settleJob(registry, job, { status, stopReason, error, result, re
     } catch { /* one bad disposer must not strand the rest */ }
   }
   try { job._pendingWriteCalls?.clear?.(); } catch { /* not a Map yet */ }
+  try { job._activeTools?.clear?.(); } catch {}
 
   if (status !== undefined) job.status = status;
   if (job.onApproval === 'deny') job.blockedAction = null;
@@ -352,6 +355,7 @@ export function settleJob(registry, job, { status, stopReason, error, result, re
   // act on partial work instead of a bare error.
   job.result = result === undefined ? (job.texts?.at(-1) ?? '') : result;
   job.currentTool = null;
+  job.streamState = 'idle';
   job.endedAt = job.endedAt ?? new Date().toISOString();
 
   // Release the persistent session, but ONLY from the turn that still owns it:

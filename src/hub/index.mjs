@@ -32,6 +32,7 @@ import {
   DEFAULT_STALL_TIMEOUT_SEC,
   DISPOSE_TIMEOUT_WARNING,
   MAX_DENIED_APPROVALS,
+  MAX_STALL_TIMEOUT_SEC,
   WRITE_TOOLS,
   disposeHandleBounded,
   dshApprovalPolicyFor,
@@ -99,6 +100,7 @@ export {
   DEFAULT_STALL_TIMEOUT_SEC,
   DISPOSE_TIMEOUT_WARNING,
   MAX_DENIED_APPROVALS,
+  MAX_STALL_TIMEOUT_SEC,
   WRITE_TOOLS,
   disposeHandleBounded,
   dshApprovalPolicyFor,
@@ -497,8 +499,8 @@ export class WorkerRegistry {
     return agentOptionsForImpl(rec);
   }
 
-  installRecordEventListeners(rec, agentCtx) {
-    return installRecordEventListenersImpl(this, rec, agentCtx);
+  installRecordEventListeners(rec, agentCtx, isOwner) {
+    return installRecordEventListenersImpl(this, rec, agentCtx, isOwner);
   }
 
   openAgentHandle(rec, opts) {

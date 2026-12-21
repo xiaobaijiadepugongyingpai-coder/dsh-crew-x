@@ -7,6 +7,7 @@ export type DshApprovalPolicy = 'ask' | 'never';
 export type WorkerPermission = 'read-only' | 'workspace-write' | 'auto' | 'full-access';
 export type SandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access';
 export type JobStatus = 'running' | 'done' | 'failed' | 'cancelled' | 'needs_input';
+export type StreamState = 'idle' | 'waiting' | 'streaming';
 
 export interface CustomProviderConfig {
   id: string;
@@ -241,6 +242,7 @@ export interface JobRecord {
   lastEventAt?: string | null;
   lastEventMs?: number;
   lastTool?: string | null;
+  streamState?: StreamState;
   blockedAction?: BlockedAction | null;
   approvalDenials?: number;
   deniedApprovals?: BlockedAction[];
@@ -250,6 +252,9 @@ export interface JobRecord {
   modifiedFiles?: string[];
   _modifiedFilesSet?: Set<string>;
   _pendingWriteCalls?: Map<string | null, string>;
+  _activeTools?: Map<string | symbol, string>;
+  _drainingPriorTurn?: boolean;
+  _stallActivityMs?: number;
   stallTimer?: any;
   stallTimeoutSec?: number;
   onApproval?: OnApprovalPolicy;

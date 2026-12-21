@@ -45,6 +45,7 @@ const {
   DEFAULT_DISPOSE_TIMEOUT_MS,
   DEFAULT_STALL_TIMEOUT_SEC,
   DISPOSE_TIMEOUT_WARNING,
+  MAX_STALL_TIMEOUT_SEC,
   WRITE_TOOLS,
   disposeHandleBounded,
   isLoopbackRequest,
@@ -58,6 +59,7 @@ const {
 // The same guards are also importable directly; the hub re-exports them so
 // callers (and these tests) keep one entry point.
 const guards = await import('../src/hub/job-guards.mjs');
+const watchdogs = await import('../src/hub/watchdogs.mjs');
 
 after(() => {
   if (ORIG_HOME === undefined) delete process.env.HOME;
@@ -101,7 +103,7 @@ async function until(predicate, timeoutMs = 4000, stepMs = 10) {
  * teardown is simulated. `agents` keeps every built agent so a test can raise a
  * LATE event after the job already settled.
  */
-function makeCtx({ onFollowup, dispose } = {}) {
+function makeCtx({ onFollowup, dispose, whenIdle } = {}) {
   const log = { creates: [], followups: [], appends: [], disposes: 0, flushes: 0, cancels: [], modelSelectCalls: [] };
   const agents = new Map();
 
@@ -133,6 +135,9 @@ function makeCtx({ onFollowup, dispose } = {}) {
     const emit = (type, data) => {
       for (const fn of listeners['session/event'] ?? []) fn(session, { type, data });
     };
+    const emitStream = (frame) => {
+      for (const fn of listeners['agent/assistant-stream'] ?? []) fn({ frame });
+    };
     const agent = {
       session,
       id: options.sessionId,
@@ -143,13 +148,16 @@ function makeCtx({ onFollowup, dispose } = {}) {
           activeModel = { ...sel };
         },
       },
-      async whenIdle() { await record.pending; },
+      async whenIdle() {
+        if (whenIdle !== undefined) return whenIdle({ record, defaultWait: () => record.pending });
+        await record.pending;
+      },
       followup(message) {
         record.followups += 1;
         log.followups.push({ sessionId: options.sessionId, text: message?.content?.[0]?.text ?? null });
         record.pending = Promise.resolve()
           .then(() => (onFollowup
-            ? onFollowup({ emit, record, agent, session, log })
+            ? onFollowup({ emit, emitStream, record, agent, session, log })
             : defaultTurn(emit)))
           .catch(() => {});
       },
@@ -158,7 +166,7 @@ function makeCtx({ onFollowup, dispose } = {}) {
         log.cancels.push(cause);
       },
     };
-    agents.set(options.sessionId, { emit, record, agent, session, listeners });
+    agents.set(options.sessionId, { emit, emitStream, record, agent, session, listeners });
     return { record, agent, listeners, session };
   };
 
@@ -176,6 +184,7 @@ function makeCtx({ onFollowup, dispose } = {}) {
     sessions: { async flush() { log.flushes += 1; } },
     agents: {
       async create(options) {
+        const index = log.creates.length;
         const built = buildAgent(options);
         log.creates.push(built.record);
         await options.setup({
@@ -186,7 +195,7 @@ function makeCtx({ onFollowup, dispose } = {}) {
           agent: built.agent,
           async dispose() {
             log.disposes += 1;
-            if (dispose !== undefined) return dispose();
+            if (dispose !== undefined) return dispose(index);
             return undefined;
           },
         };
@@ -199,7 +208,8 @@ function makeCtx({ onFollowup, dispose } = {}) {
 
 /** A registry whose reaper timer is off and whose tier bindings are pinned. */
 function makeRegistry(fake, options = {}) {
-  const registry = new WorkerRegistry(fake.ctx, { publish() {} }, { reaperIntervalMs: 0, ...options });
+  const { shard = { publish() {} }, ...rest } = options;
+  const registry = new WorkerRegistry(fake.ctx, shard, { reaperIntervalMs: 0, ...rest });
   registry.getConfig = () => ({
     preset_flash: 'resilience-flash-preset',
     preset_pro: 'resilience-pro-preset',
@@ -222,6 +232,7 @@ test('the hub re-exports the lifecycle guards, so callers have one entry point',
     'DEFAULT_DISPOSE_TIMEOUT_MS',
     'DEFAULT_STALL_TIMEOUT_SEC',
     'DISPOSE_TIMEOUT_WARNING',
+    'MAX_STALL_TIMEOUT_SEC',
     'WRITE_TOOLS',
     'disposeHandleBounded',
     'isJobLive',
@@ -241,9 +252,11 @@ test('the hub re-exports the lifecycle guards, so callers have one entry point',
   assert.equal(guards.isTurnLive, hubMod.isTurnLive);
   assert.equal(guards.settleJob, settleJob);
   assert.equal(guards.resolveStallTimeoutSec, resolveStallTimeoutSec);
+  assert.equal(guards.MAX_STALL_TIMEOUT_SEC, MAX_STALL_TIMEOUT_SEC);
   assert.equal(guards.WRITE_TOOLS, WRITE_TOOLS);
   assert.equal(DEFAULT_DISPOSE_TIMEOUT_MS, 5_000);
   assert.equal(DEFAULT_STALL_TIMEOUT_SEC, 180);
+  assert.equal(MAX_STALL_TIMEOUT_SEC, 86_400);
   assert.match(DISPOSE_TIMEOUT_WARNING, /timed out/);
 });
 
@@ -567,8 +580,9 @@ test('a worker that goes silent is reclaimed as stalled and the error names the 
 
   assert.equal(job.status, 'failed');
   assert.equal(job.stopReason, 'stalled');
-  assert.match(job.error, /no session events for 1s/);
-  assert.match(job.error, /lastTool=bash/, 'the error says WHAT the worker was last doing');
+  assert.match(job.error, /no activity for 1s/);
+  assert.match(job.error, /phase=tool/);
+  assert.match(job.error, /currentTool=bash/, 'the error says WHICH active tool stalled');
   assert.equal(job.stallTimer, null, 'the watchdog is disarmed by the terminal transition');
   assert.equal(job.handle, null, 'the runtime is yielded, not left hanging off the job');
   assert.ok(fake.log.disposes >= 1, 'the abandoned runtime is torn down on the way out');
@@ -1511,6 +1525,8 @@ test('one-shot cancel() signals agent.cancel({ kind: "user" }) before dispose wh
 
 
 
+
+
 test('cancelling a one-shot job during pre-turn whenIdle, model.select, or session.append never invokes followup and disposes once', async () => {
   const defer = () => {
     let resolve;
@@ -2020,4 +2036,505 @@ test("settleJob on a 'deny' job failing with budget_exceeded clears blockedActio
   assert.deepEqual(view.deniedApprovals, [{
     id: 'req-b1', toolName: 'fl_bash', callId: 'c-b1', reason: 'read-only bash',
   }]);
+});
+
+
+
+test('one-shot streaming chunks keep the stall watchdog alive without shard publish spam', async () => {
+  let publishes = 0;
+  let publishesBeforeStream = 0;
+  let publishesAfterChunks = 0;
+  const fake = makeCtx({
+    onFollowup: async ({ emit, emitStream }) => {
+      emit('step/start', { turn: 1, step: 1 });
+      publishesBeforeStream = publishes;
+      emitStream({ type: 'start' });
+      for (let i = 0; i < 28; i += 1) {
+        await sleep(50);
+        emitStream({
+          type: 'chunk',
+          chunk: i < 14
+            ? { type: 'reasoning-delta', text: `think-${i}` }
+            : { type: 'text-delta', text: `answer-${i}` },
+        });
+      }
+      publishesAfterChunks = publishes;
+      emit('assistant/message', { message: { content: [{ type: 'text', text: 'streamed result' }] } });
+      emitStream({ type: 'end' });
+      emit('turn/end', { reason: { kind: 'completed' } });
+    },
+  });
+  const registry = makeRegistry(fake, { shard: { publish() { publishes += 1; } } });
+
+  const job = await registry.spawn({ task: 'one-shot streaming liveness', cwd: WORKSPACE, stall_timeout_sec: 1 });
+  await job.promise;
+
+  assert.equal(job.status, 'done', `streaming chunks must keep a one-shot worker alive: ${job.error}`);
+  assert.equal(job.stopReason, 'completed');
+  assert.equal(job.error, null);
+  assert.notEqual(job.lastEventAt, null, 'stream liveness must populate lastEventAt');
+  assert.equal(publishesAfterChunks, publishesBeforeStream, 'stream chunks must not trigger shard publishes');
+  assert.equal(registry.view(job, true).result, 'streamed result');
+});
+
+test('persistent session streaming chunks keep both initial and reused-session follow-up turns alive', async () => {
+  const fake = makeCtx({
+    onFollowup: async ({ emit, emitStream, record }) => {
+      const turnNo = record.followups;
+      emit('step/start', { turn: turnNo, step: 1 });
+      emitStream({ type: 'start' });
+      for (let i = 0; i < 9; i += 1) {
+        await sleep(150);
+        emitStream({
+          type: 'chunk',
+          chunk: i < 5
+            ? { type: 'reasoning-delta', text: `t${turnNo}-r${i}` }
+            : { type: 'text-delta', text: `t${turnNo}-a${i}` },
+        });
+      }
+      emit('assistant/message', { message: { content: [{ type: 'text', text: `persistent turn ${turnNo}` }] } });
+      emitStream({ type: 'end' });
+      emit('turn/end', { reason: { kind: 'completed' } });
+    },
+  });
+  const registry = makeRegistry(fake);
+
+  const first = await registry.spawnPersistentSession({
+    task: 'persistent stream turn 1',
+    cwd: WORKSPACE,
+    stall_timeout_sec: 1,
+  });
+  await first.promise;
+
+  assert.equal(first.status, 'done', `initial persistent turn must stay alive while streaming: ${first.error}`);
+  assert.equal(first.stopReason, 'completed');
+  assert.equal(first.error, null);
+  assert.equal(first.result, 'persistent turn 1');
+
+  const createsAfterFirst = fake.log.creates.length;
+  const second = await registry.spawnPersistentTurn({
+    sessionId: first.sessionId,
+    task: 'persistent stream turn 2',
+    stall_timeout_sec: 1,
+  });
+  await second.promise;
+
+  assert.equal(second.status, 'done', `follow-up persistent turn must stay alive while streaming: ${second.error}`);
+  assert.equal(second.stopReason, 'completed');
+  assert.equal(second.error, null);
+  assert.equal(second.result, 'persistent turn 2');
+  assert.equal(fake.log.creates.length, createsAfterFirst, 'follow-up turn must reuse the live persistent runtime');
+});
+
+test('stream start without chunks still stalls and attributes phase=llm_waiting', async () => {
+  const fake = makeCtx({
+    onFollowup: async ({ emit, emitStream }) => {
+      emit('step/start', { turn: 1, step: 1 });
+      emitStream({ type: 'start' });
+      return never();
+    },
+  });
+  const registry = makeRegistry(fake);
+
+  const job = await registry.spawn({ task: 'ttft hang', cwd: WORKSPACE, stall_timeout_sec: 1 });
+  assert.equal(await until(() => job.settled, 4000), true, 'a TTFT hang after stream start must still stall');
+
+  assert.equal(job.status, 'failed');
+  assert.equal(job.stopReason, 'stalled');
+  assert.match(job.error, /phase=llm_waiting/);
+  assert.match(job.error, /currentTool=none/);
+});
+
+test('mid-stream silence after chunks stalls after a full budget from the last chunk with phase=llm_streaming', async () => {
+  let lastChunkAt = 0;
+  const fake = makeCtx({
+    onFollowup: async ({ emit, emitStream }) => {
+      emit('step/start', { turn: 1, step: 1 });
+      emitStream({ type: 'start' });
+      for (let i = 0; i < 3; i += 1) {
+        await sleep(150);
+        emitStream({ type: 'chunk', chunk: { type: 'text-delta', text: `chunk-${i}` } });
+        lastChunkAt = Date.now();
+      }
+      return never();
+    },
+  });
+  const registry = makeRegistry(fake);
+
+  const job = await registry.spawn({ task: 'mid-stream hang', cwd: WORKSPACE, stall_timeout_sec: 1 });
+  assert.equal(await until(() => job.settled, 4000), true, 'mid-stream silence after chunks must still stall');
+
+  assert.ok(lastChunkAt > 0, 'stream chunks must have been emitted before going silent');
+  const elapsedSinceLastChunk = Date.parse(job.endedAt) - lastChunkAt;
+  assert.equal(job.status, 'failed');
+  assert.equal(job.stopReason, 'stalled');
+  assert.ok(
+    elapsedSinceLastChunk >= 850,
+    `stall deadline must extend from the last chunk, elapsed=${elapsedSinceLastChunk}ms`,
+  );
+  assert.match(job.error, /phase=llm_streaming/);
+  assert.match(job.error, /currentTool=none/);
+});
+
+test('post-tool/result stall attributes LLM phase and currentTool=none while preserving lastTool', async () => {
+  const cases = [
+    { label: 'without stream start', emitStart: false, expectedPhase: /phase=llm_or_step_gap/ },
+    { label: 'with stream start', emitStart: true, expectedPhase: /phase=llm_waiting/ },
+  ];
+
+  for (const { label, emitStart, expectedPhase } of cases) {
+    const fake = makeCtx({
+      onFollowup: async ({ emit, emitStream }) => {
+        emit('step/start', { turn: 1, step: 16 });
+        emit('tool/call', { name: 'run_code', callId: 'call-16' });
+        emit('tool/result', {
+          callId: 'call-16',
+          message: {
+            toolCallId: 'call-16',
+            isError: false,
+            content: [{ type: 'tool-result', toolCallId: 'call-16', isError: false, content: [] }],
+          },
+        });
+        emit('step/end', { turn: 1, step: 16 });
+        emit('step/start', { turn: 1, step: 17 });
+        if (emitStart) emitStream({ type: 'start' });
+        return never();
+      },
+    });
+    const registry = makeRegistry(fake);
+
+    const job = await registry.spawn({ task: `post-tool stall (${label})`, cwd: WORKSPACE, stall_timeout_sec: 1 });
+    assert.equal(await until(() => job.settled, 4000), true, `${label}: stalled worker must settle`);
+
+    assert.equal(job.status, 'failed', label);
+    assert.equal(job.stopReason, 'stalled', label);
+    assert.match(job.error, expectedPhase, label);
+    assert.match(job.error, /currentTool=none/, label);
+    assert.match(job.error, /lastTool=run_code/, label);
+    assert.doesNotMatch(job.error, /currentTool=run_code/, label);
+
+    const view = registry.view(job, true);
+    assert.equal(view.lastTool, 'run_code', label);
+    assert.equal(view.currentTool, null, label);
+  }
+});
+
+test('parallel tool calls keep the still-running tool as currentTool on stall', async () => {
+  let activeToolAfterFirstResult = null;
+  const fake = makeCtx({
+    onFollowup: async ({ emit }) => {
+      emit('step/start', { turn: 1, step: 1 });
+      emit('tool/call', { callId: 'c1', name: 'read' });
+      emit('tool/call', { callId: 'c2', name: 'bash' });
+      emit('tool/result', { callId: 'c1', output: 'ok' });
+      activeToolAfterFirstResult = registry.view(soleJob(registry)).currentTool;
+      return never();
+    },
+  });
+  const registry = makeRegistry(fake);
+
+  const job = await registry.spawn({ task: 'parallel tool stall', cwd: WORKSPACE, stall_timeout_sec: 1 });
+  assert.equal(await until(() => job.settled, 4000), true, 'a stalled parallel tool call must settle');
+
+  assert.equal(activeToolAfterFirstResult, 'bash', 'completing c1 must leave c2 active on the job view');
+  assert.equal(job.status, 'failed');
+  assert.equal(job.stopReason, 'stalled');
+  assert.match(job.error, /phase=tool/);
+  assert.match(job.error, /currentTool=bash/);
+});
+
+test('unrecognized and non-chunk stream frames neither throw nor keep a silent worker alive', async () => {
+  const frames = [null, { type: 'end' }, { type: 'ping' }];
+  const streamErrors = [];
+  let beats = 0;
+  const fake = makeCtx({
+    onFollowup: async ({ emit, emitStream }) => {
+      emit('step/start', { turn: 1, step: 1 });
+      for (let i = 0; i < 12; i += 1) {
+        if (soleJob(registry).settled) break;
+        for (const frame of frames) {
+          try { emitStream(frame); } catch (err) { streamErrors.push(err); }
+        }
+        beats += 1;
+        await sleep(200);
+      }
+      return never();
+    },
+  });
+  const registry = makeRegistry(fake);
+
+  const job = await registry.spawn({ task: 'non-chunk stream frames', cwd: WORKSPACE, stall_timeout_sec: 1 });
+  assert.equal(await until(() => job.settled, 4000), true, 'non-chunk stream frames must not prevent stall reclamation');
+
+  assert.deepEqual(streamErrors, [], 'unrecognized or non-chunk stream frames must not throw');
+  assert.equal(job.status, 'failed');
+  assert.equal(job.stopReason, 'stalled');
+  assert.ok(beats >= 1 && beats < 12, `expected stall before non-chunk frame loop finished, got beats=${beats}`);
+});
+
+test('huge stall_timeout_sec clamps to MAX_STALL_TIMEOUT_SEC and avoids 32-bit setTimeout overflow', async () => {
+  assert.equal(resolveStallTimeoutSec([{ value: 3_000_000 }]), MAX_STALL_TIMEOUT_SEC);
+  assert.equal(resolveStallTimeoutSec([{ value: MAX_STALL_TIMEOUT_SEC }]), MAX_STALL_TIMEOUT_SEC);
+
+  let warnings = 0;
+  const onWarning = (w) => {
+    if (w?.name === 'TimeoutOverflowWarning') warnings += 1;
+  };
+  const realSetTimeout = globalThis.setTimeout;
+  let timerCalls = 0;
+  let lastDelayMs = null;
+  const job = {
+    id: 'overflow-guard',
+    settled: false,
+    _aborting: false,
+    stallTimeoutSec: 3_000_000,
+    stallTimer: null,
+  };
+  process.on('warning', onWarning);
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    timerCalls += 1;
+    lastDelayMs = ms;
+    return realSetTimeout(fn, ms, ...args);
+  };
+  try {
+    watchdogs.armStallWatchdog({ fireStallWatchdog: async () => {} }, job);
+    await new Promise((resolve) => { realSetTimeout(resolve, 60); });
+  } finally {
+    watchdogs.clearStallWatchdog(job);
+    globalThis.setTimeout = realSetTimeout;
+    process.off('warning', onWarning);
+  }
+
+  assert.equal(timerCalls, 1, 'clamped stall timer must schedule once without busy-looping');
+  assert.equal(lastDelayMs, 2_147_483_647, 'direct armStallWatchdog must clamp delay to signed 32-bit max');
+  assert.equal(warnings, 0, 'must not emit TimeoutOverflowWarning');
+});
+
+test('forward Date.now() jump does not prematurely stall an active watchdog', async () => {
+  const realNow = Date.now;
+  let offsetMs = 0;
+  Date.now = () => realNow() + offsetMs;
+
+  let fired = 0;
+  const registry = {
+    armStallWatchdog(j, r) { watchdogs.armStallWatchdog(registry, j, r); },
+    async fireStallWatchdog(j) {
+      fired += 1;
+      j.settled = true;
+    },
+  };
+  const job = {
+    id: 'monotonic-clock',
+    settled: false,
+    _aborting: false,
+    stallTimeoutSec: 0.4,
+    stallTimer: null,
+    lastEventAt: null,
+    lastEventMs: Date.now(),
+  };
+
+  try {
+    watchdogs.armStallWatchdog(registry, job);
+    await sleep(200);
+    watchdogs.touchStallWatchdog(registry, job);
+    offsetMs = 5_000;
+    await sleep(240);
+    assert.equal(fired, 0, 'monotonic stall clock must ignore +5000ms wall-clock jump');
+    assert.equal(await until(() => fired === 1, 1000), true, 'watchdog must still fire once monotonic budget expires');
+  } finally {
+    watchdogs.clearStallWatchdog(job);
+    Date.now = realNow;
+  }
+});
+
+test('abandoned persistent handle zombie chunks do not keep the next turn alive', async () => {
+  const fake = makeCtx({
+    onFollowup: () => never(),
+    dispose: (index) => (index === 0 ? never() : undefined),
+  });
+  const registry = makeRegistry(fake, { disposeTimeoutMs: 50, offloadReports: false });
+
+  try {
+    const t1 = await registry.spawnPersistentSession({
+      task: 'turn 1 stalls with hung dispose',
+      cwd: WORKSPACE,
+      stall_timeout_sec: 1,
+    });
+    assert.equal(await until(() => t1.settled, 4000), true, 'turn 1 must stall');
+    assert.equal(t1.stopReason, 'stalled');
+
+    const abandoned = fake.agents.get(t1.sessionId);
+    const t2 = await registry.spawnPersistentTurn({
+      sessionId: t1.sessionId,
+      task: 'turn 2 silent on fresh handle',
+      stall_timeout_sec: 1,
+    });
+    for (let i = 0; i < 8; i += 1) {
+      if (t2.settled) break;
+      await sleep(200);
+      abandoned.emitStream({ type: 'chunk', chunk: { type: 'text-delta', text: `zombie-${i}` } });
+    }
+    assert.equal(await until(() => t2.settled, 2000), true, 'zombie chunks from abandoned handle must not keep turn 2 alive');
+    assert.equal(t2.stopReason, 'stalled');
+    assert.equal(t2.streamState, 'idle');
+    assert.doesNotMatch(t2.error, /phase=llm_streaming/);
+  } finally {
+    await registry.dispose();
+  }
+});
+
+test('prior-turn draining chunks after fireTurnWatchdog do not feed a reused-handle next turn', async () => {
+  let releasePriorTurn = () => {};
+  const priorTurnPending = new Promise((resolve) => { releasePriorTurn = resolve; });
+  const fake = makeCtx({
+    onFollowup: () => priorTurnPending,
+    whenIdle: ({ record }) => (record.followups > 0 ? priorTurnPending : undefined),
+  });
+  const registry = makeRegistry(fake, { disposeTimeoutMs: 50, offloadReports: false });
+
+  try {
+    const t1 = await registry.spawnPersistentSession({
+      task: 'turn 1 hits wall-clock watchdog',
+      cwd: WORKSPACE,
+      stall_timeout_sec: 10,
+      turnTimeoutMs: 80,
+    });
+    assert.equal(await until(() => t1.settled, 2000), true, 'turn 1 must settle via turn watchdog');
+    assert.equal(t1.stopReason, 'timeout');
+
+    const built = fake.agents.get(t1.sessionId);
+    const t2 = await registry.spawnPersistentTurn({
+      sessionId: t1.sessionId,
+      task: 'turn 2 blocked waiting for turn 1 drain',
+      stall_timeout_sec: 1,
+    });
+    for (let i = 0; i < 8; i += 1) {
+      if (t2.settled) break;
+      await sleep(200);
+      built.emitStream({ type: 'chunk', chunk: { type: 'text-delta', text: `drain-${i}` } });
+      built.emit('tool/call', { callId: `drain-${i}`, name: 'bash' });
+    }
+    assert.equal(await until(() => t2.settled, 2000), true, 'draining prior-turn chunks must not keep turn 2 alive');
+    assert.equal(t2.stopReason, 'stalled');
+    assert.equal(t2.streamState, 'idle');
+    assert.equal(t2.toolCalls, 0);
+    assert.equal(t2.lastEventAt, null);
+  } finally {
+    releasePriorTurn();
+    await registry.dispose();
+  }
+});
+
+test('hardened active-tool tracking, stream-frame validation, post-turn/end gating, and watchdog boundary guards', () => {
+  const makeUnitJob = (overrides = {}) => ({
+    id: 'unit-job',
+    status: 'running',
+    settled: false,
+    _aborting: false,
+    _aclDegrading: false,
+    turn: 1,
+    step: 1,
+    currentTool: null,
+    lastTool: null,
+    toolCalls: 0,
+    stopReason: null,
+    streamState: 'idle',
+    stallTimeoutSec: 5,
+    stallTimer: null,
+    tokens: { input: 0, output: 0, reasoning: 0 },
+    texts: [],
+    ...overrides,
+  });
+
+  const job = makeUnitJob();
+
+  watchdogs.applyJobEvent(job, { type: 'tool/call', data: { callId: 'c1', name: 'bash' } }, () => {});
+  assert.equal(job.currentTool, 'bash');
+  assert.equal(job.lastTool, 'bash');
+
+  watchdogs.applyJobEvent(job, { type: 'tool/call', data: { callId: 'c2', name: '' } }, () => {});
+  assert.equal(job.toolCalls, 2);
+  assert.equal(job.currentTool, 'bash', 'empty tool name must not clobber active tool');
+  assert.equal(job.lastTool, 'bash', 'empty tool name must not clobber lastTool');
+
+  watchdogs.applyJobEvent(job, { type: 'tool/result', data: { callId: 'c_unmatched' } }, () => {});
+  assert.equal(job.currentTool, 'bash', 'unmatched explicit callId must not clear unrelated active tool');
+
+  watchdogs.applyJobEvent(job, { type: 'step/start', data: { turn: 1, step: 2 } }, () => {});
+  assert.equal(job.currentTool, null, 'step/start must clear orphaned active tools');
+  assert.equal(job._activeTools.size, 0);
+
+  watchdogs.applyJobEvent(job, { type: 'tool/call', data: { name: 'read' } }, () => {});
+  watchdogs.applyJobEvent(job, { type: 'tool/call', data: { name: 'bash' } }, () => {});
+  assert.equal(job._activeTools.size, 2, 'parallel callId-less calls must not collide');
+  watchdogs.applyJobEvent(job, { type: 'tool/result', data: {} }, () => {});
+  assert.equal(job.currentTool, 'bash', 'callId-less result must retire oldest callId-less entry FIFO');
+  watchdogs.applyJobEvent(job, { type: 'tool/result', data: {} }, () => {});
+  assert.equal(job.currentTool, null);
+
+  watchdogs.applyJobEvent(job, { type: 'tool/call', data: { name: 'grep' } }, () => {});
+  watchdogs.applyJobEvent(job, { type: 'tool/result', data: { callId: 'late-id' } }, () => {});
+  assert.equal(job.currentTool, null, 'keyed result may retire sole callId-less synthetic entry');
+
+  watchdogs.applyJobEvent(job, { type: 'tool/call', data: { callId: 'k1', name: 'edit' } }, () => {});
+  watchdogs.applyJobEvent(job, { type: 'tool/result', data: {} }, () => {});
+  assert.equal(job.currentTool, null, 'callId-less result may retire sole keyed entry');
+
+  assert.equal(watchdogs.applyStreamFrame(job, { type: 'start' }), 'start');
+  assert.equal(job.streamState, 'waiting');
+  assert.equal(watchdogs.applyStreamFrame(job, { type: 'chunk', chunk: null }), null);
+  assert.equal(watchdogs.applyStreamFrame(job, { type: 'chunk', chunk: { type: '' } }), null);
+  assert.equal(job.streamState, 'waiting', 'malformed chunk must not enter streaming');
+  assert.equal(watchdogs.applyStreamFrame(job, { type: 'chunk', chunk: { type: 'text-delta', text: 'ok' } }), 'chunk');
+  assert.equal(job.streamState, 'streaming');
+  assert.equal(watchdogs.applyStreamFrame(job, { type: 'end' }), 'end');
+  assert.equal(job.streamState, 'idle');
+  assert.equal(watchdogs.applyStreamFrame(job, null), null);
+
+  const listeners = {};
+  let touches = 0;
+  const liveJob = makeUnitJob({
+    id: 'post-turn-end',
+    stallTimeoutSec: 10,
+    _pendingWriteCalls: new Map(),
+    _modifiedFilesSet: new Set(),
+  });
+  watchdogs.installAgentEventListeners(
+    { touchStallWatchdog() { touches += 1; }, publish() {} },
+    { on(name, fn) { (listeners[name] ??= []).push(fn); } },
+    { getJob: () => liveJob },
+  );
+  listeners['session/event'][0]({}, { type: 'turn/end', data: { reason: { kind: 'completed' } } });
+  const touchesAfterTurnEnd = touches;
+  listeners['agent/assistant-stream'][0]({ frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'late' } } });
+  assert.equal(liveJob.stopReason, 'completed');
+  assert.equal(liveJob.streamState, 'idle', 'late chunk after turn/end must not re-enter streaming');
+  assert.equal(touches, touchesAfterTurnEnd, 'late chunk after turn/end must not touch stall watchdog');
+
+  for (const flags of [{ settled: true }, { _aborting: true }, { _aclDegrading: true }]) {
+    const guarded = makeUnitJob({
+      id: 'touch-guard',
+      ...flags,
+      lastEventAt: '2020-01-01T00:00:00.000Z',
+      lastEventMs: 1000,
+      _stallActivityMs: 1000,
+    });
+    let armed = 0;
+    watchdogs.touchStallWatchdog({ armStallWatchdog() { armed += 1; } }, guarded);
+    assert.equal(guarded.lastEventAt, '2020-01-01T00:00:00.000Z');
+    assert.equal(guarded.lastEventMs, 1000);
+    assert.equal(guarded._stallActivityMs, 1000);
+    assert.equal(armed, 0);
+  }
+
+  const abortingJob = makeUnitJob({ id: 'abort-arm', _aborting: true });
+  watchdogs.armStallWatchdog({ fireStallWatchdog: async () => {} }, abortingJob);
+  assert.equal(abortingJob.stallTimer, null, 'armStallWatchdog must not arm an aborting job');
+
+  const disableJob = makeUnitJob({ id: 'disable-arm' });
+  watchdogs.armStallWatchdog({ fireStallWatchdog: async () => {} }, disableJob);
+  assert.notEqual(disableJob.stallTimer, null);
+  disableJob.stallTimeoutSec = 0;
+  watchdogs.armStallWatchdog({ fireStallWatchdog: async () => {} }, disableJob);
+  assert.equal(disableJob.stallTimer, null, 'armStallWatchdog with disabled budget must clear stale timer');
 });
