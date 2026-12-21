@@ -1,7 +1,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 
@@ -168,8 +168,38 @@ test('M-31: testProvider keeps abort timer active until /models response body fi
       models: ['vl-1'],
     }, 'en');
     assert.equal(res.ok, true, JSON.stringify(res));
+    // L-15: testProvider must never leave a shared test-image.png behind.
+    assert.equal(existsSync(join(TEST_HOME, '.config', 'dsh-crew', 'test-image.png')), false);
   } finally {
     await new Promise((r) => server.close(r));
+  }
+});
+
+test('L-15: concurrent testProvider calls use unique temp image paths and clean them up in finally', async () => {
+  const work = mkdtempSync(join(tmpdir(), 't2a-l15-img-'));
+  try {
+    const cli = writeFakeCli(work, 'echo-img', `
+      import { existsSync } from 'node:fs';
+      import { basename } from 'node:path';
+      const img = process.argv[2];
+      if (!existsSync(img)) process.exit(2);
+      setTimeout(() => console.log(basename(img)), 40);
+    `);
+    const entry = { id: 'cli-l15', type: 'cli', vision_command: [cli, '{image}'] };
+    const [r1, r2] = await Promise.all([
+      multimodal.testProvider(entry, 'en'),
+      multimodal.testProvider(entry, 'en'),
+    ]);
+    assert.equal(r1.ok, true, JSON.stringify(r1));
+    assert.equal(r2.ok, true, JSON.stringify(r2));
+    const p1 = r1.steps.find((s) => s.name === 'Vision call')?.detail ?? '';
+    const p2 = r2.steps.find((s) => s.name === 'Vision call')?.detail ?? '';
+    assert.notEqual(p1, p2, 'concurrent testProvider calls must use distinct temp image files');
+    assert.equal(p1.includes('test-image.png'), false);
+    const leftover = readdirSync(join(TEST_HOME, '.config', 'dsh-crew')).filter((f) => f.startsWith('test-image'));
+    assert.deepEqual(leftover, [], 'all per-request test-image temp files must be cleaned up in finally');
+  } finally {
+    rmSync(work, { recursive: true, force: true });
   }
 });
 

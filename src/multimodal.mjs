@@ -15,8 +15,8 @@
 // discipline.
 
 import { spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { readFileSync, writeFileSync, mkdirSync, existsSync, statSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { readFileSync, writeFileSync, mkdirSync, existsSync, statSync, unlinkSync } from 'node:fs';
 import { join, isAbsolute, dirname } from 'node:path';
 import { homedir } from 'node:os';
 import { tr, setLang, getLang } from './i18n.mjs';
@@ -666,7 +666,8 @@ export async function testProvider(entry, lang) {
   const push = (name, ok, detail) => { steps.push({ name, ok, detail: String(detail).slice(0, 400) }); return ok; };
   const type = entryType(entry ?? {});
   const cfgDir = configDir();
-  const tmp = join(cfgDir, 'test-image.png');
+  const tmp = join(cfgDir, `test-image-${process.pid}-${randomUUID()}.png`);
+  const cleanupTmp = () => { try { unlinkSync(tmp); } catch {} };
 
   if (type === 'api') {
     let base;
@@ -714,6 +715,8 @@ export async function testProvider(entry, lang) {
     } catch (err) {
       push(tr('视觉调用', 'Vision call'), false, String(err.message ?? err));
       return { ok: false, steps };
+    } finally {
+      cleanupTmp();
     }
 
     if (String(entry.imagegen_model ?? '').trim()) {
@@ -752,6 +755,8 @@ export async function testProvider(entry, lang) {
     } catch (err) {
       push(tr('视觉调用', 'Vision call'), false, String(err.message ?? err));
       return { ok: false, steps };
+    } finally {
+      cleanupTmp();
     }
   }
   if (entry.imagegen_command) {
