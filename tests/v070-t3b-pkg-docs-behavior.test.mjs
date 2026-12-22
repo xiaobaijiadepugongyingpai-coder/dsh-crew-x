@@ -139,11 +139,12 @@ function queryWindowsShortPath(longPath) {
   const probe = spawnSync('cmd.exe', ['/d', '/c', `for %I in ("${longPath}") do @echo %~sI`], {
     encoding: 'utf8',
     windowsHide: true,
+    windowsVerbatimArguments: true,
     timeout: 5_000,
   });
   if (probe.status !== 0) return null;
   const candidate = (probe.stdout.trim().split(/\r?\n/).pop()?.trim() ?? '').replace(/^"|"$/g, '');
-  if (!candidate || candidate.toLowerCase() === longPath.toLowerCase()) return null;
+  if (!candidate || candidate.toLowerCase() === longPath.toLowerCase() || !existsSync(candidate)) return null;
   return candidate.includes('~') ? candidate : null;
 }
 
