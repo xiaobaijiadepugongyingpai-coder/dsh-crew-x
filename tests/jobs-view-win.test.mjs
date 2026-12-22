@@ -26,8 +26,8 @@ test('basenameOf and abbrevPath handle Windows backslashes, drive roots, and cas
     assert.equal(basenameOf('D:\\'), 'D:\\');
     assert.equal(basenameOf('D:/'), 'D:\\');
     assert.equal(basenameOf('D:'), 'D:\\');
-    assert.equal(basenameOf('D:\\AI_workspace\\AGY\\crew\\'), 'crew');
-    assert.equal(basenameOf('D:\\AI_workspace\\AGY\\crew'), 'crew');
+    assert.equal(basenameOf('D:\\workspace\\project\\crew\\'), 'crew');
+    assert.equal(basenameOf('D:\\workspace\\project\\crew'), 'crew');
 
     assert.equal(abbrevPath('D:\\Users\\a', 'D:\\Users\\a'), '~');
     assert.equal(abbrevPath('d:\\Users\\a', 'D:\\Users\\a\\'), '~');
