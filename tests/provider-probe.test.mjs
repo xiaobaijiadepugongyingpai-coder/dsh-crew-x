@@ -4,13 +4,33 @@ import { probeProvider } from '../src/provider-probe.mjs';
 const binding = { provider: 'configured-local', model: 'model' };
 test('a completed structured no-op call verifies the configured route', async () => {
   let calls = 0;
+  let seenSessionId;
   const result = await probeProvider({ async *stream(options) {
     calls++; assert.equal(options.provider, binding.provider); assert.equal(options.tools.length, 1);
     const nonce = /nonce ([a-f0-9]+)/.exec(options.messages[0].content[0].text)[1];
+    assert.equal(options.sessionId, `dsh-crew-probe-${nonce}`);
+    seenSessionId = options.sessionId;
     yield { type: 'block-end', block: { type: 'tool-call', name: 'dsh_crew_probe_noop', arguments: JSON.stringify({ nonce }) } };
     yield { type: 'finish', reason: { kind: 'tool-calls' } };
   } }, binding);
   assert.equal(calls, 1); assert.equal(result.status, 'verified'); assert.equal(result.tool_call_verified, true);
+  assert.match(seenSessionId, /^dsh-crew-probe-[a-f0-9]{24}$/);
+});
+test('each probe generates a distinct sessionId for providers requiring x-opencode-session (Issue #11)', async () => {
+  const sessionIds = [];
+  const llm = { async *stream(options) {
+    if (!options.sessionId) throw new Error('400 MissingSessionID');
+    sessionIds.push(options.sessionId);
+    const nonce = /nonce ([a-f0-9]+)/.exec(options.messages[0].content[0].text)[1];
+    yield { type: 'block-end', block: { type: 'tool-call', name: 'dsh_crew_probe_noop', arguments: JSON.stringify({ nonce }) } };
+    yield { type: 'finish', reason: { kind: 'tool-calls' } };
+  } };
+  const r1 = await probeProvider(llm, { provider: 'opencode-go', model: 'deepseek-v4.1-flash' });
+  const r2 = await probeProvider(llm, { provider: 'opencode-go', model: 'deepseek-v4.1-flash' });
+  assert.equal(r1.status, 'verified');
+  assert.equal(r2.status, 'verified');
+  assert.equal(sessionIds.length, 2);
+  assert.notEqual(sessionIds[0], sessionIds[1]);
 });
 test('prose, mismatched calls and failed completion never verify tools', async () => {
   for (const kind of ['completed', 'error']) {

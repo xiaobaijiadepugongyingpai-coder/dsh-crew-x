@@ -10,6 +10,8 @@ export async function probeProvider(llm, binding, { timeoutMs = 20000 } = {}) {
   const collect = async () => {
     let finish, matched = false;
     for await (const chunk of llm.stream({ ...binding, maxTokens: 256, signal: controller.signal,
+      // Providers such as opencode-go require x-opencode-session, which pi-ai derives from sessionId.
+      sessionId: `dsh-crew-probe-${nonce}`,
       messages: [{ role: 'user', content: [{ type: 'text', text: `Call dsh_crew_probe_noop exactly once with nonce ${nonce}. This tool has no side effects. Do not answer with prose.` }] }],
       tools: [{ name: 'dsh_crew_probe_noop', description: 'A capability check with no filesystem or network effects.', parameters: {
         type: 'object', properties: { nonce: { type: 'string' } }, required: ['nonce'], additionalProperties: false,
