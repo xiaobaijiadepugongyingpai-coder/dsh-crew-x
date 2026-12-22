@@ -51,7 +51,10 @@ function writeFakeCli(dir, baseName, jsBody) {
     return shim;
   }
   chmodSync(script, 0o755);
-  return script;
+  const wrapper = join(dir, baseName);
+  writeFileSync(wrapper, `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`, 'utf8');
+  chmodSync(wrapper, 0o755);
+  return wrapper;
 }
 
 test('L-25: dead exports __internals and describeFile are removed', () => {

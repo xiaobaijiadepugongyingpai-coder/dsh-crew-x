@@ -142,7 +142,7 @@ function queryWindowsShortPath(longPath) {
     timeout: 5_000,
   });
   if (probe.status !== 0) return null;
-  const candidate = probe.stdout.trim().split(/\r?\n/).pop()?.trim() ?? '';
+  const candidate = (probe.stdout.trim().split(/\r?\n/).pop()?.trim() ?? '').replace(/^"|"$/g, '');
   if (!candidate || candidate.toLowerCase() === longPath.toLowerCase()) return null;
   return candidate.includes('~') ? candidate : null;
 }

@@ -252,7 +252,7 @@ test('parsePid accepts only positive safe integers or digit-only base-10 strings
 });
 
 test('native process inspection refuses an unrelated child and kills only the verified fixture', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'dsh process inspection '));
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-process-inspection-'));
   const binDir = join(dir, 'agy', 'bin');
   mkdirSync(binDir, { recursive: true });
   const script = join(binDir, 'bin.js');

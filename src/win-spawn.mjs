@@ -358,10 +358,11 @@ export function findUsableBash({ env = process.env, platform = process.platform 
   const rawDrive = env?.SystemDrive;
   const sysDrive = rawDrive == null ? 'C:' : String(rawDrive).trim();
   if (sysDrive) {
-    candidates.push(join(sysDrive + '\\', 'msys64', 'usr', 'bin', 'bash.exe'));
-    candidates.push(join(sysDrive + '\\', 'msys32', 'usr', 'bin', 'bash.exe'));
-    candidates.push(join(sysDrive + '\\', 'cygwin64', 'bin', 'bash.exe'));
-    candidates.push(join(sysDrive + '\\', 'cygwin', 'bin', 'bash.exe'));
+    const driveRoot = /^[A-Za-z]:$/.test(sysDrive) ? `${sysDrive}\\` : sysDrive;
+    candidates.push(join(driveRoot, 'msys64', 'usr', 'bin', 'bash.exe'));
+    candidates.push(join(driveRoot, 'msys32', 'usr', 'bin', 'bash.exe'));
+    candidates.push(join(driveRoot, 'cygwin64', 'bin', 'bash.exe'));
+    candidates.push(join(driveRoot, 'cygwin', 'bin', 'bash.exe'));
   }
   for (const c of candidates) {
     if (!c || isWslStub(c)) continue;
