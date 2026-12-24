@@ -21,6 +21,7 @@ import {
   resolveOffloadLimits,
   shouldOffloadResult,
 } from '../result-offload.mjs';
+import { parseWorkerSummary } from '../summary-parser.mjs';
 import { readGlobalConfig } from '../config-store.mjs';
 import { configuredBindings, formatAllowedBindings } from '../tier-binding.mjs';
 import {
@@ -169,6 +170,15 @@ export function finalizeWorkerResult(view, { inline_limit, inline_max_chars, ful
   if (typeof view.report_path === 'string' && view.report_path.trim() !== '') {
     const out = { ...view };
     const rawResult = typeof view.result === 'string' ? view.result : (view.result == null ? '' : String(view.result));
+    // Rescue valid summary blocks when an older running Hub process reported
+    // summary_missing: true (e.g., short opening preamble before VERDICT/CHANGED).
+    if (out.summary_missing === true && rawResult.trim() !== '') {
+      const reparsed = parseWorkerSummary(rawResult, { permission: view.permission });
+      if (!reparsed.summary_missing && reparsed.summary) {
+        out.summary = reparsed.summary;
+        out.summary_missing = false;
+      }
+    }
     if (full_reply === true || effectiveInlineMaxChars === -1) return out;
     if (view.status === 'done') {
       if (shouldOffloadResult({ result: rawResult, tokens: view.tokens, inlineLimit: inline_limit, inlineMaxChars: effectiveInlineMaxChars, fullReply: full_reply })) {

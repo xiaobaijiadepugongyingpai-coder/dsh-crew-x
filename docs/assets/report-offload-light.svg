@@ -73,9 +73,9 @@
 
       <rect x="-6" y="56" width="492" height="100" rx="6" fill="#ecfdf5" stroke="#6ee7b7" />
       <text x="10" y="80" class="code" fill="#047857" font-weight="700">report_path: .dsh-reports/20261201-hub-1.md</text>
-      <text x="10" y="102" class="code" fill="#065f46">report_index: [{ heading: "Auth Audit", lines: 18..94 }, ...]</text>
+      <text x="10" y="102" class="code" fill="#065f46">report_index: { headings: [{ title: "Auth Audit", start_line: 18, end_line: 94 }] }</text>
       <text x="10" y="124" class="code" fill="#065f46">tail_summary: "2 findings · read only cited slices"</text>
-      <text x="10" y="144" class="code" fill="#065f46">+ .gitignore updated idempotently</text>
+      <text x="10" y="144" class="code" fill="#065f46">+ .gitignore auto-updated on write tasks (skipped on read-only)</text>
     </g>
 
     <rect x="18" y="262" width="508" height="60" rx="8" fill="#ecfdf5" stroke="#a7f3d0" />

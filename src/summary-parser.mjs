@@ -42,6 +42,25 @@ function matchHeader(line) {
 }
 const LIST_ITEM_RE = /^\s*(?:[-*+]|\d+\.)\s+(.+?)\s*$/;
 const NONE_RE = /^(?:[-*+]\s*)?\(?none\)?\.?$/i;
+const FENCE_OPEN_RE = /^(`{3,}|~{3,})[^\n]*$/;
+
+// Line-anchored header patterns used for idempotent contract detection:
+// prose discussing `VERDICT` / `FINDINGS` (or `CHANGED` / `VERIFIED` /
+// `UNVERIFIED`) inline must still receive the summary-block contract, while
+// an explicit template with line-leading `KEY:` headers is not duplicated.
+const CONTRACT_HEADER_LINE_RE = {
+  VERDICT: /^[ \t]*(?:#{1,6}\s+)?(?:\*\*VERDICT(?::\*\*|\*\*\s*:)|VERDICT\s*:)/m,
+  FINDINGS: /^[ \t]*(?:#{1,6}\s+)?(?:\*\*FINDINGS(?::\*\*|\*\*\s*:)|FINDINGS\s*:)/m,
+  CHANGED: /^[ \t]*(?:#{1,6}\s+)?(?:\*\*CHANGED(?::\*\*|\*\*\s*:)|CHANGED\s*:)/m,
+  VERIFIED: /^[ \t]*(?:#{1,6}\s+)?(?:\*\*VERIFIED(?::\*\*|\*\*\s*:)|VERIFIED\s*:)/m,
+  UNVERIFIED: /^[ \t]*(?:#{1,6}\s+)?(?:\*\*UNVERIFIED(?::\*\*|\*\*\s*:)|UNVERIFIED\s*:)/m,
+};
+
+// Short-preamble budget before the leading summary block.
+// Tolerates brief LLM opening remarks (e.g., "Done — here is the summary:")
+// without falsely matching quoted summary snippets buried deep in a report.
+const MAX_PREAMBLE_LINES = 8;
+const MAX_PREAMBLE_CHARS = 600;
 
 /** Map task permission to expected summary contract type (`null` if unspecified). */
 export function resolveSummaryType(permission) {
@@ -54,8 +73,8 @@ export function resolveSummaryType(permission) {
 
 /**
  * Append the fixed summary block contract to `task` based on effective
- * `permission`. Idempotent: if `task` already contains the required contract
- * keywords for its type, returns `task` unchanged.
+ * `permission`. Idempotent: if `task` already contains line-leading `KEY:`
+ * contract headers for its type, returns `task` unchanged.
  *
  * @param {string} task
  * @param {{ permission?: string | null }} [options]
@@ -65,26 +84,36 @@ export function appendSummaryContract(task, { permission } = {}) {
   const type = resolveSummaryType(permission) ?? SUMMARY_TYPES.IMPLEMENTATION;
 
   if (type === SUMMARY_TYPES.READ_ONLY) {
-    if (/\bVERDICT\b/.test(base) && /\bFINDINGS\b/.test(base)) return base;
+    if (CONTRACT_HEADER_LINE_RE.VERDICT.test(base) && CONTRACT_HEADER_LINE_RE.FINDINGS.test(base)) return base;
     return base.trim() === '' ? READ_ONLY_CONTRACT : `${base.replace(/\s+$/, '')}\n\n${READ_ONLY_CONTRACT}`;
   }
 
-  if (/\bCHANGED\b/.test(base) && /\bVERIFIED\b/.test(base) && /\bUNVERIFIED\b/.test(base)) return base;
+  if (
+    CONTRACT_HEADER_LINE_RE.CHANGED.test(base)
+    && CONTRACT_HEADER_LINE_RE.VERIFIED.test(base)
+    && CONTRACT_HEADER_LINE_RE.UNVERIFIED.test(base)
+  ) {
+    return base;
+  }
   return base.trim() === '' ? IMPLEMENTATION_CONTRACT : `${base.replace(/\s+$/, '')}\n\n${IMPLEMENTATION_CONTRACT}`;
 }
 
-/** Unwrap a single leading fenced code block if the response opens with one. */
-function unwrapLeadingFence(text) {
-  const trimmed = text.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').trimStart();
-  const openMatch = trimmed.match(/^(`{3,}|~{3,})[^\n]*\n/);
-  if (!openMatch) return trimmed;
+/**
+ * Extract the inner lines of a fenced code block starting at `lines[startIdx]`.
+ * Returns `{ innerLines, endIdx }` if a matching closing fence exists, else `null`.
+ */
+function extractFenceBlock(lines, startIdx) {
+  const openMatch = lines[startIdx].trim().match(FENCE_OPEN_RE);
+  if (!openMatch) return null;
   const fence = openMatch[1];
   const fenceChar = fence[0];
-  const rest = trimmed.slice(openMatch[0].length);
-  const closeRe = new RegExp(`^${fenceChar}{${fence.length},}[ \\t]*$`, 'm');
-  const closeMatch = closeRe.exec(rest);
-  if (!closeMatch) return trimmed;
-  return rest.slice(0, closeMatch.index).trimStart();
+  const closeRe = new RegExp(`^${fenceChar}{${fence.length},}[ \\t]*$`);
+  for (let i = startIdx + 1; i < lines.length; i++) {
+    if (closeRe.test(lines[i].trim())) {
+      return { innerLines: lines.slice(startIdx + 1, i), endIdx: i };
+    }
+  }
+  return null;
 }
 
 function normalizeSectionItems(rawItems) {
@@ -105,38 +134,23 @@ function normalizeSectionItems(rawItems) {
 }
 
 /**
- * Parse a worker response's leading summary block.
- * Tolerates leading/trailing whitespace and a leading Markdown code fence.
- * Returns `{ summary, summary_missing }`.
- *
- * @param {string} text
- * @param {{ permission?: string | null }} [options]
+ * Attempt to parse a complete summary block starting at `lines[firstIdx]`.
+ * Returns the parsed `summary` object on success, or `null` if incomplete/invalid.
  */
-export function parseWorkerSummary(text, { permission } = {}) {
-  if (typeof text !== 'string' || text.trim() === '') {
-    return { summary: null, summary_missing: true };
-  }
-
-  const candidate = unwrapLeadingFence(text);
-  const lines = candidate.split('\n');
-
-  let firstIdx = 0;
-  while (firstIdx < lines.length && lines[firstIdx].trim() === '') firstIdx++;
-  if (firstIdx >= lines.length) return { summary: null, summary_missing: true };
-
+function parseSummaryBlockAt(lines, firstIdx, permission) {
   const firstHeader = matchHeader(lines[firstIdx].trim());
-  if (!firstHeader) return { summary: null, summary_missing: true };
+  if (!firstHeader) return null;
 
   let expectedType = resolveSummaryType(permission);
   if (expectedType === null) {
     if (READ_ONLY_KEYS.has(firstHeader.key)) expectedType = SUMMARY_TYPES.READ_ONLY;
     else if (IMPLEMENTATION_KEYS.has(firstHeader.key)) expectedType = SUMMARY_TYPES.IMPLEMENTATION;
-    else return { summary: null, summary_missing: true };
+    else return null;
   }
 
   const allowedKeys = expectedType === SUMMARY_TYPES.READ_ONLY ? READ_ONLY_KEYS : IMPLEMENTATION_KEYS;
   if (!allowedKeys.has(firstHeader.key)) {
-    return { summary: null, summary_missing: true };
+    return null;
   }
 
   const sections = new Map();
@@ -211,17 +225,14 @@ export function parseWorkerSummary(text, { permission } = {}) {
     const verdictParts = sections.get('VERDICT') ?? [];
     const verdict = verdictParts.join(' ').trim();
     const findingsRaw = sections.get('FINDINGS');
-    if (!verdict || !findingsRaw) return { summary: null, summary_missing: true };
+    if (!verdict || !findingsRaw) return null;
     const findingsNorm = normalizeSectionItems(findingsRaw);
-    if (!findingsNorm.hasEntry) return { summary: null, summary_missing: true };
+    if (!findingsNorm.hasEntry) return null;
     return {
-      summary: {
-        type: SUMMARY_TYPES.READ_ONLY,
-        verdict,
-        findings: findingsNorm.items,
-        raw: rawBlock,
-      },
-      summary_missing: false,
+      type: SUMMARY_TYPES.READ_ONLY,
+      verdict,
+      findings: findingsNorm.items,
+      raw: rawBlock,
     };
   }
 
@@ -229,23 +240,77 @@ export function parseWorkerSummary(text, { permission } = {}) {
   const verifiedRaw = sections.get('VERIFIED');
   const unverifiedRaw = sections.get('UNVERIFIED');
   if (!changedRaw || !verifiedRaw || !unverifiedRaw) {
-    return { summary: null, summary_missing: true };
+    return null;
   }
   const changedNorm = normalizeSectionItems(changedRaw);
   const verifiedNorm = normalizeSectionItems(verifiedRaw);
   const unverifiedNorm = normalizeSectionItems(unverifiedRaw);
   if (!changedNorm.hasEntry || !verifiedNorm.hasEntry || !unverifiedNorm.hasEntry) {
-    return { summary: null, summary_missing: true };
+    return null;
   }
 
   return {
-    summary: {
-      type: SUMMARY_TYPES.IMPLEMENTATION,
-      changed: changedNorm.items,
-      verified: verifiedNorm.items,
-      unverified: unverifiedNorm.items,
-      raw: rawBlock,
-    },
-    summary_missing: false,
+    type: SUMMARY_TYPES.IMPLEMENTATION,
+    changed: changedNorm.items,
+    verified: verifiedNorm.items,
+    unverified: unverifiedNorm.items,
+    raw: rawBlock,
   };
+}
+
+/**
+ * Parse a worker response's leading summary block.
+ * Tolerates leading/trailing whitespace, a short opening preamble (up to
+ * `MAX_PREAMBLE_LINES` non-empty lines / `MAX_PREAMBLE_CHARS` chars), and a
+ * Markdown code fence wrapping the summary block.
+ * Returns `{ summary, summary_missing }`.
+ *
+ * @param {string} text
+ * @param {{ permission?: string | null }} [options]
+ */
+export function parseWorkerSummary(text, { permission } = {}) {
+  if (typeof text !== 'string' || text.trim() === '') {
+    return { summary: null, summary_missing: true };
+  }
+
+  const normalized = text.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
+  const lines = normalized.split('\n');
+
+  let preambleLines = 0;
+  let preambleChars = 0;
+
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (trimmed === '') continue;
+
+    if (FENCE_OPEN_RE.test(trimmed)) {
+      const fenced = extractFenceBlock(lines, i);
+      if (fenced) {
+        let innerFirst = 0;
+        while (innerFirst < fenced.innerLines.length && fenced.innerLines[innerFirst].trim() === '') {
+          innerFirst++;
+        }
+        if (innerFirst < fenced.innerLines.length) {
+          const parsed = parseSummaryBlockAt(fenced.innerLines, innerFirst, permission);
+          if (parsed) return { summary: parsed, summary_missing: false };
+        }
+      }
+      // A non-summary code block before any summary means the response is not
+      // leading with a summary block; stop to avoid matching quoted snippets.
+      return { summary: null, summary_missing: true };
+    }
+
+    if (matchHeader(trimmed)) {
+      const parsed = parseSummaryBlockAt(lines, i, permission);
+      if (parsed) return { summary: parsed, summary_missing: false };
+    }
+
+    preambleLines += 1;
+    preambleChars += trimmed.length;
+    if (preambleLines > MAX_PREAMBLE_LINES || preambleChars > MAX_PREAMBLE_CHARS) {
+      return { summary: null, summary_missing: true };
+    }
+  }
+
+  return { summary: null, summary_missing: true };
 }

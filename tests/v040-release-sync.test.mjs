@@ -30,7 +30,7 @@ import { GLOBAL_CONFIG_DEFAULTS } from '../src/config-store.mjs';
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const read = (...parts) => readFileSync(join(ROOT, ...parts), 'utf8');
 
-const EXPECTED_VERSION = '0.7.0';
+const EXPECTED_VERSION = '0.7.1';
 
 const HUB_CONFIG_KEYS = [
   'hub_target',
@@ -62,7 +62,7 @@ const DOGMAS = [
 // 1. version alignment
 // ---------------------------------------------------------------------------
 
-test('package.json, plugin.json, marketplace.json and server.mjs all report 0.7.0 and pass packaging hygiene', () => {
+test('package.json, plugin.json, marketplace.json and server.mjs all report 0.7.1 and pass packaging hygiene', () => {
   const pkg = JSON.parse(read('package.json'));
   assert.equal(pkg.version, EXPECTED_VERSION, 'package.json version');
   assert.ok(
@@ -107,14 +107,28 @@ test('package.json, plugin.json, marketplace.json and server.mjs all report 0.7.
   const server = read('src', 'server.mjs');
   assert.match(
     server,
-    /new McpServer\(\{\s*name:\s*'dsh-crew-x',\s*version:\s*'0\.7\.0'\s*\}\)/,
-    "src/server.mjs must declare new McpServer({ name: 'dsh-crew-x', version: '0.7.0' })",
+    /new McpServer\(\{\s*name:\s*'dsh-crew-x',\s*version:\s*'0\.7\.1'\s*\}\)/,
+    "src/server.mjs must declare new McpServer({ name: 'dsh-crew-x', version: '0.7.1' })",
   );
   assert.equal(
     /new McpServer\([^)]*version:\s*'0\.3\.\d'/.test(server),
     false,
     'src/server.mjs still advertises a 0.3.x version',
   );
+});
+
+test('CHANGELOG.md documents a bilingual 0.7.1 section between [Unreleased] and [0.7.0]', () => {
+  const changelog = read('CHANGELOG.md');
+  const unreleasedAt = changelog.indexOf('## [Unreleased]');
+  assert.ok(unreleasedAt >= 0, 'CHANGELOG.md has an [Unreleased] heading');
+  const at = changelog.indexOf('## [0.7.1] - 2026-12-24');
+  assert.ok(at > unreleasedAt, '## [0.7.1] - 2026-12-24 must sit under [Unreleased]');
+  const nextSection = changelog.indexOf('## [0.7.0] - 2026-12-21');
+  assert.ok(nextSection > at, 'the 0.7.1 section must precede [0.7.0]');
+  const section = changelog.slice(at, nextSection);
+  for (const required of ['M-03', 'passthrough', 'summary-parser.mjs', 'finalizeWorkerResult']) {
+    assert.ok(section.includes(required), `the 0.7.1 changelog section must mention ${required}`);
+  }
 });
 
 test('CHANGELOG.md documents a bilingual 0.7.0 section crediting PRs #7/#8/#10 and @Minervaowl7', () => {

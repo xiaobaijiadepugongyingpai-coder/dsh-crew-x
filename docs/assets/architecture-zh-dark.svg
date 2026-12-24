@@ -46,7 +46,7 @@
     <rect x="14" y="14" width="96" height="20" rx="5" fill="#2e1065" />
     <text x="22" y="28" class="col-tag" fill="#d8b4fe">01 · 外部宿主</text>
     <text x="14" y="54" class="col-title">AI 编码客户端</text>
-    <text x="14" y="70" class="col-path">原生子代理交互</text>
+    <text x="14" y="70" class="col-path">直调 MCP 编排</text>
     
     <g transform="translate(14, 86)">
       <rect width="176" height="46" rx="8" fill="#181c33" stroke="#2b2945" />
@@ -64,15 +64,15 @@
       <rect width="176" height="46" rx="8" fill="#181c33" stroke="#2b2945" />
       <circle cx="15" cy="23" r="3.5" fill="#10b981" />
       <text x="27" y="20" class="node-title">Antigravity (agy)</text>
-      <text x="27" y="36" class="node-sub">持久会话 + 分级白名单</text>
+      <text x="27" y="36" class="node-sub">skills + 分级白名单</text>
     </g>
     <g transform="translate(14, 254)">
       <rect width="176" height="46" rx="8" fill="#181c33" stroke="#2b2945" />
       <circle cx="15" cy="23" r="3.5" fill="#7c3aed" />
       <text x="27" y="20" class="node-title">Grok Build CLI</text>
-      <text x="27" y="36" class="node-sub">config.toml + agents</text>
+      <text x="27" y="36" class="node-sub">config.toml + commands</text>
     </g>
-    <text x="102" y="336" text-anchor="middle" class="col-path">ds-flash / ds-pro 角色</text>
+    <text x="102" y="336" text-anchor="middle" class="col-path">四端同源 Playbook</text>
   </g>
 
   <!-- Arrow 1 -->
@@ -108,7 +108,7 @@
     <g transform="translate(14, 242)">
       <rect width="242" height="44" rx="8" fill="#181c33" stroke="#2b2945" />
       <text x="12" y="19" class="node-title">按字符索引落档</text>
-      <text x="12" y="35" class="node-sub">20k 字符 · report_index · 摘要</text>
+      <text x="12" y="35" class="node-sub">50k 字符 · report_index · 摘要</text>
     </g>
     <g transform="translate(14, 294)">
       <rect width="242" height="44" rx="8" fill="#132044" stroke="#60a5fa" />

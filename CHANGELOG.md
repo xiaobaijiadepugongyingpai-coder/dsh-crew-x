@@ -11,6 +11,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.7.1] - 2026-12-24
+
+> **Protocol Hardening, Summary Parser Resilience & Full Documentation Alignment:** closes a top-level MCP Zod schema stripping bypass of `M-03`, hardens summary parsing against short model preambles and stale Hub `summary_missing` flags, and aligns all 4 host playbooks/config docs, UI copy, templates, and SVG diagrams with `v0.7.x`.
+>
+> **协议层加固、摘要解析增强与全量文档对齐：** 修复 MCP SDK Zod 静默剥离顶层 `provider`/`model` 导致的 `M-03` 绕过漏洞，增强摘要解析器对短开场白及旧 Hub 误标 `summary_missing` 的兜底能力，并完成全部 4 端宿主文档、UI 双语文案、社区模板与 SVG 架构图的全量校准。
+
+### Fixed
+
+- **Closed top-level `M-03` tier-policy bypass in `dsh_swarm_worker`** (`src/server.mjs`): switched the top-level `dsh_swarm_worker` `inputSchema` to `z.object(swarmWorkerShape).passthrough()` so MCP SDK Zod parsing no longer silently strips disallowed top-level `provider` / `model` overrides before `M-03` validation rejects them.
+- **Summary parser preamble tolerance & stricter contract idempotency** (`src/summary-parser.mjs`, `tests/summary-parser.test.mjs`): tolerated short leading preambles (`<= 8` lines / `<= 600` chars) and fenced summary blocks appearing after a preamble; tightened `appendSummaryContract()` idempotency checks to require line-start `KEY:` contract headers so prose mentions no longer suppress contract injection.
+- **Fallback summary re-parse for older Hub instances** (`src/mcp/swarm-dispatch.mjs`, `tests/v070-t2c-mcp-lock-watch.test.mjs`): when `finalizeWorkerResult()` takes the `report_path` branch and encounters an older Hub that falsely flagged `summary_missing: true` while full `result` text is still present in memory, it re-parses the summary locally instead of dropping structured fields.
+
+- **协议层与摘要解析修复：** `dsh_swarm_worker` 顶层 `inputSchema` 改为 `z.object(swarmWorkerShape).passthrough()`，彻底堵住 MCP SDK 静默丢弃顶层 `provider`/`model` 导致绕过 `M-03` 的协议层漏洞；`summary-parser.mjs` 容忍短开场白（`<= 8` 行 / `<= 600` 字）及开场白后代码围栏摘要，并将 `appendSummaryContract()` 幂等检测收紧为行首 `KEY:` 契约头；`finalizeWorkerResult()` 在 `report_path` 分支对旧 Hub 误标 `summary_missing: true` 且内存中保留 `result` 的结果执行兜底重解析。
+
+### Changed
+
+- **Full documentation, UI copy, MCP schema & SVG alignment**: synchronized `templates/playbook.core.md`, all 4 generated host playbooks and `dsh-config` docs, `README.md` / `README.zh.md`, `.env.example`, `SECURITY.md`, `CONTRIBUTING.md`, GitHub Issue/PR templates, `docs/PATTERN-AUDIT.md`, all 6 `docs/assets/*.svg` diagrams, `src/client/copy.ts`, `src/server.mjs` schema descriptions, and `scripts/sync-host-docs.mjs` Watcher JSON examples.
+
+- **全量文档、文案与图表对齐：** 同步校准 `templates/playbook.core.md` 与 4 端宿主 Playbook / `dsh-config` 文档、`README.md` / `README.zh.md`、`.env.example`、`SECURITY.md`、`CONTRIBUTING.md`、Issue/PR 模板、`docs/PATTERN-AUDIT.md`、6 张 `docs/assets/*.svg`、`src/client/copy.ts` 双语 UI 文案、`src/server.mjs` Schema 描述及 `scripts/sync-host-docs.mjs` Watcher 示例。
+
+---
+
 ## [0.7.0] - 2026-12-21
 
 > **Full Security, Reliability & Engineering Overhaul (Community PRs #7/#8/#10 + 108-Item Audit):** lands community contributions by **@Minervaowl7** with review hardening (`R7-1..7`, `R8-2..7`, `R10-1..4`), and systematically closes all 4 Critical, 19 High, 50 Medium, and 35 Low findings across MCP dispatch, Hub/Seam A·B·C state machines, OS/Windows spawning & process cleanup, 4-host installers (including Codex MCP restoration), the React 19 settings panel, statusline, verification gates, and npm packaging hygiene.

@@ -10,7 +10,7 @@ body:
     id: dsh-crew-version
     attributes:
       label: dsh-crew-x version
-      placeholder: "e.g. 0.6.2"
+      placeholder: "e.g. 0.7.0"
     validations:
       required: true
   - type: input

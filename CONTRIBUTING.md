@@ -34,7 +34,7 @@ node scripts/sync-host-docs.mjs --check
 npx tsc -p tsconfig.client.json --noEmit
 npx tsc -p tsconfig.check.json --noEmit
 npm run build && git diff --exit-code lib/
-npm test   # Windows: node --test --test-isolation=none tests/*.test.mjs
+npm test
 npm run smoke:cwd
 node scripts/verify-wpc9-guardrails.mjs
 node scripts/verify-wpc10-client.mjs
@@ -43,7 +43,7 @@ npm run smoke:mcp
 npm run smoke:pack
 ```
 
-> **Windows note:** Under restricted sandboxes or when running locally on Windows, use `node --test --test-isolation=none tests/*.test.mjs` to avoid `spawn EPERM` in multi-process test isolation.
+> **Windows note:** `npm test` already runs `node --test --test-isolation=none tests/*.test.mjs` to avoid `spawn EPERM` in multi-process test isolation under restricted Windows sandboxes.
 
 ## Bundle & Hygiene Rules
 
@@ -51,7 +51,7 @@ npm run smoke:pack
 - Never introduce `eval()`, `new Function()`, or `node:vm` into `lib/server.mjs` (`smoke:mcp` enforces this to avoid false-positive `dynamic-code` scanner flags).
 - Do not commit local runtime or scratch directories (`.claude/`, `.dsh-reports/`, `.dsh-acl-recovery/`, etc.).
 - Keep frontend TypeScript (`src/client/`) strictly typed with zero `any`.
-- When bumping a release version, keep `package.json`, `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `src/server.mjs`, `lib/server.mjs`, and `CHANGELOG.md` in sync (`smoke:pack` verifies this).
+- When bumping a release version, keep `package.json`, `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `src/server.mjs`, `lib/server.mjs`, `CHANGELOG.md`, and the version/changelog constants in `tests/v040-release-sync.test.mjs` in sync (`smoke:pack` verifies `package.json`, `.claude-plugin/plugin.json`, `src/server.mjs`, and `lib/server.mjs`; `npm test` verifies `marketplace.json` and `CHANGELOG.md`).
 
 ## Pull Requests
 

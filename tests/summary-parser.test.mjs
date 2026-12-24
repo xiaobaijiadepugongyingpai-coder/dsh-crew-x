@@ -28,7 +28,16 @@ test('appendSummaryContract appends permission-specific contract and is idempote
   assert.match(prose, /\bVERDICT:/);
   assert.match(prose, /\bFINDINGS:/);
 
-  // Task that already specifies uppercase contract keywords is not duplicated.
+  // Uppercase prose discussing VERDICT / FINDINGS (e.g. auditing summary-parser.mjs)
+  // must STILL receive the formal contract when not formatted as line-leading headers.
+  const selfAuditRo = appendSummaryContract(
+    'Review src/summary-parser.mjs for VERDICT and FINDINGS parsing edge cases (including `VERDICT:` inline).',
+    { permission: 'read-only' },
+  );
+  assert.match(selfAuditRo, /Report format requirement/);
+  assert.equal(appendSummaryContract(selfAuditRo, { permission: 'read-only' }), selfAuditRo);
+
+  // Task that already specifies line-leading contract headers is not duplicated.
   const preContractRo = 'Check foo.mjs.\nVERDICT: PASS|FAIL\nFINDINGS:\n- none';
   assert.equal(appendSummaryContract(preContractRo, { permission: 'read-only' }), preContractRo);
 
@@ -40,6 +49,14 @@ test('appendSummaryContract appends permission-specific contract and is idempote
     assert.doesNotMatch(implOnce, /\bFINDINGS\b/);
     assert.equal(appendSummaryContract(implOnce, { permission: perm }), implOnce);
   }
+
+  // Uppercase prose discussing CHANGED / VERIFIED / UNVERIFIED still receives the contract.
+  const selfAuditImpl = appendSummaryContract(
+    'Update README.md documentation for CHANGED, VERIFIED, and UNVERIFIED sections.',
+    { permission: 'workspace-write' },
+  );
+  assert.match(selfAuditImpl, /Report format requirement/);
+  assert.equal(appendSummaryContract(selfAuditImpl, { permission: 'workspace-write' }), selfAuditImpl);
 
   const preContractImpl = 'Fix bar.\nCHANGED:\n- a\nVERIFIED:\n- b\nUNVERIFIED:\n- none';
   assert.equal(appendSummaryContract(preContractImpl, { permission: 'workspace-write' }), preContractImpl);
@@ -121,15 +138,74 @@ test('parseWorkerSummary tolerates leading Markdown code fences and whitespace',
   assert.deepEqual(resImpl.summary.unverified, []);
 });
 
-test('parseWorkerSummary marks missing or malformed summary blocks as summary_missing: true', () => {
+test('parseWorkerSummary tolerates short opening preamble before plain or fenced summary blocks', () => {
+  const proseFirstRo = 'Here is what I found:\n\nVERDICT: PASS\nFINDINGS:\n- none\n\nDetails below.';
+  const resRo = parseWorkerSummary(proseFirstRo, { permission: 'read-only' });
+  assert.equal(resRo.summary_missing, false);
+  assert.equal(resRo.summary.type, SUMMARY_TYPES.READ_ONLY);
+  assert.equal(resRo.summary.verdict, 'PASS');
+  assert.deepEqual(resRo.summary.findings, []);
+
+  const zhPreambleImpl = [
+    '已完成修改，以下是总结：',
+    '',
+    'CHANGED:',
+    '- src/summary-parser.mjs',
+    'VERIFIED:',
+    '- node --test tests/summary-parser.test.mjs (pass)',
+    'UNVERIFIED:',
+    '- none',
+  ].join('\n');
+  const resImpl = parseWorkerSummary(zhPreambleImpl, { permission: 'workspace-write' });
+  assert.equal(resImpl.summary_missing, false);
+  assert.equal(resImpl.summary.type, SUMMARY_TYPES.IMPLEMENTATION);
+  assert.deepEqual(resImpl.summary.changed, ['src/summary-parser.mjs']);
+
+  const preambleThenFence = [
+    '审查完成，摘要如下：',
+    '',
+    '```markdown',
+    'VERDICT: FAIL',
+    'FINDINGS:',
+    '- [high] src/a.mjs:10 | bug | fix',
+    '```',
+  ].join('\n');
+  const resFenced = parseWorkerSummary(preambleThenFence, { permission: 'read-only' });
+  assert.equal(resFenced.summary_missing, false);
+  assert.equal(resFenced.summary.verdict, 'FAIL');
+  assert.deepEqual(resFenced.summary.findings, ['[high] src/a.mjs:10 | bug | fix']);
+});
+
+test('parseWorkerSummary marks missing, deeply buried, or malformed summary blocks as summary_missing: true', () => {
   assert.deepEqual(parseWorkerSummary('', { permission: 'read-only' }), {
     summary: null,
     summary_missing: true,
   });
 
-  // Prose before summary block fails the leading-block contract.
-  const proseFirst = 'Here is what I found:\n\nVERDICT: PASS\nFINDINGS:\n- none';
-  assert.deepEqual(parseWorkerSummary(proseFirst, { permission: 'read-only' }), {
+  // A summary-like snippet buried after long prose (> 8 non-empty lines) must NOT match.
+  const buriedAfterLongProse = [
+    ...Array.from({ length: 10 }, (_, idx) => `Detailed paragraph line ${idx + 1}.`),
+    '',
+    'VERDICT: PASS',
+    'FINDINGS:',
+    '- none',
+  ].join('\n');
+  assert.deepEqual(parseWorkerSummary(buriedAfterLongProse, { permission: 'read-only' }), {
+    summary: null,
+    summary_missing: true,
+  });
+
+  // A summary-like snippet appearing after an unrelated code block must NOT match.
+  const afterCodeSnippet = [
+    'Look at this code:',
+    '```js',
+    'const x = 1;',
+    '```',
+    'VERDICT: PASS',
+    'FINDINGS:',
+    '- none',
+  ].join('\n');
+  assert.deepEqual(parseWorkerSummary(afterCodeSnippet, { permission: 'read-only' }), {
     summary: null,
     summary_missing: true,
   });

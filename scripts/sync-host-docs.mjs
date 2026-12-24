@@ -82,10 +82,10 @@ function renderWatchInvocation(host) {
 
   blocks.push(
     '',
-    'The watcher exits with ONE single-line JSON and complete IDs on stdout:',
+    'The watcher exits with ONE single-line JSON and complete IDs on stdout (under large-batch line budgets it may degrade `settled` entries to a lean form without `summary`/`report_index`, or to `done`/`fail` ID buckets):',
     '',
     '```json',
-    '{ "ok": true, "r": "settled", "settled": [{ "id": "hub-17-mx32ehgk", "st": "done", "sr": "completed", "s": 12, "summary": "...", "report_path": "...", "report_index": {} }], "run": ["hub-18-abcdefgh"], "next_watch_cmd": "node ... --job hub-18-abcdefgh --mode any --coalesce 0 --deadline 0" }',
+    '{ "ok": true, "r": "settled", "settled": [{ "id": "hub-17-mx32ehgk", "st": "done", "sr": "completed", "s": 12, "summary": { "type": "read-only", "verdict": "PASS", "findings": [] }, "report_path": "...", "report_index": { "path": "...", "total_chars": 1234, "total_lines": 40, "headings": [] } }], "run": ["hub-18-abcdefgh"], "next_watch_cmd": "node ... --job hub-18-abcdefgh --mode any --coalesce 0 --deadline 0" }',
     '```',
   );
 

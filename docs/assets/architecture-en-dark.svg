@@ -46,7 +46,7 @@
     <rect x="14" y="14" width="96" height="20" rx="5" fill="#2e1065" />
     <text x="22" y="28" class="col-tag" fill="#d8b4fe">01 · HOSTS</text>
     <text x="14" y="54" class="col-title">AI Coding Clients</text>
-    <text x="14" y="70" class="col-path">native subagent UI</text>
+    <text x="14" y="70" class="col-path">direct MCP dispatch</text>
     
     <g transform="translate(14, 86)">
       <rect width="176" height="46" rx="8" fill="#181c33" stroke="#2b2945" />
@@ -64,15 +64,15 @@
       <rect width="176" height="46" rx="8" fill="#181c33" stroke="#2b2945" />
       <circle cx="15" cy="23" r="3.5" fill="#10b981" />
       <text x="27" y="20" class="node-title">Antigravity (agy)</text>
-      <text x="27" y="36" class="node-sub">persistent + safe allowlist</text>
+      <text x="27" y="36" class="node-sub">skills + safe allowlist</text>
     </g>
     <g transform="translate(14, 254)">
       <rect width="176" height="46" rx="8" fill="#181c33" stroke="#2b2945" />
       <circle cx="15" cy="23" r="3.5" fill="#7c3aed" />
       <text x="27" y="20" class="node-title">Grok Build CLI</text>
-      <text x="27" y="36" class="node-sub">config.toml + agents</text>
+      <text x="27" y="36" class="node-sub">config.toml + commands</text>
     </g>
-    <text x="102" y="336" text-anchor="middle" class="col-path">ds-flash / ds-pro shells</text>
+    <text x="102" y="336" text-anchor="middle" class="col-path">shared SSOT playbooks</text>
   </g>
 
   <!-- Arrow 1 -->
@@ -108,7 +108,7 @@
     <g transform="translate(14, 242)">
       <rect width="242" height="44" rx="8" fill="#181c33" stroke="#2b2945" />
       <text x="12" y="19" class="node-title">Indexed Char Offload</text>
-      <text x="12" y="35" class="node-sub">20k chars · report_index · tail</text>
+      <text x="12" y="35" class="node-sub">50k chars · report_index · tail</text>
     </g>
     <g transform="translate(14, 294)">
       <rect width="242" height="44" rx="8" fill="#132044" stroke="#60a5fa" />

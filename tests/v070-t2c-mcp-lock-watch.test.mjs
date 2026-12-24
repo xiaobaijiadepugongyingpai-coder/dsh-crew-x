@@ -393,6 +393,25 @@ test('H-03, M-03, M-06, M-08, L-05: CLI ceiling, tasks[] override guard, prototy
         { sessionConfig: { inline_max_chars: -99, report_dir: '' } },
       );
       assert.equal(out.result, 'ok');
+
+      // Rescue summary when an older Hub reported summary_missing: true alongside
+      // report_path + inline result containing a short opening preamble.
+      const rescued = finalizeWorkerResult(
+        {
+          id: 'hub-10',
+          status: 'done',
+          permission: 'read-only',
+          report_path: join(cwd, '.dsh-reports', 'fake.md'),
+          summary: null,
+          summary_missing: true,
+          result: '已完成检查，以下是总结：\n\nVERDICT: PASS\nFINDINGS:\n- none',
+          cwd,
+        },
+        { sessionConfig: { inline_max_chars: 50000, report_dir: '' } },
+      );
+      assert.equal(rescued.summary_missing, false);
+      assert.equal(rescued.summary?.verdict, 'PASS');
+      assert.deepEqual(rescued.summary?.findings, []);
     } finally {
       if (prevMaxPerm === undefined) delete process.env.DSH_CREW_MAX_PERMISSION;
       else process.env.DSH_CREW_MAX_PERMISSION = prevMaxPerm;
