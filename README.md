@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <sub><strong>v0.7.0</strong> — 108-item security &amp; reliability audit overhaul, community PRs #7/#8/#10 (@Minervaowl7), Windows spawn &amp; ACL hardening, React 19 panel fixes · <a href="CHANGELOG.md">Changelog</a></sub>
+  <sub><strong>v0.7.1</strong> — MCP <code>M-03</code> protocol hardening, summary parser resilience, full docs alignment + 108-item <code>v0.7.0</code> audit overhaul &amp; community PRs #7/#8/#10 (@Minervaowl7) · <a href="CHANGELOG.md">Changelog</a></sub>
 </p>
 
 <p align="center">
@@ -153,7 +153,10 @@ dsh web
 </details>
 
 <details>
-<summary><strong>What's New in v0.7.0 (and v0.6.1 / v0.6.2) — Audit hardening, streaming stall watchdog, <code>on_approval: "deny"</code> &amp; <code>preset_readonly</code></strong></summary>
+<summary><strong>What's New in v0.7.1 / v0.7.0 (and v0.6.1 / v0.6.2) — Protocol hardening, summary parser resilience, audit overhaul, streaming stall watchdog, <code>on_approval: "deny"</code> &amp; <code>preset_readonly</code></strong></summary>
+
+> [!IMPORTANT]
+> **`v0.7.1` (protocol hardening, summary parser resilience &amp; docs alignment):** Closed a top-level MCP Zod schema stripping bypass of `M-03` (`z.object(swarmWorkerShape).passthrough()`), hardened `summary-parser.mjs` to tolerate short leading preambles (`<= 8` lines / `<= 600` chars) and fenced summaries while tightening line-start `KEY:` idempotency, added fallback summary re-parsing in `finalizeWorkerResult` for older Hubs that falsely set `summary_missing: true`, and aligned all 4 host docs, bilingual UI copy, templates, and 6 SVG diagrams. See [CHANGELOG.md](CHANGELOG.md) for details.
 
 > [!IMPORTANT]
 > **`v0.7.0` (comprehensive security, concurrency &amp; UX release):** Integrates community PRs `#7`/`#8`/`#10` (`@Minervaowl7`) plus 108 audit fixes across security, Hub concurrency, Windows spawning, host installers (restoring Codex `[mcp_servers.dsh-crew]` registration), and React 19 UI. Highlights: `on_approval: "deny"` + `preset_readonly`, streaming-activity stall watchdog (`agent/assistant-stream`), exact `Origin` host+port matching, `dsh_worker_probe` forced `allowAutoStart: false`, `dsh_swarm_worker` rejecting direct `provider`/`model` overrides (`M-03`), `report_dir` relative-path guard (`M-04`), and Windows `smoke:pack` CI. See [CHANGELOG.md](CHANGELOG.md) for the full list.

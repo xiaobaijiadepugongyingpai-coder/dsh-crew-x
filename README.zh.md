@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <sub><strong>v0.7.0</strong> — 108 项安全与稳定性全面审计加固、社区 PR #7/#8/#10（@Minervaowl7）、Windows 派生与 ACL 隔离加固、React 19 面板修复 · <a href="CHANGELOG.md">更新日志</a></sub>
+  <sub><strong>v0.7.1</strong> — MCP <code>M-03</code> 协议层加固、摘要解析增强、全量文档对齐 + <code>v0.7.0</code> 108 项审计加固与社区 PR #7/#8/#10（@Minervaowl7）· <a href="CHANGELOG.md">更新日志</a></sub>
 </p>
 
 <p align="center">
@@ -152,7 +152,10 @@ dsh web
 </details>
 
 <details>
-<summary><strong>v0.7.0（及 v0.6.1 / v0.6.2）更新说明 — 全量安全审计加固、流式停滞看门狗、<code>on_approval: "deny"</code> 与 <code>preset_readonly</code></strong></summary>
+<summary><strong>v0.7.1 / v0.7.0（及 v0.6.1 / v0.6.2）更新说明 — 协议层加固、摘要解析增强、全量安全审计加固、流式停滞看门狗、<code>on_approval: "deny"</code> 与 <code>preset_readonly</code></strong></summary>
+
+> [!IMPORTANT]
+> **`v0.7.1`（协议层加固、摘要解析增强与全量文档对齐）：** 修复 `dsh_swarm_worker` 顶层 MCP Zod 静默剥离 `provider`/`model` 导致绕过 `M-03` 的漏洞（`.passthrough()`）；增强 `summary-parser.mjs` 容忍前导短开场白（`<= 8` 行 / `<= 600` 字）与围栏摘要，并将 `appendSummaryContract()` 幂等检测收紧为行首 `KEY:` 契约头；`finalizeWorkerResult` 在 `report_path` 分支对旧 Hub 误标 `summary_missing: true` 兜底重解析；同步校准全部四端宿主文档、双语 UI 文案、模板与 6 张 SVG 图表。详情见 [CHANGELOG.md](CHANGELOG.md)。
 
 > [!IMPORTANT]
 > **`v0.7.0`（全量安全、并发与 UX 加固版本）：** 整合社区 PR `#7`/`#8`/`#10`（感谢 `@Minervaowl7`）并完成 108 项审计修复，覆盖安全边界、Hub 并发状态机、Windows 安全派生、四端安装器（恢复 Codex `[mcp_servers.dsh-crew]` 注册）与 React 19 面板。核心特性：`on_approval: "deny"` 与 `preset_readonly`、流式活跃度喂狗（`agent/assistant-stream`）、精确 `Origin` 主机端口校验、`dsh_worker_probe` 强制 `allowAutoStart: false`、`dsh_swarm_worker` 禁止直传 `provider`/`model`（`M-03`）、`report_dir` 相对路径校验（`M-04`）及 Windows `smoke:pack` CI 门禁。完整条目见 [CHANGELOG.md](CHANGELOG.md)。
