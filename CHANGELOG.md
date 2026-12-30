@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Issue #12** — With `on_approval: "deny"`, five consecutive denials stop a job with `approval_denied_loop`. A denial-free step resets the streak. Direct Hub requests can override `max_approval_denials` per job or turn (`0` disables it). Persistent turns can resume the saved session after an abort.
+- Read-only workers receive guidance about rejected scripts. A final-step reminder asks bounded workers to summarize before the hard `max_steps` stop. Both hints respect complete system prompts and expire when the next turn changes policy or budget.
+- **问题 #12** — `on_approval: "deny"` 下连续拒绝 5 次触发 `approval_denied_loop`，完成无拒绝步骤后清零。直接调用 Hub 可逐任务或逐轮设置 `max_approval_denials`（`0` 关闭）。中止后可继续原持久会话。
+- 只读自动拒绝模式会提示模型避免重试受限脚本。设置 `max_steps` 时，末步提示模型总结，超限仍会中止。完整系统提示词优先，下一轮会按新策略和预算撤回过期提示。
+
 ---
 
 ## [0.8.0] - 2026-12-27

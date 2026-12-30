@@ -28,6 +28,7 @@ import {
 import {
   isJobLive,
   resetJobForAclDegrade,
+  resolveMaxApprovalDenials,
   resolveOnApproval,
   resolveOptionalCount,
   resolveStallTimeoutSec,
@@ -151,6 +152,55 @@ export function installModelSelection(agentCtx, selection) {
     selection.assembled = selected;
     if (selected === undefined) return assembled;
     return { ...assembled, variables: { ...assembled.variables, provider: selected.provider, model: selected.model } };
+  });
+}
+
+export const READONLY_DENY_GUIDANCE_SECTION = 'dsh-crew:readonly-deny-guidance';
+export const STEP_BUDGET_FINAL_SECTION = 'dsh-crew:step-budget-final';
+
+/**
+ * DSH assembles before step/start. Reassembly inside an open step must
+ * keep that step's number. Assembly is speculative: only DSH knows which
+ * sections were admitted, including those persisted before a Hub restart.
+ */
+export function installWorkerPromptGuidance(agentCtx, getJob) {
+  const currentJob = typeof getJob === 'function' ? getJob : () => getJob;
+  agentCtx.on('system-prompt/assemble', async (_assembly, _cause, next) => {
+    const job = currentJob();
+    const assembled = await next();
+    if (!Array.isArray(assembled?.sections) || !job || job !== currentJob()
+        || !isJobLive(job) || job._aclDegrading || job._drainingPriorTurn
+        || assembled.sections.some((section) => section?.complete === true)) {
+      return assembled;
+    }
+
+    const readOnlyDeny = job.permission === 'read-only' && job.onApproval === 'deny';
+    const step = (job.step ?? 0) + (job._inStep ? 0 : 1);
+    const finalStep = Number.isInteger(job.maxSteps) && job.maxSteps > 0 && step >= job.maxSteps;
+    const sections = assembled.sections.filter((section) =>
+      section?.name !== READONLY_DENY_GUIDANCE_SECTION && section?.name !== STEP_BUDGET_FINAL_SECTION);
+
+    // DSH ignores retirement for names absent from committed state. Reassert
+    // it on persistent turns even if a previous assembly was never admitted.
+    function contribute(name, order, text, retirement) {
+      if (text) sections.push({ name, order, interpolate: false, text });
+      else if (job.persistent) sections.push({ name, order, interpolate: false, retire: true, text: retirement });
+    }
+
+    const warning = job.maxApprovalDenials === 1
+      ? ' A single approval denial stops this job.'
+      : job.maxApprovalDenials > 1
+        ? ` The job stops after ${job.maxApprovalDenials} consecutive approval denials.`
+        : '';
+    contribute(READONLY_DENY_GUIDANCE_SECTION, 950, readOnlyDeny &&
+      'Read-only sandbox with approval/policy=never. Commands requiring approval are automatically rejected, including escalations from fl_bash inside run_code. Inline scripts (python -c, node -e, heredocs) may require approval. Do not retry rejected commands with different syntax or flags. Use available read-only file and search tools instead.' + warning,
+      'The earlier read-only auto-deny guidance no longer applies. Follow the current sandbox and approval policy.');
+    contribute(STEP_BUDGET_FINAL_SECTION, 951, finalStep && (job.maxSteps === 1
+      ? 'This is step 1 of 1. Give your final answer now unless the task requires a tool action. If you call a tool, there is no later step to review its result or report back.'
+      : `This is step ${job.maxSteps} of ${job.maxSteps}, the final allowed step. Do not call any more tools. Give your complete final answer now using the evidence available. Include any required summary block, follow the requested output format and identify unverified work.`),
+      'The previous final-step instruction has expired. Follow the current task and its limits.');
+
+    return { ...assembled, sections };
   });
 }
 
@@ -309,6 +359,8 @@ export async function spawnOneShot(registry, {
   maxSteps,
   max_output_tokens,
   maxOutputTokens,
+  max_approval_denials,
+  maxApprovalDenials,
   report_dir,
   inline_max_chars,
   inlineMaxChars,
@@ -386,6 +438,11 @@ export async function spawnOneShot(registry, {
   const resolvedMaxOutputTokens = (max_output_tokens !== undefined || maxOutputTokens !== undefined)
     ? resolveOptionalCount([{ value: max_output_tokens }, { value: maxOutputTokens }])
     : resolveOptionalCount([{ value: cfg.max_output_tokens }]);
+  const resolvedMaxApprovalDenials = resolveMaxApprovalDenials([
+    { value: max_approval_denials },
+    { value: maxApprovalDenials },
+    { value: registry.maxApprovalDenials },
+  ]);
 
   /** @type {JobRecord} */
   const job = {
@@ -410,7 +467,10 @@ export async function spawnOneShot(registry, {
     streamState: 'idle',
     blockedAction: null,
     approvalDenials: 0,
+    consecutiveApprovalDenials: 0,
     deniedApprovals: [],
+    _hadApprovalDenialInStep: false,
+    _inStep: false,
     aclDetected: false,
     _allowAutoDegrade: false,
     _aclDegrading: false,
@@ -422,6 +482,7 @@ export async function spawnOneShot(registry, {
     onApproval: resolvedOnApproval,
     maxSteps: resolvedMaxSteps,
     maxOutputTokens: resolvedMaxOutputTokens,
+    maxApprovalDenials: resolvedMaxApprovalDenials,
     report_dir: nonBlank(report_dir),
     inline_max_chars: resolveOffloadInlineMaxChars(inline_max_chars, inlineMaxChars),
     inline_limit: resolveOffloadInlineLimit(inline_limit, inlineLimit),
@@ -461,6 +522,7 @@ export async function spawnOneShot(registry, {
         },
         setup: async (agentCtx, agent) => {
           installModelSelection(agentCtx, { current: selection, assembled: undefined });
+          installWorkerPromptGuidance(agentCtx, () => (attemptActive ? job : null));
           if (presets !== undefined) await presets.mount(agentCtx, presetId);
           if (registry.ctx.get('agentTeams') !== undefined) {
             await disableAgentTeamInSetup(registry, agentCtx, agent);
@@ -616,7 +678,10 @@ export async function spawnOneShot(registry, {
       job.streamState = 'idle';
       job.blockedAction = null;
       job.approvalDenials = 0;
+      job.consecutiveApprovalDenials = 0;
       job.deniedApprovals = [];
+      job._hadApprovalDenialInStep = false;
+      job._inStep = false;
       job.aclDetected = false;
       job._aclDegrading = false;
       job._allowAutoDegrade = false;
@@ -643,7 +708,7 @@ export async function spawnOneShot(registry, {
     })
     .finally(async () => {
       registry.clearStallWatchdog(job);
-      if (job._aborting) return;
+      if (job._aborting) return job._guardAbort;
       // M-20: finish bounded handle disposal BEFORE settleJob() wakes waiters
       // and releases callers (keeping settleJob itself synchronous).
       if (job.persistent !== true) {
